@@ -253,6 +253,34 @@ jobs:
         run: |
           set -euo pipefail
           TAG="v${VERSION}"
+          # Publishing can hold the workflow lock while a human pushes a new main.
+          # Only an entirely unpublished, superseded local candidate may be skipped.
+          # Keep partial publication, non-fast-forward changes and lookup errors fatal.
+          REMOTE_MAIN=$(git ls-remote origin refs/heads/main | cut -f1)
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$REMOTE_MAIN" =~ ^[0-9a-f]{40}$ ]]
+          if [ "$REMOTE_MAIN" != "$BASE" ]; then
+            LOCAL_CANDIDATE=$(git rev-parse HEAD)
+            test "$LOCAL_CANDIDATE" != "$BASE"
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/publish-preflight
+            test "$(git rev-parse refs/remotes/origin/publish-preflight)" = "$REMOTE_MAIN"
+            git merge-base --is-ancestor "$BASE" "$REMOTE_MAIN"
+            if git merge-base --is-ancestor "$LOCAL_CANDIDATE" "$REMOTE_MAIN"; then
+              echo '::error::候选已进入远端主线，必须按未完成发布核查，禁止静默跳过'
+              exit 1
+            fi
+            REMOTE_TAG=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+            if printf '%s\n' "$REMOTE_TAG" | cut -f1 | python3 -c 'import sys; raise SystemExit(0 if sys.argv[1] in sys.stdin.read().splitlines() else 1)' "$LOCAL_CANDIDATE"; then
+              echo '::error::候选标签已推送，必须按未完成发布核查，禁止静默跳过'
+              exit 1
+            fi
+            echo '::notice::main 已正常快进，旧的未发布候选已过期；不推送、不打标签、不发布、不推进完成游标'
+            {
+              echo '### 旧候选安全跳过（未发布）'
+              echo "准备基线：${BASE}；当前 main：${REMOTE_MAIN}。"
+              echo '下次调度从最新 main 重新合并、升号及执行全部门禁；本次不代表上游已升级。'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           # 候选以 tag 为准：恢复时已推 tag 指向旧候选，HEAD 仅允许叠加元数据提交；
           # 新发布则在当前 HEAD 建 tag。
           if [ -z "$(git ls-remote origin "refs/tags/$TAG" | cut -f1)" ]; then

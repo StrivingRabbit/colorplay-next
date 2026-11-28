@@ -402,6 +402,97 @@ class RepositoryTest(unittest.TestCase):
             self.invoke([release(1), release(2)])
         self.assertEqual(self.original, self.git('rev-parse', 'HEAD'))
 
+    def candidate_for_cas_test(self):
+        self.initialize()
+        self.invoke([release(1), release(2)])
+        return self.git('rev-parse', 'HEAD')
+
+    def advance_remote_for_cas_test(self, parent):
+        candidate = self.git('rev-parse', 'HEAD')
+        self.git('checkout', '--detach', parent)
+        (self.root / 'manual.txt').write_text('new manual source change')
+        self.commit('manual main advance')
+        advanced = self.git('rev-parse', 'HEAD')
+        self.git('push', 'origin', 'HEAD:refs/heads/main')
+        self.git('checkout', '--detach', candidate)
+        return advanced
+
+    def run_cas_shell(self, base=None, before_publish_only=False):
+        source = (Path(__file__).resolve().parents[1] / '.github/workflows/official-upstream-release.yml').read_text()
+        block = source.split('      - name: 所有验证通过后 CAS 更新 main 与正式 tag 并发布\n', 1)[1].split('\n      - name:', 1)[0]
+        shell = textwrap.dedent(block.split('        run: |\n', 1)[1])
+        if before_publish_only:
+            shell = shell.split('# 仅新建时上传', 1)[0]
+        summary = self.root / '.git/cas-summary'
+        result = subprocess.run(['bash', '-c', shell], cwd=self.root, env={**os.environ,
+            'BASE': base or self.original, 'VERSION': '0.2.13', 'NAME': 'must-not-upload.apk',
+            'GITHUB_STEP_SUMMARY': str(summary)}, capture_output=True, text=True)
+        return result, summary
+
+    def test_cas_stale_unpublished_candidate_skips_without_tag_or_cursor_write(self):
+        self.candidate_for_cas_test()
+        state = self.git('ls-remote', 'origin', module.STATE_REF)
+        advanced = self.advance_remote_for_cas_test(self.original)
+        result, summary = self.run_cas_shell()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn('旧候选安全跳过', summary.read_text())
+        self.assertEqual(advanced, self.git('ls-remote', 'origin', 'refs/heads/main').split()[0])
+        self.assertEqual('', self.git('tag', '--list', 'v0.2.13'))
+        self.assertEqual('', self.git('ls-remote', 'origin', 'refs/tags/v0.2.13'))
+        self.assertEqual(state, self.git('ls-remote', 'origin', module.STATE_REF))
+
+    def test_cas_stale_candidate_does_not_overwrite_manually_published_same_version(self):
+        self.candidate_for_cas_test()
+        advanced = self.advance_remote_for_cas_test(self.original)
+        self.git('push', 'origin', advanced + ':refs/tags/v0.2.13')
+        result, _ = self.run_cas_shell()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertEqual(advanced, self.git('ls-remote', 'origin', 'refs/tags/v0.2.13').split()[0])
+        self.assertEqual('', self.git('tag', '--list', 'v0.2.13'))
+
+    def test_cas_stale_already_pushed_candidate_is_not_silently_skipped(self):
+        candidate = self.candidate_for_cas_test()
+        self.git('push', 'origin', 'HEAD:refs/tags/v0.2.13')
+        self.advance_remote_for_cas_test(self.original)
+        result, summary = self.run_cas_shell()
+        self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn('候选标签已推送', result.stdout)
+        self.assertFalse(summary.exists())
+        self.assertEqual(candidate, self.git('ls-remote', 'origin', 'refs/tags/v0.2.13').split()[0])
+
+    def test_cas_candidate_present_in_remote_main_requires_recovery(self):
+        candidate = self.candidate_for_cas_test()
+        self.git('push', 'origin', 'HEAD:refs/heads/main')
+        self.advance_remote_for_cas_test(candidate)
+        result, summary = self.run_cas_shell()
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn('候选已进入远端主线', result.stdout)
+        self.assertFalse(summary.exists())
+
+    def test_cas_remote_rewind_is_not_normal_supersession(self):
+        self.candidate_for_cas_test()
+        subprocess.run(['git', '--git-dir', str(self.origin), 'update-ref', 'refs/heads/main', self.base], check=True)
+        result, summary = self.run_cas_shell()
+        self.assertNotEqual(0, result.returncode)
+        self.assertFalse(summary.exists())
+        self.assertEqual('', self.git('tag', '--list', 'v0.2.13'))
+
+    def test_cas_remote_query_error_remains_fatal(self):
+        self.candidate_for_cas_test()
+        self.git('remote', 'set-url', 'origin', str(Path(self.temp.name) / 'missing.git'))
+        result, summary = self.run_cas_shell()
+        self.assertNotEqual(0, result.returncode)
+        self.assertNotIn('::notice::', result.stdout)
+        self.assertFalse(summary.exists())
+
+    def test_cas_unchanged_base_still_pushes_candidate_and_tag_atomically(self):
+        candidate = self.candidate_for_cas_test()
+        result, summary = self.run_cas_shell(before_publish_only=True)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertFalse(summary.exists())
+        self.assertEqual(candidate, self.git('ls-remote', 'origin', 'refs/heads/main').split()[0])
+        self.assertEqual(candidate, self.git('ls-remote', 'origin', 'refs/tags/v0.2.13').split()[0])
+
     def test_state_compare_and_swap_rejects_stale_writer(self):
         self.initialize()
         old = self.git('ls-remote', 'origin', module.STATE_REF).split()[0]
