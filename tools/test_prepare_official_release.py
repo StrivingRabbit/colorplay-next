@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 spec = importlib.util.spec_from_file_location('official', Path(__file__).with_name('prepare-official-release.py'))
 module = importlib.util.module_from_spec(spec)
@@ -401,6 +401,76 @@ class RepositoryTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '移动或删除'):
             self.invoke([release(1), release(2)])
         self.assertEqual(self.original, self.git('rev-parse', 'HEAD'))
+
+    def missing_release_after_metadata_fixture(self):
+        self.initialize()
+        self.invoke([release(1), release(2)])
+        candidate = self.git('rev-parse', 'HEAD')
+        self.git('tag', 'v0.2.13')
+        self.git('push', '--atomic', 'origin', 'main', 'refs/tags/v0.2.13')
+        (self.root / 'tools/trusted').write_text('trusted metadata-only repair')
+        self.commit('repair notes generation only')
+        self.git('push', 'origin', 'main')
+        self.output.write_text('')
+        return candidate
+
+    def test_missing_release_metadata_rebuild_requires_exact_permission(self):
+        candidate = self.missing_release_after_metadata_fixture()
+        for permitted in ('', 'f' * 40):
+            with self.subTest(permitted=permitted), patch.dict(os.environ, {
+                    'OFFICIAL_REBUILD_CANDIDATE': permitted, 'OFFICIAL_REBUILD_RUN': '123'}):
+                with self.assertRaisesRegex(RuntimeError, '显式授权'):
+                    self.invoke([release(1), release(2)])
+                self.assertNotIn('changed=true', self.output.read_text())
+        self.assertEqual(candidate, self.git('ls-remote', 'origin', 'refs/tags/v0.2.13').split()[0])
+
+    def test_explicit_missing_release_rebuild_revalidates_source_tag_and_original_gates(self):
+        candidate = self.missing_release_after_metadata_fixture()
+        helper = Mock()
+        head = self.git('rev-parse', 'HEAD')
+        with patch.dict(os.environ, {'OFFICIAL_REBUILD_CANDIDATE': candidate, 'OFFICIAL_REBUILD_RUN': '123'}), \
+                patch.object(module, 'publisher_module', return_value=helper):
+            self.invoke([release(1), release(2)])
+        helper.validate_git_context.assert_called_once_with('v0.2.13', candidate)
+        helper.validate_remote_tag.assert_called_once_with('v0.2.13', candidate)
+        helper.validate_prior_run.assert_called_once_with('123', candidate)
+        self.assertIn('changed=true', self.output.read_text())
+        self.assertIn('rebuild=true', self.output.read_text())
+        self.assertEqual(head, self.git('rev-parse', 'HEAD'))
+        self.assertEqual(candidate, self.git('ls-remote', 'origin', 'refs/tags/v0.2.13').split()[0])
+
+    def test_missing_release_rebuild_rejects_failed_original_gates(self):
+        candidate = self.missing_release_after_metadata_fixture()
+        helper = Mock()
+        helper.validate_prior_run.side_effect = RuntimeError('original gates failed')
+        with patch.dict(os.environ, {'OFFICIAL_REBUILD_CANDIDATE': candidate, 'OFFICIAL_REBUILD_RUN': '123'}), \
+                patch.object(module, 'publisher_module', return_value=helper):
+            with self.assertRaisesRegex(RuntimeError, 'original gates failed'):
+                self.invoke([release(1), release(2)])
+        self.assertNotIn('changed=true', self.output.read_text())
+
+    def test_missing_release_permission_never_allows_runtime_source_changes(self):
+        candidate = self.missing_release_after_metadata_fixture()
+        (self.root / 'business.txt').write_text('different runtime source')
+        self.commit('not metadata')
+        self.git('push', 'origin', 'main')
+        with patch.dict(os.environ, {'OFFICIAL_REBUILD_CANDIDATE': candidate, 'OFFICIAL_REBUILD_RUN': '123'}):
+            with self.assertRaisesRegex(RuntimeError, '源码或版本变化'):
+                self.invoke([release(1), release(2)])
+        self.assertNotIn('changed=true', self.output.read_text())
+
+    def test_real_notes_sha_line_falls_back_cleanly_before_tag_exists(self):
+        source = (Path(__file__).resolve().parents[1] / '.github/workflows/official-upstream-release.yml').read_text()
+        line = next(line.strip() for line in source.splitlines() if 'echo "- 本仓库候选提交：' in line)
+        result = subprocess.run(['bash', '-euc', line], cwd=self.root,
+            env={**os.environ, 'VERSION': '0.2.13'}, capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual('- 本仓库候选提交：' + self.original + '\n', result.stdout)
+        self.git('tag', 'v0.2.13', self.base)
+        result = subprocess.run(['bash', '-euc', line], cwd=self.root,
+            env={**os.environ, 'VERSION': '0.2.13'}, capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual('- 本仓库候选提交：' + self.base + '\n', result.stdout)
 
     def candidate_for_cas_test(self):
         self.initialize()

@@ -258,15 +258,27 @@ def main():
                 save_state(state, old_state)
                 emit(changed='false')
                 return
-            if candidate_commit != original:
-                raise RuntimeError('候选之后仅有元数据但草稿缺失，禁止以新 HEAD 重建旧 APK，必须人工恢复')
+            rebuilding_missing_release = candidate_commit != original
+            if rebuilding_missing_release:
+                # Never rebuild an existing draft or reuse its assets. A missing Release
+                # needs a narrowly scoped operator permission and the original full gates.
+                permitted = os.environ.get('OFFICIAL_REBUILD_CANDIDATE', '')
+                prior_run = os.environ.get('OFFICIAL_REBUILD_RUN', '')
+                if permitted != candidate_commit or not re.fullmatch(r'[1-9][0-9]*', prior_run):
+                    raise RuntimeError('候选之后仅有元数据但草稿缺失，必须显式授权精确候选和原验证运行后人工恢复')
+                helper = publisher_module()
+                helper.validate_git_context('v' + version, candidate_commit)
+                helper.validate_remote_tag('v' + version, candidate_commit)
+                helper.validate_prior_run(prior_run, candidate_commit)
+                print('显式恢复无 Release 的精确候选：重新执行全部构建/测试/验签，不复用旧附件、不移动 tag；候选=' + candidate_commit)
             other_versions = [properties(git('show', f"refs/tags/{r['tag_name']}:version.properties"))
                               for r in existing if not r['draft']]
             if git('ls-remote', 'origin', 'refs/heads/alpha'):
                 other_versions.append(properties(git('show', 'origin/alpha:version.properties')))
             if any(int(v['versionCode']) >= int(code) for v in other_versions):
                 raise RuntimeError('其他通道已占用更高安装编号，禁止发布旧候选；需人工恢复')
-            emit(changed='true', version=version, code=code, upstream=target, base=original)
+            emit(changed='true', version=version, code=code, upstream=target, base=original,
+                 rebuild='true' if rebuilding_missing_release else 'false', candidate=candidate_commit)
             return
     published = []
     for release in existing:
