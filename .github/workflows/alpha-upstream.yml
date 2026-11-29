@@ -9,8 +9,11 @@ on:
       - tools/prepare-alpha.py
       - tools/test_alpha_signing.py
       - app/src/test/java/io/github/hypercar/session/AirplayEndpointConnectorTest.kt
-  schedule:
-    - cron: '0 22 * * *' # 北京时间每天 06:00
+  # 暂不跟随上游（2026-11-29 用户决策）：上游 641/642 与本地 Car+ 定制业务源码冲突，
+  # 暂停每日自动同步，避免反复报红；已发布正式版与 alpha 分支均不受影响。
+  # 恢复自动跟随时取消注释下面的 schedule 块（或手动 Run workflow）。
+  # schedule:
+  #   - cron: '0 22 * * *' # 北京时间每天 06:00
   workflow_dispatch:
 
 permissions:
