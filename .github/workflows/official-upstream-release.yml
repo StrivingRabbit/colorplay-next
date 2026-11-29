@@ -10,8 +10,10 @@ on:
       - tools/test_alpha_signing.py
       - tools/publish-official-release.py
       - tools/test_publish_official_release.py
-  schedule:
-    - cron: '17 * * * *'
+  # 暂停自动发布（2026-11-29 用户决策）：改为每日人工观察上游、有值得合并的改动再通知决策。
+  # 恢复自动跟随时取消注释下面的 schedule 块（或手动 Run workflow）。
+  # schedule:
+  #   - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
       upstream_tag:
