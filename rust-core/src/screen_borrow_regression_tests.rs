@@ -7,6 +7,13 @@ fn borrow(unborrow: i64) -> Value {
         ("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(unborrow)),
     ])]))])
 }
+fn borrow_with_take(unborrow: i64, take: i64) -> Value {
+    Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
+        ("resourceID", Value::int(1)), ("transferType", Value::int(3)),
+        ("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(unborrow)),
+        ("takeConstraint", Value::int(take)),
+    ])]))])
+}
 fn unborrow() -> Value {
     Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
         ("resourceID", Value::int(1)), ("transferType", Value::int(4)),
@@ -67,4 +74,44 @@ fn repeated_receiver_borrow_ack_preserves_remote_ownership() {
     }
     modes.request_ui();
     assert!(!modes.screen_owned());
+}
+
+#[test]
+fn borrow_carrying_take_constraint_yields_screen_and_blocks_request_ui() {
+    let mut modes = Modes::initial();
+    let grant = modes.screen_grant_generation();
+    // Reverse-camera borrow: receiver declares take=NEVER alongside unborrow=NEVER.
+    assert!(modes.change(&borrow_with_take(1000, 1000)));
+    assert!(!modes.screen_owned(), "borrow must yield the screen to the receiver");
+    assert_ne!(modes.screen_grant_generation(), grant, "holder changed on borrow");
+    // requestUI must not reclaim a NEVER borrow.
+    modes.request_ui();
+    assert!(!modes.screen_owned());
+    // An explicit return restores the screen.
+    assert!(modes.change(&unborrow()));
+    assert!(modes.screen_owned());
+}
+
+#[test]
+fn borrow_with_take_constraint_restores_after_return() {
+    let mut modes = Modes::initial();
+    assert!(modes.change(&borrow_with_take(1000, 1000)));
+    assert!(!modes.screen_owned());
+    assert!(modes.change(&unborrow()));
+    assert!(modes.screen_owned());
+    // And the phone can still take normally afterwards.
+    modes.request_ui();
+    assert!(modes.screen_owned());
+}
+
+#[test]
+fn borrow_with_borrow_constraint_is_still_rejected() {
+    let mut modes = Modes::initial();
+    let request = Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
+        ("resourceID", Value::int(1)), ("transferType", Value::int(3)),
+        ("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(1000)),
+        ("borrowConstraint", Value::int(100)),
+    ])]))]);
+    assert!(!modes.change(&request), "contradictory borrow must stay rejected");
+    assert!(modes.screen_owned(), "ownership must not change");
 }

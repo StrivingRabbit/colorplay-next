@@ -65,7 +65,11 @@ impl Resource {
                 true
             }
             Some(3) => {
-                if value.get("takeConstraint").is_some() || value.get("borrowConstraint").is_some() { return false; }
+                // A receiver may borrow the screen while also declaring a takeConstraint
+                // (a reverse-camera borrow on some head units carries take=NEVER alongside
+                // the borrow). Accept the borrow and let its return constraint take effect;
+                // only an explicit borrowConstraint is contradictory with a borrow request.
+                if value.get("borrowConstraint").is_some() { return false; }
                 let (Some(priority), Some(unborrow)) = (priority(value), constraint(value, "unborrowConstraint")) else { return false; };
                 // The box records one temporary screen borrow even after the car has taken
                 // permanent ownership. A repeated request replaces its return constraint.
