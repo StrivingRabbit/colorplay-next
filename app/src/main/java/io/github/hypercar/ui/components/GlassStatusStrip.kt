@@ -91,7 +91,7 @@ fun GlassStatusStrip(link: LinkState, modifier: Modifier = Modifier) {
         ) {
             StatusDot(dot, dotSize = 8.dp)
             Spacer(Modifier.width(10.dp))
-            Text("ColorPlay Next", style = MaterialTheme.typography.titleSmall.copy(letterSpacing = 0.3.sp), color = TextPrimary)
+            Text("ColorPlay Next ${io.github.hypercar.BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.titleSmall.copy(letterSpacing = 0.3.sp), color = TextPrimary)
             Spacer(Modifier.weight(1f))
             Text(status, style = MaterialTheme.typography.labelMedium, color = TextSecondary, maxLines = 1)
         }
