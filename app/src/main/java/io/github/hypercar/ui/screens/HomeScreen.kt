@@ -4,8 +4,12 @@ import androidx.compose.foundation.clickable
 
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.rememberOverscrollEffect
-import androidx.compose.foundation.withoutVisualEffect
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -28,7 +32,6 @@ import io.github.hypercar.core.SessionSnapshot
 import io.github.hypercar.perm.PermGroup
 import io.github.hypercar.perm.PermissionSummary
 import io.github.hypercar.ui.components.GlassPanel
-import io.github.hypercar.ui.components.floatingChromeBottomPadding
 import io.github.hypercar.ui.components.floatingChromeTopPadding
 import io.github.hypercar.ui.components.PermissionChecklistCard
 import io.github.hypercar.ui.components.StatGrid
@@ -100,10 +103,18 @@ fun HomeScreen(
             }
         }
     }
-    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+    BoxWithConstraints(
+        modifier = modifier.fillMaxSize()
+            .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal)),
+    ) {
         val landscape = maxWidth > maxHeight
-        // 内容不溢出时，去掉边界回弹的视觉 stretch，避免"看似不可滚但上下滑动仍会动"。
-        val overscroll = rememberOverscrollEffect()?.withoutVisualEffect()
+        // 避让属于视口，不是卡片：Spacer 会额外参与 spacedBy，制造空白滚动范围。
+        // 首页底栏为 72dp + 上下各 12dp；保留 16dp 间隔，不沿用其他长页的 120dp 尾部留白。
+        val chromePadding = PaddingValues(
+            top = floatingChromeTopPadding() + 16.dp,
+            bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() +
+                72.dp + 12.dp * 2 + 16.dp,
+        )
         if (landscape) {
             Row(
                 modifier = Modifier
@@ -115,11 +126,10 @@ fun HomeScreen(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .verticalScroll(rememberScrollState(), overscroll)
-                        .padding(vertical = 16.dp),
+                        .padding(chromePadding)
+                        .verticalScroll(rememberScrollState(), overscrollEffect = null),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    Spacer(modifier = Modifier.height(floatingChromeTopPadding()))
                     Setup()
                     StatusHeroCard(
                         startEnabled = startup.manualReady && selection.profile != null,
@@ -139,34 +149,31 @@ fun HomeScreen(
                         onOpenShizuku = onOpenShizukuSettings,
                         degradedHint = degradedChipHint(snapshot),
                     )
-                    Spacer(modifier = Modifier.height(floatingChromeBottomPadding()))
                 }
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .verticalScroll(rememberScrollState(), overscroll)
-                        .padding(vertical = 16.dp),
+                        .padding(chromePadding)
+                        .verticalScroll(rememberScrollState(), overscrollEffect = null),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    Spacer(modifier = Modifier.height(floatingChromeTopPadding()))
                     if (startup.manualReady) Checklist()
                     if (snapshot.link is io.github.hypercar.core.LinkState.Connected) {
                         ConnectionStageCard(snapshot.pipeline.takeIf { it.active }
                             ?: io.github.hypercar.core.PipelineDiagnostics())
                     } else FirstConnectGuideCard()
-                    Spacer(modifier = Modifier.height(floatingChromeBottomPadding()))
                 }
             }
         } else {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState(), overscroll)
-                    .padding(horizontal = 16.dp, vertical = 16.dp),
+                    .padding(chromePadding)
+                    .verticalScroll(rememberScrollState(), overscrollEffect = null)
+                    .padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                Spacer(modifier = Modifier.height(floatingChromeTopPadding()))
                 Setup()
                 // 第一张卡：实时步骤（Negotiating 时显示 link.step）
                 StatusHeroCard(
@@ -193,8 +200,6 @@ fun HomeScreen(
                     ConnectionStageCard(snapshot.pipeline.takeIf { it.active }
                         ?: io.github.hypercar.core.PipelineDiagnostics())
                 } else FirstConnectGuideCard()
-
-                Spacer(modifier = Modifier.height(floatingChromeBottomPadding()))
             }
         }
     }
