@@ -2,6 +2,7 @@
 
 import android.content.Context
 import android.content.SharedPreferences
+import io.github.hypercar.yadea.YadeaSettings
 
 internal data class CarWithDisplay(val width: Int, val height: Int, val maxFps: Int? = null)
 
@@ -322,12 +323,13 @@ object SettingsStore {
         get() = p().getInt(KEY_FPS, 60)
         set(v) = p().edit().putInt(KEY_FPS, v.coerceIn(20, 60)).apply()
 
-    /** 车机画面来源（2026-11-03）：
-     *  · "car_ui"   —— 本 App 自绘车机首页（当前默认，地图卡 + 音乐卡 + Dock）
-     *  · "carwith"  —— 走小米 CarWith：拉起它的 CarLife 入口，由 CarWith 自己建显示/编码，
-     *                 我们只做 CarLife 通道 → AirPlay 的转发（需装 CarWith + 小米版 CarLife）
-     *  · "system_carlife" —— 手机 CarLife+（三星/荣耀等），用户开启无线连接后接入本地引擎
-     */
+    internal var projectionTarget: ProjectionTarget
+        get() = if (p().getString("projection_target", null) == "yadea") ProjectionTarget.Yadea else ProjectionTarget.CarPlay
+        set(value) = p().edit().putString("projection_target", value.key).apply()
+
+    internal val yadea = YadeaSettings(::p)
+
+    /** 车机画面来源：自绘车机首页、系统 CarWith 或手机 CarLife+。 */
     var carSource: String
         get() = p().getString("car_source", "car_ui") ?: "car_ui"
         set(v) = p().edit().putString("car_source", v).apply()
@@ -423,12 +425,17 @@ object SettingsStore {
         headUnitProfile: io.github.hypercar.headunit.HeadUnitProfile,
         systemCarLifeSource: Boolean = systemCarLifeMode,
         systemCarLifeCallAudio: Boolean = false,
+        bondedReceiverName: String? = null,
+        m2proCanLearn: Boolean = false,
     ): String {
         fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"")
         // 触摸兜底空间：车机档案若给了 touchDisplay 就用它；否则用设置里的
         // 屏幕推送分辨率（与视频编码一致）。真车 /info 有尺寸时仍优先 /info。
         val profile = headUnitProfile.connectionPolicy()
         val selectedProfileId = profile.id
+        val m2ProHandoff = io.github.hypercar.headunit.ReceiverCompatibility.useM2ProHandoff(
+            selectedProfileId, bondedReceiverName,
+        )
         val profileTouch = profile.touchDisplay
         val fallbackW = width.coerceAtLeast(2) / 2 * 2
         val fallbackH = height.coerceAtLeast(2) / 2 * 2
@@ -487,6 +494,10 @@ object SettingsStore {
             append("\"bmw_box_bootstrap\":").append(io.github.hypercar.headunit.ReceiverCompatibility.useBmwBootstrap(
                 selectedProfileId, io.github.hypercar.iap2.Iap2Peer.softwareIdentityFor(receiverBluetoothMac))).append(",")
             append("\"skip_bluetooth_handoff\":").append(profile.skipBluetoothHandoff).append(",")
+            if (m2ProHandoff) {
+                append("\"m2pro_bluetooth_handoff\":true,")
+                append("\"m2pro_can_learn\":").append(m2proCanLearn).append(",")
+            }
             append("\"desktop_receiver\":").append(io.github.hypercar.headunit.ReceiverCompatibility.isDesktopReceiver(
                 selectedProfileId, io.github.hypercar.iap2.Iap2Peer.softwareIdentityFor(receiverBluetoothMac))).append(",")
             append("\"identity_path\":\"").append(esc(identityPath)).append("\"")
