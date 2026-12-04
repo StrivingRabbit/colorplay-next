@@ -341,6 +341,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.name }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
           TAG: ${{ steps.version.outputs.tag }}
           NAME: ${{ steps.package.outputs.name }}
           SHA: ${{ steps.package.outputs.sha }}
