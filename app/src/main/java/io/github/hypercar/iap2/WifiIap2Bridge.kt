@@ -100,6 +100,7 @@ object WifiIap2Bridge {
             onVehicleLocation = { publishVehicleLocation(this, it) }, onWheelSpeed = { publishWheelSpeed(this, it) },
             callStateSource = Iap2CallStateSource(),
             onTransportReady = { ready, generation -> RustCoreBridge.nativeMarkWifiIap2Ready(id, generation, ready) },
+            transportBarrierReached = { generation -> RustCoreBridge.nativeWifiIap2BarrierReached(id, generation) },
             transportCapacity = { generation -> RustCoreBridge.nativeWifiIap2SendCapacity(id, generation) - pending.size },
             allowBulkStart = { input.isEmpty() && RustCoreBridge.nativeWifiIap2IngressFence(id, 0) == 0L },
             cancelPendingWrite = { generation, ticket -> RustCoreBridge.nativeCancelWifiIap2Write(id, generation, ticket) },
@@ -205,6 +206,7 @@ object WifiIap2Bridge {
             } catch (error: Exception) {
                 HyperCarRepo.log("WIFI-IAP#$id: ${error.javaClass.simpleName}: ${error.message}")
             } finally {
+                protocol.observeTransportBarrier()
                 protocol.revokeDestinationTransport()
                 closed = true
                 RustCoreBridge.nativeMarkWifiIap2Ready(id, protocol.outputGeneration, false)

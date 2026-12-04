@@ -104,7 +104,7 @@ internal object CarWithCallAudio {
                     bluetooth?.awaitInitialState()
                     continue
                 }
-                val hfp = usesCarHfp(inCall, receiver) { bluetooth?.isCallAudioConnected() == true }
+                val hfp = usesCarHfp(inCall, receiver) { bluetooth?.readCallAudioState() == true }
                 if (hfp != usingCarHfp) {
                     usingCarHfp = hfp
                     log(if (hfp) "CALL-AUDIO: target car SCO active; Android handles the call"

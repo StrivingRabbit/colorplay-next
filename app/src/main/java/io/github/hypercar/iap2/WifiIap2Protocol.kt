@@ -27,6 +27,7 @@ internal class WifiIap2Protocol(
     private val cancelPendingWrite: (Long, Long) -> Unit = { _, _ -> },
     socketWriteFeedback: Boolean = false,
     destinationTransportCurrent: (Long) -> Boolean = { true },
+    private val transportBarrierReached: (Long) -> Boolean = { false },
 ) {
     private data class DestinationFragment(val offset: Long, val controlMessage: Boolean, val deadline: Long)
     private data class HudWrite(val generation: Long, val ticket: Long, val sourceCurrent: () -> Boolean)
@@ -84,6 +85,8 @@ internal class WifiIap2Protocol(
         failed -> "FAILED"
         !started && peerWaitSince?.let { now - it >= 15_000 } == true -> "WAIT_PEER_LONG"
         !started -> "WAIT_PEER"
+        phase == "READY" && nativeBarrierObserved -> "READY_TRANSPORT"
+        phase == "READY" && readyReported -> "READY_BARRIER_QUEUED"
         phase == "READY" -> "READY_PENDING"
         else -> phase
     }
@@ -91,6 +94,7 @@ internal class WifiIap2Protocol(
     private val unknown = mutableSetOf<Int>()
     val ready: Boolean get() = phase == "READY" && !failed && (readyReported || engine.queuedControlPackets == 0)
     private var readyReported = false
+    private var nativeBarrierObserved = false
     @Volatile var outputGeneration = 0L
         private set
     @Volatile var destinationTarget: NavigationDestinationTarget? = null
@@ -121,6 +125,7 @@ internal class WifiIap2Protocol(
             outputGeneration++
             hudWrite = null
             readyReported = false
+            nativeBarrierObserved = false
             destinationTarget = null
             destination.reset()
             if (challengeSequence != null) log("AUTH LINK reset $challengeDiagnostic")
@@ -187,6 +192,12 @@ internal class WifiIap2Protocol(
             readyReported = onTransportReady(true, outputGeneration)
             if (readyReported) updateDestinationTarget()
         }
+        observeTransportBarrier()
+    }
+
+    // Upstream 649: retain completion for final diagnostics, reset on every detection generation.
+    fun observeTransportBarrier() {
+        if (readyReported && !nativeBarrierObserved) nativeBarrierObserved = transportBarrierReached(outputGeneration)
     }
 
     fun end() {

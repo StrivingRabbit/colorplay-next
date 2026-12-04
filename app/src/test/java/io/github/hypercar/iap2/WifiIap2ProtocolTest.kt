@@ -236,6 +236,7 @@ class WifiIap2ProtocolTest {
         val wheelSpeedUpdates = mutableListOf<Iap2WheelSpeed?>()
         val transportReadiness = mutableListOf<Boolean>()
         var acceptReadiness = true
+        var completedBarrierGeneration: Long? = null
         var autoRegisterReady = true
         var nativeCapacity = 64
         var allowBulkStart = true
@@ -251,7 +252,8 @@ class WifiIap2ProtocolTest {
                 !ready || acceptReadiness
             }, transportCapacity = { nativeCapacity }, allowBulkStart = { allowBulkStart },
             cancelPendingWrite = { generation, ticket -> cancelledWrites += generation to ticket },
-            socketWriteFeedback = managedWrites)
+            socketWriteFeedback = managedWrites,
+            transportBarrierReached = { it == completedBarrierGeneration })
         var sequence = 86
         var ack = 0
         var time = 1L
@@ -890,6 +892,25 @@ class WifiIap2ProtocolTest {
         assertFalse(car.protocol.ready)
         assertTrue(car.protocol.advance(car.time++).isEmpty())
         assertFalse(car.protocol.failed)
+    }
+
+    @Test fun nativeBarrierCompletionIsDistinctFromEnqueueAndCannotCrossGenerations() {
+        val car = Car().apply { autoRegisterReady = false }
+        car.ready()
+        assertEquals("READY_PENDING", car.protocol.diagnosticPhase)
+        car.protocol.outputEnqueued()
+        assertEquals("READY_BARRIER_QUEUED", car.protocol.diagnosticPhase)
+        car.completedBarrierGeneration = car.protocol.outputGeneration
+        car.protocol.observeTransportBarrier()
+        assertEquals("READY_TRANSPORT", car.protocol.diagnosticPhase)
+        car.ready(beforeIdentification = {
+            assertNotEquals("READY_TRANSPORT", car.protocol.diagnosticPhase)
+        })
+        car.protocol.outputEnqueued()
+        assertEquals("READY_BARRIER_QUEUED", car.protocol.diagnosticPhase)
+        car.completedBarrierGeneration = car.protocol.outputGeneration
+        car.protocol.outputEnqueued()
+        assertEquals("READY_TRANSPORT", car.protocol.diagnosticPhase)
     }
 
     @Test fun detectRevokesTransportReadinessUntilNewAuthenticationOutputIsEnqueued() {
