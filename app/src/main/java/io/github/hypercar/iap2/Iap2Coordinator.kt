@@ -1,7 +1,10 @@
 package io.github.hypercar.iap2
 
 import android.content.Context
+import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.net.BluetoothHotspot
+import io.github.hypercar.net.PhoneIdentitySnapshot
+import io.github.hypercar.settings.SettingsStore
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.runBlocking
 
@@ -47,13 +50,21 @@ data class CarPlayEndpoint(
     /** Security/channel from the same current iAP2 hotspot credentials, never from a route alone. */
     val wifiSecurityType: Int? = null,
     val wifiChannel: Int? = null,
+    /** An incomplete wireless group still limits which credentials can carry its address. */
+    val partialWirelessApReport: Boolean = false,
 ) {
     val verifiedAirplayNetworkHandle: Long? get() = airplayRouteBinding?.networkHandle
     internal fun matchesHotspotRequest(next: CarPlayEndpoint, associated: Boolean = false): Boolean =
         ssid?.let { name -> passphrase?.let { password ->
-            io.github.hypercar.net.CarWifiRequestIdentity(name, password, wifiSecurityType)
+            (next.bluetoothHotspot == null || bluetoothHotspot?.bssid == next.bluetoothHotspot.bssid ||
+                associated && next.bluetoothHotspot.bssid == null) &&
+                io.github.hypercar.net.CarWifiRequestIdentity(name, password, wifiSecurityType)
                 .matchesRequest(next.ssid, next.passphrase, next.wifiSecurityType, associated)
         } } == true
+    internal fun changesHotspotCredentials(next: CarPlayEndpoint): Boolean =
+        ssid != null && next.ssid != null && ssid != next.ssid ||
+            passphrase != null && next.passphrase != null && (passphrase != next.passphrase ||
+                ssid != null && next.ssid != null && !matchesHotspotRequest(next))
     internal val sourceIsCurrent: Boolean get() = sourceGeneration?.isCurrent != false
 
     internal fun whileSourceCurrent(action: () -> Unit): Boolean =
@@ -72,8 +83,12 @@ class Iap2EndpointGeneration internal constructor(
     private val current: () -> Boolean = { true },
 ) {
     @Volatile private var retired = false
+    @Volatile private var wildlanderPeer: String? = null
     internal val isCurrent: Boolean get() = !retired && current()
     internal val canPublish: Boolean get() = isCurrent && publisher()
+    internal fun confirmWildlander(peer: String) { wildlanderPeer = peer }
+    internal fun confirmedWildlander(): String? =
+        if (isCurrent) wildlanderPeer ?: parent?.confirmedWildlander() else null
 
     @Synchronized internal fun retire() { retired = true }
 
@@ -146,7 +161,7 @@ class Iap2Coordinator(
     /** 用户选定车机 MAC；null = 自动（连任意声明 iAP2 服务的已配对设备）。 */
     private val targetMac: () -> String?,
     private val preferredMac: () -> String? = { null },
-    /** 本机真实蓝牙 MAC（Shizuku 解析，由上层注入；0x4300/0x4E0C/0x4E0E 用）。 */
+    /** 本机真实蓝牙 MAC（Shizuku 解析，由上层注入；0x4300/0x4E0E 用）。 */
     private val deviceMacProvider: suspend () -> String?,
     private val profile: io.github.hypercar.headunit.HeadUnitProfile,
     private val canStartSession: () -> Boolean,
@@ -164,9 +179,11 @@ class Iap2Coordinator(
     @Volatile
     private var endpointCallback: ((Iap2EndpointProposal) -> Boolean)? = null
 
-    private val phoneIdentity = io.github.hypercar.net.PhoneIdentitySnapshot(
+    private val phoneIdentity = PhoneIdentitySnapshot(
         nowMillis = android.os.SystemClock::elapsedRealtime,
-        rememberHardwareMac = { revision, mac -> io.github.hypercar.settings.SettingsStore.savedPhoneMac.remember(revision, mac) },
+        rememberHardwareMac = { revision, mac -> SettingsStore.savedPhoneMac.remember(revision, mac) },
+        readId85HardwareMac = { SettingsStore.id85ObservedHardwareMac },
+        rememberId85HardwareMac = { revision, mac -> SettingsStore.rememberId85ObservedHardwareMac(revision, mac) },
         onBudgetExpired = { log("BT-MAC: 查询总预算 ${it}ms 已耗尽，本轮使用稳定手机标识") },
     )
 
@@ -203,8 +220,9 @@ class Iap2Coordinator(
     fun diagnosticSummary(): String = bluetooth?.diagnosticSummary() ?: "transport=not-created"
 
     internal fun pollBmwProbe(probe: BmwCaffProbe, device: android.bluetooth.BluetoothDevice,
-                             since: Long, ctrlReady: Boolean, manual: Boolean = false, valid: () -> Boolean) {
-        bluetooth?.pollBmwProbe(probe, device, since, ctrlReady, manual, valid)
+                             since: Long, ctrlReady: Boolean, targetAclOnline: (() -> Boolean?)?,
+                             valid: () -> Boolean) {
+        bluetooth?.pollBmwProbe(probe, device, since, ctrlReady, targetAclOnline, valid)
     }
 
     fun pauseSessions(closeCurrent: Boolean = true) {
@@ -266,12 +284,32 @@ class Iap2Coordinator(
         phoneIdentity.invalidate()
     }
 
-    fun invalidatePhoneIdentity() = phoneIdentity.invalidate()
+    internal fun invalidatePhoneIdentity(retired: RfcommClose?, keepListening: Boolean) {
+        val bt = bluetooth
+        if (profile.id == HeadUnitProfiles.BMW_ID85.id && bt != null)
+            bt.invalidatePhoneIdentity(retired, phoneIdentity, keepListening)
+        else phoneIdentity.invalidate()
+    }
 
     /** Adopt an already active iAP2 identity; never resolve a different identity for AirPlay. */
-    internal suspend fun identityForSession() = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        resolvePhoneIdentity()
+    internal suspend fun identityForSession(receiver: String? = null) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        resolvePhoneIdentity(receiver ?: activePeerAddress)
     }
+
+    /** Wi-Fi publication uses the verified receiver and never waits for the hardware lookup. */
+    internal fun identityForReceiver(receiver: String?): PhoneIdentitySnapshot.Identity =
+        phoneIdentity.pinWithoutLookup(receiver.takeIf { profile.id == HeadUnitProfiles.BMW_ID85.id },
+            SettingsStore.savedPhoneMac::selection, { SettingsStore.stableDeviceId },
+            id85 = profile.id == HeadUnitProfiles.BMW_ID85.id) { confirmationFor(receiver) }
+
+    /** Call only after the engine confirms this receiver and its current AirPlay session. */
+    internal fun rememberConfirmedPhoneIdentity(receiver: String, identity: PhoneIdentitySnapshot.Identity): Boolean =
+        profile.id == HeadUnitProfiles.BMW_ID85.id && phoneIdentity.withReceiverIdentity(receiver, identity) {
+            SettingsStore.savedPhoneMac.rememberForRevision(identity.settingsRevision) {
+                SettingsStore.rememberConfirmedId85PhoneIdentity(receiver, identity.address, identity.source,
+                    identity.controllerMatched || identity.address.equals(SettingsStore.id85ObservedHardwareMac, true))
+            }
+        }
 
     /** Wi-Fi is healthy. Suppress fresh outgoing dials while the car retires RFCOMM. */
     fun pauseOutboundForWifi() { bluetooth?.setOutboundPausedForWifi(true) }
@@ -287,17 +325,29 @@ class Iap2Coordinator(
     // ---- 内部 ----
 
     /** Both prefetch and live handshakes use the injected provider and the same snapshot. */
-    private suspend fun resolvePhoneIdentity() = phoneIdentity.pin(
-        io.github.hypercar.settings.SettingsStore.savedPhoneMac::selection,
-        deviceMacProvider,
-        { io.github.hypercar.settings.SettingsStore.stableDeviceId },
-    )
+    private fun confirmationFor(receiver: String?): PhoneIdentitySnapshot.CarConfirmation? =
+        if (profile.id == HeadUnitProfiles.BMW_ID85.id && receiver != null) {
+            SettingsStore.confirmedId85PhoneIdentity(receiver)?.let {
+                PhoneIdentitySnapshot.CarConfirmation(receiver, it.address, it.source, it.controllerMatched)
+            }
+        } else null
 
-    private fun currentBluetoothMac(): String = runBlocking { resolvePhoneIdentity().address }
+    private suspend fun resolvePhoneIdentity(receiver: String?): PhoneIdentitySnapshot.Identity =
+        if (profile.id == HeadUnitProfiles.BMW_ID85.id) {
+            phoneIdentity.pinForReceiver(receiver, SettingsStore.savedPhoneMac::selection, deviceMacProvider,
+                { SettingsStore.stableDeviceId }) { confirmationFor(receiver) }
+        } else {
+            phoneIdentity.pin(SettingsStore.savedPhoneMac::selection, deviceMacProvider) { SettingsStore.stableDeviceId }
+        }
+
+    private fun currentBluetoothMac(receiver: String?): PhoneIdentitySnapshot.Identity = runBlocking { resolvePhoneIdentity(receiver) }
 
     private fun prefetchDeviceMac() {
         runCatching { runBlocking {
-            if (phoneIdentity.prefetch(io.github.hypercar.settings.SettingsStore.savedPhoneMac::selection, deviceMacProvider) == null)
+            val prefetched = if (profile.id == HeadUnitProfiles.BMW_ID85.id)
+                phoneIdentity.prefetchForId85(SettingsStore.savedPhoneMac::selection, deviceMacProvider)
+            else phoneIdentity.prefetch(SettingsStore.savedPhoneMac::selection, deviceMacProvider)
+            if (prefetched == null)
                 log("IAP2: 待机预取未取得真实蓝牙地址，握手时按剩余查询预算解析")
         } }
             .onFailure { log("IAP2: 手机身份预解析未完成，握手时将重新解析") }

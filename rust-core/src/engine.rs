@@ -26,6 +26,10 @@ use crate::screen::ScreenSender;
 use crate::video_format::FrameOrigin;
 use crate::{emit_log, emit_stats, emit_state};
 
+const RESOURCE_SNAPSHOT_BUDGET_MS: u64 = 250;
+pub(crate) const MEDIA_SHUTDOWN_BUDGET_MS: u64 = crate::aux_audio::Controller::SHUTDOWN_BUDGET_MS
+    + AudioPumpThread::STOP_BUDGET_MS + EngineTasks::SHUTDOWN_BUDGET_MS + RESOURCE_SNAPSHOT_BUDGET_MS;
+
 /// 外部（Kotlin 侧）投喂给引擎的数据事件。
 pub enum SourceEvent {
     CarWithTouch(TouchInput),
@@ -36,6 +40,7 @@ pub enum SourceEvent {
     VideoBacklogDropped { frames: usize, bytes: usize, oldest_ms: u64 },
     RequestHostUi,
     RequestViewArea(crate::display_layout::ViewRequest),
+    OfferFocus(crate::receiver_ui::FocusOffer),
     CancelSelfAsr(u64),
     RequestAudioOwnership(PlaybackIntent, std::time::Instant),
     PhoneMediaPlayback { playing: bool, at: std::time::Instant },
@@ -49,11 +54,12 @@ pub enum SourceEvent {
     VoiceAudioInit { rate:u32, channels:u8 },
     VoiceAudioData { rate:u32, channels:u8, data:Vec<u8> },
     VoiceAudioStop,
+    ResetNavigationAudio,
     AuxFallback { kind:crate::aux_setup::Kind, samples:Vec<i16> },
     /// 音频流停止。
     AudioStop { tts: bool },
     /// 一包 PCM（16-bit 小端，交错）。
-    AudioData { tts: bool, rate: u32, channels: u8, data: Vec<u8>, received_at: std::time::Instant },
+    AudioData { tts: bool, rate: u32, channels: u8, data: Vec<u8>, received_at: std::time::Instant, capture_nanos: Option<u64> },
 }
 
 /// 引擎配置（SettingsStore.engineConfigJson 的反序列化目标）。
@@ -71,6 +77,8 @@ pub struct EngineConfig {
     pub fps: u32,
     #[serde(default = "default_true")]
     pub enable_audio: bool,
+    #[serde(default)]
+    pub independent_navigation_audio: bool,
     #[serde(default)]
     pub audio_codec: String,
     #[serde(default)]
@@ -102,6 +110,8 @@ pub struct EngineConfig {
     #[serde(default)]
     pub head_unit_profile: String,
     #[serde(default)]
+    pub bmw_id85_siri_prewarm: bool,
+    #[serde(default)]
     pub mbux_screen_bootstrap: bool,
     #[serde(default)]
     pub id9_screen_bootstrap: bool,
@@ -117,6 +127,8 @@ pub struct EngineConfig {
     pub system_carlife_source: bool,
     #[serde(default)]
     pub system_carlife_call_audio: bool,
+    #[serde(default, alias = "bmw_id85_self_call_audio")]
+    pub self_call_audio: bool,
     #[serde(default)]
     pub hu_bt_address: String,
     #[serde(default)]
@@ -131,6 +143,10 @@ pub struct EngineConfig {
     pub carwith_cached_canvas: bool,
     #[serde(default)]
     pub carwith_cached_max_fps: Option<u32>,
+    #[serde(default)]
+    pub carwith_recover_missing_first_frame: bool,
+    #[serde(default)]
+    pub carwith_source_max_edge: Option<u32>,
     #[serde(default)]
     pub carwith_navigation_token: u64,
     #[serde(default)]
@@ -172,8 +188,19 @@ impl EngineConfig {
         self.fps.clamp(1, 60)
     }
 
+    pub(crate) fn carwith_source_max_edge(&self) -> Option<u32> {
+        self.carwith_source_max_edge.filter(|edge| {
+            self.carlife_source && !self.system_carlife_source && !self.denso_outback_hint &&
+                (640..=1920).contains(edge)
+        })
+    }
+
     fn carlife_call_audio_enabled(&self) -> bool {
         self.carlife_source && (!self.system_carlife_source || self.system_carlife_call_audio)
+    }
+
+    fn call_audio_enabled(&self) -> bool {
+        self.carlife_call_audio_enabled() || (!self.carlife_source && self.self_call_audio)
     }
 }
 
@@ -187,7 +214,7 @@ fn carlife_call_audio_is_opt_in_for_the_system_source() {
     let enabled = |json: &serde_json::Value| {
         serde_json::from_value::<EngineConfig>(json.clone())
             .unwrap()
-            .carlife_call_audio_enabled()
+            .call_audio_enabled()
     };
     assert!(!enabled(&json));
     json["system_carlife_call_audio"] = true.into();
@@ -201,6 +228,15 @@ fn carlife_call_audio_is_opt_in_for_the_system_source() {
     assert!(!enabled(&json));
     json["system_carlife_call_audio"] = true.into();
     assert!(enabled(&json));
+    json["carlife_source"] = false.into();
+    json["bmw_id85_self_call_audio"] = true.into();
+    assert!(enabled(&json));
+    json.as_object_mut().unwrap().remove("bmw_id85_self_call_audio");
+    json["self_call_audio"] = true.into();
+    assert!(enabled(&json));
+    json["carlife_source"] = true.into();
+    json["system_carlife_call_audio"] = false.into();
+    assert!(!enabled(&json));
 }
 
 fn default_true() -> bool {
@@ -213,12 +249,22 @@ pub(crate) fn route_display_key(
     local_key: impl FnOnce(u32),
 ) {
     if crate::consumer_hid::is_phone_key(key) {
-        if let Some(hub) = hub { hub.handle_phone_key(key); }
-        else { crate::emit_hid_log(&format!("PHONE-KEY: usage=0x{key:x} dropped source=self")); }
+        if let Some(hub) = hub.filter(|hub| !hub.is_system_source()) { hub.handle_phone_key(key); }
+        else { local_key(key); }
         return;
     }
     if !hub.is_some_and(|hub| hub.handle_console_key(key)) {
         local_key(key);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn phone_hid_reaches_local_call_control_and_retains_its_usage_page() {
+    for key in [crate::consumer_hid::PHONE_HOOK, crate::consumer_hid::PHONE_DROP] {
+        let mut received = None;
+        route_display_key(None, key, |key| received = Some(key));
+        assert_eq!(received, Some(key));
     }
 }
 
@@ -235,8 +281,8 @@ pub async fn run_engine(
     control_stream: tokio::net::TcpStream,
     factory: Arc<dyn SocketProvider>,
     touch_tx: mpsc::UnboundedSender<TouchInput>,
-    key_tx: mpsc::UnboundedSender<u32>,
-    mut key_rx: mpsc::UnboundedReceiver<u32>,
+    key_tx: mpsc::UnboundedSender<crate::media_key::QueuedKey>,
+    mut key_rx: mpsc::UnboundedReceiver<crate::media_key::QueuedKey>,
     mut source_rx: mpsc::UnboundedReceiver<SourceEvent>,
     shutdown: Arc<crate::shutdown::EngineShutdown>,
     touch_size: Arc<Mutex<(u32, u32)>>,
@@ -252,13 +298,17 @@ pub async fn run_engine(
 
     // ---- 分发器：外部事件 → 视频泵 / 音频泵 ----
     let (host_ui_tx, mut host_ui_rx) = mpsc::channel::<()>(1);
+    let (focus_tx, mut focus_rx) = mpsc::channel(1);
     let (view_tx, view_rx) = mpsc::channel::<crate::display_layout::ViewRequest>(1);
     let (audio_claim_tx, mut audio_claim_rx) = mpsc::channel::<(PlaybackIntent, std::time::Instant)>(4);
     let (video_tx, video_rx) = crate::video_queue::channel();
     let video_queue_observer = video_rx.observer();
     let (audio_tx, audio_rx) = mpsc::unbounded_channel::<SourceEvent>();
     let fallback_audio_tx=audio_tx.clone();
-    let auxiliary_input=Arc::new(crate::aux_audio::Input::default());
+    let auxiliary_input = Arc::new(crate::aux_audio::Input::new(
+        cfg.carlife_source && !cfg.system_carlife_source,
+        cfg.head_unit_profile == "bmw_id85" && cfg.independent_navigation_audio,
+    ));
 
     // ---- CarWith 模式：把本机 CarLife（CarWith）的 H.264 / PCM 灌进同一条事件流 ----
     // 与自绘 UI 的区别只在"源"：视频帧来源换成 CarLife 的 8240 通道，音频换成 9240/9241/9242。
@@ -295,15 +345,19 @@ pub async fn run_engine(
                             }
                             CarLifeEvent::SourceReset { .. } => {
                                 *carwith_touch_size.lock() = (0, 0);
-                                crate::emit_carwith_navigation(navigation_token, None, true);
-                                let _ = voice_keys.send(crate::voice_key::RESET); let _ = vtx.send(SourceEvent::ResetVideoSource);
+                                crate::emit_carwith_navigation(navigation_token, None, true, None);
+                                let _ = voice_keys.send(crate::voice_key::RESET.into()); let _ = vtx.send(SourceEvent::ResetVideoSource);
                                 let _=atx.send(SourceEvent::AudioStop{tts:false});
-                                let _=atx.send(SourceEvent::AudioStop{tts:true});
+                                let _=atx.send(SourceEvent::ResetNavigationAudio);
                                 let _=atx.send(SourceEvent::VoiceAudioStop);
                             }
                             CarLifeEvent::VideoReplay => {let _=vtx.send(SourceEvent::ReplayVideoSource);}
-                            CarLifeEvent::NavigationReset => crate::emit_carwith_navigation(navigation_token, None, true),
-                            CarLifeEvent::Navigation(update) => crate::emit_carwith_navigation(navigation_token, update.as_ref(), false),
+                            CarLifeEvent::NavigationReset => crate::emit_carwith_navigation(navigation_token, None, true, None),
+                            CarLifeEvent::NavigationAudioReset => { let _ = atx.send(SourceEvent::ResetNavigationAudio); }
+                            CarLifeEvent::NavigationReplay(replay) => {
+                                replay.with_current(|update, sampled_at| crate::emit_carwith_navigation(navigation_token, Some(update), false, Some(sampled_at)));
+                            }
+                            CarLifeEvent::Navigation(update) => crate::emit_carwith_navigation(navigation_token, update.as_ref(), false, None),
                             CarLifeEvent::VideoFrame { pts_us, data } => {
                                 let _ = vtx.send(SourceEvent::VideoFrameTagged { pts_us, data, codec:crate::video_format::VideoCodec::H264, origin });
                             }
@@ -329,7 +383,7 @@ pub async fn run_engine(
                                 let _ = atx.send(SourceEvent::AudioStop { tts });
                             }
                             CarLifeEvent::AudioData { tts, rate, channels, data, received_at } => {
-                                let _ = atx.send(SourceEvent::AudioData { tts, rate, channels, data, received_at });
+                                let _ = atx.send(SourceEvent::AudioData { tts, rate, channels, data, received_at, capture_nanos: None });
                             }
                             CarLifeEvent::Handshake => emit_log("CARLIFE: 握手完成（CarWith）"),
                             CarLifeEvent::ClientLeft { video } => {
@@ -345,6 +399,7 @@ pub async fn run_engine(
     let input_hub=carwith_hub.clone();
     let carwith_voice=cfg.carlife_source;
     let system_voice_enabled=cfg.carlife_source && cfg.system_carlife_source;
+    let bmw_id85_siri_prewarm = cfg.bmw_id85_siri_prewarm;
     let voice_auxiliary_input=auxiliary_input.clone();
     tasks.spawn(async move {
         let mut voice=crate::voice_key::VoiceKey::default();
@@ -367,16 +422,16 @@ pub async fn run_engine(
                 biased;
                 _=key_stop.notified()=>return,
                 key=key_rx.recv()=>match key {
-                    Some(crate::voice_key::RESET)=>{voice.reset();system_voice.reset();voice_epoch=None;},
+                    Some(key) if key.usage == crate::voice_key::RESET=>{voice.reset();system_voice.reset();voice_epoch=None;},
                     Some(key)=>{
-                        if let Some(action)=crate::voice_key::action(key) {
-                            if system_voice_enabled && input_hub.as_ref().and_then(|hub|hub.system_voice_epoch()).is_some() {
+                        if let Some(event)=crate::voice_key::event(key.usage) {
+                            if system_voice_enabled {
                                 let epoch=input_hub.as_ref().and_then(|hub|hub.system_voice_epoch());
                                 if epoch!=voice_epoch {system_voice.reset();voice_epoch=epoch;}
                                 if epoch.is_none() {continue;}
-                                let keys=system_voice.receive(action,system_clock.elapsed().as_millis() as u64);
+                                let keys=system_voice.receive(event,system_clock.elapsed().as_millis() as u64,bmw_id85_siri_prewarm);
                                 if !send_system_voice(epoch,keys) {system_voice.reset();}
-                            } else if voice.receive(action,clock.elapsed().as_millis() as u64) {
+                            } else if voice.receive(event,clock.elapsed().as_millis() as u64) {
                                 crate::emit_hid_log(&format!("VOICE-KEY: action=Start source={}",if voice_probe.is_some() {"car-microphone-probe"} else if carwith_voice {"CarWith"} else {"phone-assistant"}));
                                 if let Some(probe) = voice_probe.as_ref() {
                                     probe.toggle();
@@ -385,7 +440,9 @@ pub async fn run_engine(
                                 } else {crate::emit_voice_assistant();}
                             }
                         } else {
-                            route_display_key(input_hub.as_deref(), key, crate::emit_media_key);
+                            route_display_key(input_hub.as_deref(), key.usage, |_| {
+                                key.dispatch(crate::emit_media_key, crate::run_media_key);
+                            });
                         }
                     },
                     None=>return,
@@ -419,6 +476,7 @@ pub async fn run_engine(
                             if let Some(mic)=&microphone_cancel {mic.cancel_asr(id);}
                         }
                         Some(SourceEvent::RequestHostUi) => { let _ = host_ui_tx.try_send(()); }
+                        Some(SourceEvent::OfferFocus(offer)) => { let _ = focus_tx.try_send(offer); }
                         Some(SourceEvent::RequestViewArea(request)) => { let _ = view_tx.try_send(request); }
                         Some(SourceEvent::RequestAudioOwnership(intent, at)) => {
                             if let Err(error) = claims.try_send((intent, at)) {
@@ -435,6 +493,7 @@ pub async fn run_engine(
                                     | SourceEvent::VoiceAudioInit { .. }
                                     | SourceEvent::VoiceAudioData { .. }
                                     | SourceEvent::VoiceAudioStop
+                                    | SourceEvent::ResetNavigationAudio
                                     | SourceEvent::AuxFallback{..}
                                     | SourceEvent::AudioStop { .. }
                                     | SourceEvent::AudioData { .. }
@@ -457,7 +516,7 @@ pub async fn run_engine(
     let video_stats = Arc::new(Mutex::new(PumpStat::default()));
     tasks.spawn(video_pump(stop.clone(), video_stats.clone(), cfg.screen_resource_lifecycle,
         pipeline.clone(), screen_ready_rx, video_rx, cfg.carlife_source.then(|| cfg.head_unit_profile.clone()), cfg.carwith_fps(),
-        cfg.carlife_source.then_some(cfg.carwith_source_owner)));
+        cfg.carlife_source.then_some(cfg.carwith_source_owner), cfg.carwith_source_max_edge()));
 
     // ---- 音频泵：重采样 + 闪避混音 + RTP ----
     let (audio_out_tx, audio_out_rx) = tokio::sync::oneshot::channel::<AudioOut>();
@@ -477,8 +536,15 @@ pub async fn run_engine(
             let mut last_audio_tick=tokio::time::Instant::now();
             let mut last_log=tokio::time::Instant::now()-Duration::from_secs(10);
             loop {
+                let (packets, signal_packets, payload_bytes) = {
+                    let audio = aus.lock();
+                    (audio.packets, audio.signal_packets, audio.payload_bytes)
+                };
                 let (mut snapshot, queue_report) = {
                     let mut health = health.lock();
+                    // The route-change diagnostic reads these same session totals.
+                    health.audio_packets_written = packets;
+                    health.audio_signal_packets = signal_packets;
                     let report = video_queue_observer.report(health.video_tcp.as_ref().map(|tcp| tcp.connection_id));
                     (health.snapshot(), report)
                 };
@@ -488,14 +554,10 @@ pub async fn run_engine(
                     snapshot.video_actual_fps = Some(snapshot.video_frames_written.saturating_sub(previous) as f64 /
                         now.duration_since(then).as_secs_f64().max(0.001));
                 }
-                {
-                    let a=aus.lock();
-                    snapshot.audio_packets_written=a.packets; snapshot.audio_signal_packets=a.signal_packets;
-                    snapshot.audio_kbps=(a.payload_bytes.saturating_sub(last_audio_bytes) as f64 * 8.0 /
-                        last_audio_tick.elapsed().as_secs_f64().max(0.001) / 1000.0).round() as u64;
-                    last_audio_bytes=a.payload_bytes;
-                    last_audio_tick=tokio::time::Instant::now();
-                }
+                snapshot.audio_kbps=(payload_bytes.saturating_sub(last_audio_bytes) as f64 * 8.0 /
+                    last_audio_tick.elapsed().as_secs_f64().max(0.001) / 1000.0).round() as u64;
+                last_audio_bytes=payload_bytes;
+                last_audio_tick=tokio::time::Instant::now();
                 snapshot.wifi_iap2=crate::wifi_iap2::phase(snapshot.wifi_id);
                 let now_ms=crate::timing::monotonic_nanos()/1_000_000;
                 if let Some(report) = queue_report { report.log(snapshot.generation, now_ms); }
@@ -515,6 +577,7 @@ pub async fn run_engine(
     // 编码画布尺寸：/info 报到车机真实尺寸后写入，编码器回报后覆盖
     let encoder_size: Arc<Mutex<(u32, u32)>> =
         Arc::new(Mutex::new((cfg.width.max(2), cfg.height.max(2))));
+    let call_audio_enabled = cfg.call_audio_enabled();
     let params = AirplayParams {
         car_ip: cfg.car_ip.clone(),
         airplay_port: cfg.airplay_port,
@@ -526,6 +589,8 @@ pub async fn run_engine(
         receiver_model: cfg.receiver_model.clone(),
         receiver_previously_connected: cfg.receiver_previously_connected,
         enable_audio: cfg.enable_audio,
+        call_audio_enabled,
+        independent_navigation_audio: cfg.independent_navigation_audio,
         audio_codec: cfg.audio_codec.clone(),
         video_codec: cfg.video_codec.clone(),
         bmw_capabilities: cfg.bmw_capabilities,
@@ -569,8 +634,12 @@ pub async fn run_engine(
     let outcome = tokio::select! {
         biased;
         _ = shutdown.wait() => {
+            let iap_deadline = tokio::time::Instant::now() + crate::wifi_iap2::WifiIap2::DRAIN_BUDGET;
             audio_task.stop().await;
             if let Some(mut cleanup) = pending_cleanup {
+                if shutdown.graceful() {
+                    if let Some(iap) = cleanup.wifi_iap2.as_mut() { iap.drain_until(iap_deadline).await; }
+                }
                 cleanup.stop(shutdown.graceful()).await;
             }
             return Ok(());
@@ -586,6 +655,7 @@ pub async fn run_engine(
         screen_ready_tx,
         &mut pending_cleanup,
         receiver_audio_generation.clone(),
+        auxiliary_input.clone(),
         ) => match result {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -599,10 +669,10 @@ pub async fn run_engine(
     // Requests share the encrypted control channel, with their own CSeq; feedback continues independently.
     let mut auxiliary=outcome.aux_audio.map(|session| {
         let mut controller = crate::aux_audio::Controller::spawn(session,auxiliary_input.clone(),main_audio_tx.clone(),fallback_audio_tx,shutdown.clone());
-        if cfg.carlife_call_audio_enabled() { controller.arm_calls(main_audio_tx); }
+        if call_audio_enabled { controller.arm_calls(main_audio_tx); }
         controller
     });
-    let keepalive = outcome.keepalive;
+    let mut keepalive = outcome.keepalive;
     let mut teardown = outcome.teardown_streams;
     let resource_session = outcome.resource_session;
     let audio_stream_type = outcome.audio.as_ref().map(|audio| audio.stream_type());
@@ -650,6 +720,10 @@ pub async fn run_engine(
         loop {
             tokio::select! {
                 _ = stop_ui.notified() => return,
+                offer = focus_rx.recv() => {
+                    let Some(offer) = offer else { return; };
+                    if let Some(session) = control.focus_transfer.get() { session.send(&control, offer).await; }
+                }
                 request = host_ui_rx.recv() => {
                     if request.is_none() { return; }
                     let body = crate::bplist::encode(&crate::bplist::Value::dict(vec![
@@ -699,6 +773,7 @@ pub async fn run_engine(
 
     // 等待停止信号
     shutdown.wait().await;
+    let iap_deadline = tokio::time::Instant::now() + crate::wifi_iap2::WifiIap2::DRAIN_BUDGET;
     emit_state("stopping", "引擎停止");
     // 停媒体泵后才发业务 TEARDOWN，控制通道保留到应答/超时，最后再解绑网络。
     let remaining_auxiliary=if let Some(auxiliary)=auxiliary.as_mut() {auxiliary.shutdown().await} else {Vec::new()};
@@ -709,9 +784,14 @@ pub async fn run_engine(
     }
     audio_task.stop().await;
     tasks.shutdown().await;
+    if shutdown.graceful() {
+        // The iAP writer drains concurrently with the media workers. Keep their existing
+        // shutdown budget and do not extend the subsequent RTSP teardown deadlines.
+        keepalive.drain_iap2_until(iap_deadline).await;
+    }
     drop(keepalive);
     if let Some(session) = resource_session {
-        if let Ok(current) = tokio::time::timeout(Duration::from_millis(250), session.resource_teardown(final_audio_type)).await {
+        if let Ok(current) = tokio::time::timeout(Duration::from_millis(RESOURCE_SNAPSHOT_BUDGET_MS), session.resource_teardown(final_audio_type)).await {
             teardown = current;
         }
     }
@@ -733,12 +813,17 @@ fn merge_auxiliary_teardown(streams: &mut Vec<crate::bplist::Value>, pending: &[
 pub use crate::aux_audio::MainCommand;
 use crate::aux_audio::RealtimeReplacement;
 
+fn main_pcm_ownership(output: Option<&AudioOut>, auxiliary: &crate::aux_audio::Input)
+    -> Option<crate::buffered_ownership::Ownership> {
+    output.and_then(AudioOut::rtp_ownership)
+        .or_else(|| auxiliary.buffered_owner.get().map(|owner| *owner.borrow()))
+}
+
 fn refresh_main_pcm_ownership(
     output: Option<&AudioOut>, auxiliary: &crate::aux_audio::Input, mixed_generation: &mut Option<u64>,
     media_mix: &mut VecDeque<i16>, media_remain: &mut PcmToStereo,
 ) -> Option<crate::buffered_ownership::Ownership> {
-    let state = output.and_then(AudioOut::rtp_ownership)
-        .or_else(|| auxiliary.buffered_owner.get().map(|owner| *owner.borrow()))?;
+    let state = main_pcm_ownership(output, auxiliary)?;
     // First SETUP can adopt media prepared at the same mixer rate. A prior
     // take, including one before SETUP, invalidates both queued PCM and its resampler.
     if !state.owned || mixed_generation.map_or(state.losses != 0, |old| old != state.losses) {
@@ -749,6 +834,17 @@ fn refresh_main_pcm_ownership(
     Some(state)
 }
 
+fn select_audio_clock(window:&mut crate::audio_clock::ClockWindow, output:Option<&AudioOut>,paused:bool,
+    source_epoch:u64,source_frames:u64,queue:crate::audio_clock::MediaQueue) {
+    let scope=output.and_then(|sender|sender.clock_scope(paused,source_epoch));
+    if window.scope()!=scope {
+        match output.and_then(|sender|sender.clock_observation(paused,source_epoch,source_frames,queue)) {
+            Some((scope,snapshot))=>window.select(Some(scope),Some(snapshot)),
+            None=>window.select(None,None),
+        }
+    }
+}
+
 async fn audio_pump(
     stop_a:Arc<Notify>, stats:Arc<Mutex<AudioPumpStat>>, claims:mpsc::Sender<(PlaybackIntent,std::time::Instant)>,
     audio_out_rx:tokio::sync::oneshot::Receiver<AudioOut>, audio_rx:mpsc::UnboundedReceiver<SourceEvent>,
@@ -756,6 +852,7 @@ async fn audio_pump(
     pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
 ) {
     let mut out: Option<AudioOut> = None;
+    let mut levels = crate::audio_levels::MainAudioLevels::default();
     let mut paused = false;
     let mut hold_mixed_voice = false;
     let mut commands_open = true;
@@ -784,12 +881,39 @@ async fn audio_pump(
     let mut audio_errors: u64 = 0;
     let mut mixed_generation = None;
     let mut rate_mark = std::time::Instant::now();
-    let mut mixed = [0i16; SPF * 4];
+    const MAX_TICK_SAMPLES: usize = SPF * 2 * (1 + crate::audio_pacing::MAX_RECOVERY_BLOCKS);
+    let mut mixed = [0i16; MAX_TICK_SAMPLES];
     let mut pacing = crate::audio_pacing::PacingTrace::new();
     let mut media_queue_trace = crate::audio_pacing::MediaQueueTrace::default();
+    let mut clock_window=crate::audio_clock::ClockWindow::default();
+    let mut clock_source_frames=0u64;
+    let mut clock_source_epoch=0u64;
+    let mut clock_source_changed_ns = 0;
+    let mut navigation_probe: Option<crate::nav_media_diagnostics::MediaProbe> = None;
+    let mut realtime_flush_ack = auxiliary.realtime_flush_ack.subscribe();
     loop {
         let sender_id = out.as_ref().and_then(|a| a.pacing_id);
         let rtsp = sender_id.map(|id| id.rtsp).or_else(|| pipeline.lock().control_trace_id);
+        if let Some(probe) = navigation_probe.as_ref() {
+            let scope = out.as_ref().and_then(|sender| sender.clock_scope(paused, clock_source_epoch));
+            let current = probe.is_current(scope, auxiliary.navigation_source_epoch());
+            if !current || crate::timing::monotonic_nanos() >= probe.deadline_ns() {
+                let mut probe = navigation_probe.take().unwrap();
+                let aac = out.as_mut().and_then(|sender| {
+                    probe.observe_feedback(sender.navigation_feedback(probe.generation()));
+                    sender.finish_navigation_diagnostics(probe.ack_ns())
+                });
+                let scope = out.as_ref().and_then(|sender| sender.clock_scope(paused, clock_source_epoch));
+                if current && probe.is_current(scope, auxiliary.navigation_source_epoch()) && probe.call_current() {
+                    emit_log(&probe.report(aac));
+                }
+            }
+        }
+        // Pacing's optional retirement log does not indicate whether its stream changed.
+        levels.select_stream(rtsp, sender_id.map(|id| id.stream_id));
+        levels.select_ownership(main_pcm_ownership(out.as_ref(), &auxiliary).map(|state| (state.losses, state.owned)), paused);
+        select_audio_clock(&mut clock_window,out.as_ref(),paused,clock_source_epoch,clock_source_frames,
+            crate::audio_clock::MediaQueue { generation: mixed_generation, rate: mix_rate, frames: media_mix.len()/2 });
         if let Some(line) = pacing.select_stream(rtsp, sender_id.map(|id| id.stream_id)) {
             emit_log(&line);
         }
@@ -808,8 +932,18 @@ async fn audio_pump(
         tokio::select! {
             _ = stop_a.notified() => return,
             command = commands.recv(), if commands_open => match command {
+                Some(MainCommand::ObserveNavigationTeardown(marker)) => {
+                    let Some(sender) = out.as_mut() else { continue; };
+                    let scope = sender.clock_scope(paused, clock_source_epoch);
+                    if let Some(probe) = crate::nav_media_diagnostics::MediaProbe::open(marker, scope,
+                        clock_source_changed_ns, auxiliary.navigation_source_epoch(), crate::timing::monotonic_nanos()) {
+                        sender.arm_navigation_diagnostics(probe.ack_ns(), probe.deadline_ns());
+                        navigation_probe = Some(probe);
+                    }
+                }
                 Some(MainCommand::Pause { reply, hold_mixed_voice: hold_voice }) => {
                     if reply.is_closed() {continue;}
+                    if let Some(sender)=out.as_mut() {sender.invalidate_media_diagnostics();}
                     // The transition drops the old sender before remote TEARDOWN.
                     // Publish invalidation with the ACK so recovery cannot see the old
                     // failure after the caller releases the transition lock.
@@ -957,8 +1091,11 @@ async fn audio_pump(
                         let pcm: Vec<_> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
                         PcmToStereo::default().push(&pcm,48000,2,mix_rate,queue);
                     }
-                    let overflow=queue.len().saturating_sub(limit);
-                    if overflow>0 {queue.drain(..overflow);}
+                    let overflow = trim_mixed_pcm(queue, limit);
+                    match kind {
+                        crate::aux_setup::Kind::Navigation => pacing.dropped.tts_overflow += overflow as u64,
+                        crate::aux_setup::Kind::Speech => pacing.dropped.voice_overflow += overflow as u64,
+                    }
                 }
                 Some(SourceEvent::VoiceAudioInit {rate,channels}) => {
                     auxiliary.init(crate::aux_setup::Kind::Speech,rate,channels);
@@ -967,7 +1104,11 @@ async fn audio_pump(
                 }
                 Some(SourceEvent::VoiceAudioData {rate,channels,data}) => {
                     let accepted=match auxiliary.push(crate::aux_setup::Kind::Speech,rate,channels,&data) {
-                        crate::aux_audio::Route::Mix=>voice.push(rate,channels,&data,mix_rate,hold_mixed_voice),
+                        crate::aux_audio::Route::Mix => {
+                            let overflow = voice.push(rate, channels, &data, mix_rate, hold_mixed_voice);
+                            pacing.dropped.voice_overflow += overflow.unwrap_or_default() as u64;
+                            overflow.is_some()
+                        }
                         crate::aux_audio::Route::Independent=>true,
                         crate::aux_audio::Route::Drop=>false,
                     };
@@ -985,6 +1126,8 @@ async fn audio_pump(
                     // A new source session may reclaim only an ANYTIME grant. TTS and
                     // continuous PCM never masquerade as a user-initiated media request.
                     if !tts {
+                        clock_source_epoch=clock_source_epoch.wrapping_add(1);
+                        clock_source_changed_ns = crate::timing::monotonic_nanos();
                         auxiliary.media_restart();
                         if let Err(error) = claims.try_send((PlaybackIntent::MediaInit, std::time::Instant::now())) {
                             emit_log(&format!("AUDIO-RESOURCE: claim user=false queue rejected: {error}"));
@@ -1001,17 +1144,26 @@ async fn audio_pump(
                     }
                     stats.lock().playing = true;
                 }
-                Some(SourceEvent::AudioStop { tts }) => {
-                    if tts {
-                        auxiliary.stop(crate::aux_setup::Kind::Navigation);
-                        tts_mix.clear(); tts_remain.clear();
+                Some(end @ (SourceEvent::AudioStop { tts: true } | SourceEvent::ResetNavigationAudio)) => {
+                    tts_remain.clear();
+                    // Normal STOP closes input. Completed stereo frames still belong to this source.
+                    if matches!(end, SourceEvent::ResetNavigationAudio) {
+                        auxiliary.reset_navigation_source();
+                        tts_mix.clear();
                     } else {
-                        auxiliary.media_stopped();
-                        media_mix.clear(); media_remain.clear();
-                        if tts_mix.is_empty() && voice.mix.is_empty() { last_audio_at = None; }
+                        auxiliary.stop(crate::aux_setup::Kind::Navigation);
                     }
                 }
-                Some(SourceEvent::AudioData { tts, rate, channels, data, received_at }) => {
+                Some(SourceEvent::AudioStop { tts: false }) => {
+                    clock_source_epoch=clock_source_epoch.wrapping_add(1);
+                    clock_source_changed_ns = crate::timing::monotonic_nanos();
+                    if let Some(sender)=out.as_mut() {sender.invalidate_media_diagnostics();}
+                    auxiliary.media_stopped();
+                    media_mix.clear(); media_remain.clear();
+                    if let Some(sender) = out.as_mut() { sender.clear_media_recovery_fade(); }
+                    if tts_mix.is_empty() && voice.mix.is_empty() { last_audio_at = None; }
+                }
+                Some(SourceEvent::AudioData { tts, rate, channels, data, received_at, capture_nanos }) => {
                     let intake = std::time::Instant::now();
                     let intake_ns = crate::timing::monotonic_nanos();
                     if tts {
@@ -1025,7 +1177,13 @@ async fn audio_pump(
                         // while select is suspended, with old audio still in transit.
                         let ownership = refresh_main_pcm_ownership(out.as_ref(), &auxiliary,
                             &mut mixed_generation, &mut media_mix, &mut media_remain);
-                        if paused || ownership.is_some_and(|state| !state.accepts_pcm(received_at)) { continue; }
+                        levels.select_ownership(ownership.map(|state| (state.losses, state.owned)), paused);
+                        let accepted = !paused && ownership.is_none_or(|state| state.accepts_pcm(received_at));
+                        levels.observe_media(&data, accepted);
+                        if !accepted { continue; }
+                        if let Some(probe) = &mut navigation_probe {
+                            probe.observe_input(crate::timing::monotonic_at(received_at), capture_nanos, &data);
+                        }
                     }
                     let (fmt, remain, mix) = if tts {
                         (&mut tts_fmt, &mut tts_remain, &mut tts_mix)
@@ -1045,13 +1203,13 @@ async fn audio_pump(
                     let appended = mix.len() - queued_before;
                     // Half a second of interleaved stereo at the negotiated rate.
                     let cap = mix_rate as usize;
-                    let overflow = mix.len().saturating_sub(cap);
-                    if overflow > 0 {
-                        mix.drain(..overflow);
-                    }
-                    if !tts {
-                        media_queue_trace.observe_push(queued_before / 2, appended / 2, overflow / 2,
-                            received_at, sender_id.map(|id| id.setup_accepted_at), &mut pacing.dropped);
+                    let overflow = trim_mixed_pcm(mix, cap);
+                    if tts {
+                        pacing.dropped.tts_overflow += overflow as u64;
+                    } else {
+                        clock_source_frames=clock_source_frames.saturating_add((appended/2) as u64);
+                        media_queue_trace.observe_timed_push(queued_before / 2, appended / 2, overflow,
+                            received_at, capture_nanos, sender_id.map(|id| id.setup_accepted_at), &mut pacing.dropped);
                         let span = crate::audio_pacing::StageSpan::since(intake_ns);
                         pacing.costs.pcm_enqueue.observe(span);
                         pacing.costs.pcm_dispatch.observe(crate::audio_pacing::StageSpan::from_end(
@@ -1063,6 +1221,9 @@ async fn audio_pump(
                 None => return,
             },
             _ = sync_tick.tick() => {
+                if let (Some(probe), Some(sender)) = (&mut navigation_probe, &out) {
+                    probe.observe_feedback(sender.navigation_feedback(probe.generation()));
+                }
                 // 2s 没有新 PCM 就回待机，避免停止播放后芯片一直显示播放中
                 if last_audio_at.map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true) {
                     stats.lock().playing = false;
@@ -1071,52 +1232,61 @@ async fn audio_pump(
                 // 时间基与 TimingServer 的 timesync 应答同源（进程级单调钟）。
                 if let Some(a) = out.as_mut() {
                     let started = std::time::Instant::now();
-                    let _ = a.send_sync_now(crate::timing::monotonic_nanos()).await;
+                    let _ = a.send_main_periodic_sync().await;
                     pacing.costs.sync_us = pacing.costs.sync_us.max(started.elapsed().as_micros());
                 }
             }
             scheduled = tick.tick() => {
                 let ownership = refresh_main_pcm_ownership(out.as_ref(), &auxiliary,
                     &mut mixed_generation, &mut media_mix, &mut media_remain);
+                levels.select_ownership(ownership.map(|state| (state.losses, state.owned)), paused);
                 let generation = ownership.map(|state| state.losses);
                 // Keep this snapshot through mixing and encoding, including any awaits.
                 let rtp_generation = ownership.filter(|state| state.owned).map(|state| state.losses);
+                let playback_generation = out.as_ref().filter(|audio| audio.realtime_flush_enabled)
+                    .and_then(|_| auxiliary.flush_playback_generation());
                 let now=tokio::time::Instant::now();
-                let defer_voice = hold_mixed_voice && !out.as_ref().is_some_and(AudioOut::owns_audio);
+                let main_owned = out.as_ref().is_some_and(AudioOut::owns_audio);
+                let defer_voice = hold_mixed_voice && !main_owned;
                 voice.update_hold(now, defer_voice);
                 let wake_ns = crate::timing::monotonic_nanos();
                 let missed=crate::audio_pacing::missed_source_frames(scheduled,now,mix_rate);
                 let late = now.saturating_duration_since(scheduled);
                 let realtime = out.as_ref().is_some_and(|a| matches!(a.stream_type(), 100 | 102));
-                let recovered = if realtime && out.as_ref().is_some_and(AudioOut::owns_audio) {
-                    crate::audio_pacing::recoverable_source_frames(late, mix_rate, media_mix.len() / 2)
-                } else { 0 };
-                let skipped = missed - recovered;
-                let recovery_deadline = (recovered != 0).then(||
-                    scheduled.into_std() + crate::audio_pacing::RECOVERY_DEADLINE);
-                pacing.observe_tick(missed, skipped, late);
+                let mut ready_media = media_mix.len() / 2;
+                let current_due = crate::audio_pacing::current_pcm_due(scheduled.into_std(), missed, mix_rate);
+                let nbt_handover_gap = ownership.and_then(|state| out.as_ref()?.nbt_regained_at(state))
+                    .is_some_and(|regained| scheduled.into_std() < regained);
+                let (recovered, skipped, discard, first_due) = if missed > 0 && nbt_handover_gap {
+                    // The fresh queue belongs to the new grant. Skip the old slots
+                    // without consuming the current block as catch-up for the borrow.
+                    (0, missed, ready_media.saturating_sub(SPF), current_due)
+                } else if missed > 0 &&
+                    out.as_ref().is_some_and(|audio| audio.supports_main_recovery() && audio.owns_audio()) {
+                    let recent = if late >= crate::audio_pacing::RECOVERY_DEADLINE {
+                        media_queue_trace.recent_frames(ready_media, now.into_std())
+                    } else { 0 };
+                    let plan = crate::audio_pacing::plan_recovery(scheduled.into_std(), now.into_std(), mix_rate, ready_media, recent);
+                    (plan.recovered, plan.skipped, plan.discard, plan.first_due)
+                } else { (0, missed, missed.min(ready_media as u64) as usize, current_due) };
+                let recovery_deadline = (recovered != 0).then(|| first_due + crate::audio_pacing::RECOVERY_DEADLINE);
                 pacing.costs.wake.observe(crate::audio_pacing::StageSpan::from_end(
                     wake_ns, late.as_nanos(), crate::audio_pacing::thread_id()));
-                pacing.recovered += recovered;
+                pacing.recovered += recovered as u64;
+                let mut dropped_media = false;
                 if skipped>0 {
                     if realtime {
-                        let expired = ((skipped as u128 * 2).min(media_mix.len() as u128)) as usize;
-                        media_mix.drain(..expired);
-                        pacing.expired_media += (expired / 2) as u64;
+                        media_mix.drain(..discard * 2);
+                        ready_media -= discard;
+                        pacing.expired_media += discard as u64;
+                        dropped_media = discard != 0;
                     }
-                    let tts_drop=((skipped as u128*2).min(tts_mix.len() as u128)) as usize;
-                    tts_mix.drain(..tts_drop);
-                    pacing.dropped.tts+=(tts_drop/2) as u64;
-                    if !hold_mixed_voice {
-                        let voice_drop=((skipped as u128*2).min(voice.mix.len() as u128)) as usize;
-                        voice.mix.drain(..voice_drop); pacing.dropped.voice+=(voice_drop/2) as u64;
-                        voice.remain.clear();
-                    }
-                    tts_remain.clear();
+                    // A missed media slot advances the RTP clock. Mixed navigation and
+                    // speech still play from their queue heads on the next available slot.
                     if let Some(a)=out.as_mut() {
                         if a.skip_source_frames(skipped) {
                             let started = std::time::Instant::now();
-                            let _ = a.send_sync_now(crate::timing::monotonic_nanos()).await;
+                            let _ = a.send_main_gap_sync(first_due, rtp_generation).await;
                             pacing.costs.sync_us = pacing.costs.sync_us.max(started.elapsed().as_micros());
                         }
                     }
@@ -1125,32 +1295,81 @@ async fn audio_pump(
                 if duck_hold > 0 { duck_hold -= 1; }
                 if auxiliary.independent(crate::aux_setup::Kind::Navigation) {tts_mix.clear();tts_remain.clear();}
                 if auxiliary.independent(crate::aux_setup::Kind::Speech) {voice.mix.clear();voice.remain.clear();}
+                let aux_without_media = if ready_media != 0 {
+                    None
+                } else if !defer_voice && !voice.mix.is_empty() {
+                    Some(crate::aux_setup::Kind::Speech)
+                } else if !tts_mix.is_empty() {
+                    Some(crate::aux_setup::Kind::Navigation)
+                } else {
+                    None
+                };
+                pacing.observe_tick(missed, skipped, late, aux_without_media);
                 let tts_active = !tts_mix.is_empty() || !voice.mix.is_empty();
                 if tts_active { duck_hold = 40; } // ~410ms 尾音保持
                 let target = if duck_hold > 0 { 0.25f32 } else { 1.0f32 };
                 gain += (target - gain) * 0.15;
 
-                let mixed = &mut mixed[..(SPF + recovered as usize) * 2];
+                let media_clock = out.as_ref().filter(|sender| sender.scheduled_main_clock && ready_media > 0)
+                    .and_then(|_| media_queue_trace.head_clock(media_mix.len() / 2, mix_rate));
+                let aac_probe = navigation_probe.as_ref().filter(|_| !tts_active &&
+                    out.as_ref().is_some_and(AudioOut::uses_realtime_aac_worker))
+                    .and_then(|probe| {
+                        let frames = SPF + recovered;
+                        media_queue_trace.diagnostic_pcm_since(media_mix.len() / 2, frames, probe.ack_ns())
+                            .then(|| probe.ack_ns())
+                    });
+                let mixed = &mut mixed[..(SPF + recovered) * 2];
+                let defer_pcm_mix = recovered != 0 && out.as_ref().is_some_and(AudioOut::uses_realtime_pcm);
+                let defer_aux = defer_pcm_mix ||
+                    ((!tts_mix.is_empty() || !defer_voice && !voice.mix.is_empty()) &&
+                        out.as_ref().is_some_and(AudioOut::uses_realtime_aac_worker));
+                let mut media_fade = out.as_mut().and_then(|sender| {
+                    sender.observe_media_tick(rtp_generation, missed != 0, dropped_media);
+                    if defer_pcm_mix { None } else { sender.media_recovery_fade() }
+                });
                 for i in 0..mixed.len() / 2 {
                     // 混音队列里是**交错立体声**（每帧含 L、R 两个样本）。
                     // 之前每帧只取一个样本再左右都填它——只消费了一半数据、还把立体声
                     // 压成单声道，听感就是沙沙声 + 断续（现场 2026-10-23 23:10 定位）。
-                    let ml = take_or_zero(&mut media_mix);
-                    let mr = take_or_zero(&mut media_mix);
-                    let tl = take_or_zero(&mut tts_mix);
-                    let tr = take_or_zero(&mut tts_mix);
-                    let (vl, vr) = if defer_voice { (0, 0) } else {
-                        (take_or_zero(&mut voice.mix), take_or_zero(&mut voice.mix))
+                    let (ml, mr, media_gain) = if i < ready_media {
+                        (take_or_zero(&mut media_mix), take_or_zero(&mut media_mix),
+                            gain * media_fade.as_deref_mut().map_or(1.0, |fade| fade.gain()))
+                    } else {
+                        (0, 0, gain)
                     };
-                    mixed[i * 2] = mix_audio_sample(ml,tl,vl,gain);
-                    mixed[i * 2 + 1] = mix_audio_sample(mr,tr,vr,gain);
+                    if defer_pcm_mix {
+                        // The PCM sender checks the catch-up deadline before applying the media gain.
+                        mixed[i * 2] = ml;
+                        mixed[i * 2 + 1] = mr;
+                    } else if defer_aux || !main_owned {
+                        mixed[i * 2] = mix_audio_sample(ml, 0, 0, media_gain);
+                        mixed[i * 2 + 1] = mix_audio_sample(mr, 0, 0, media_gain);
+                    } else {
+                        let tl = take_or_zero(&mut tts_mix);
+                        let tr = take_or_zero(&mut tts_mix);
+                        let (vl, vr) = if defer_voice { (0, 0) } else {
+                            (take_or_zero(&mut voice.mix), take_or_zero(&mut voice.mix))
+                        };
+                        mixed[i * 2] = mix_audio_sample(ml,tl,vl,media_gain);
+                        mixed[i * 2 + 1] = mix_audio_sample(mr,tr,vr,media_gain);
+                    }
                 }
                 hold_mixed_voice = defer_voice;
                 stats.lock().ducking = duck_hold > 0;
+                levels.observe_prepared(mixed, gain, defer_pcm_mix, defer_aux);
                 let mix = crate::audio_pacing::StageSpan::since(mix_started);
                 pacing.costs.mix_us = pacing.costs.mix_us.max(u128::from(mix.duration_ns() / 1_000));
                 pacing.costs.mix.observe(mix);
                 if let Some(a) = out.as_mut() {
+                    a.main_playback_generation = playback_generation;
+                    if a.realtime_flush_enabled && realtime_flush_ack.has_changed().unwrap_or(false) {
+                        if let Some(cut) = *realtime_flush_ack.borrow_and_update() {
+                            if auxiliary.flush_playback_generation() == Some(cut.playback_generation) { a.confirm_realtime_flush(cut); }
+                        }
+                    }
+                    a.main_pcm_capture_nanos = media_clock.and_then(|clock| clock.1);
+                    a.main_aac_probe = aac_probe;
                     // 静音时也发包：保持 RTP 时钟连续（车机按包排播）
                     let before = a.packets_sent();
                     let send_started = std::time::Instant::now();
@@ -1158,15 +1377,25 @@ async fn audio_pump(
                     let result = if a.buffered_failed() {
                         Err(std::io::Error::other("buffered playback control failed"))
                     } else {
-                        let current_due = crate::audio_pacing::current_pcm_due(scheduled.into_std(), missed, mix_rate);
-                        a.send_main_tick(mixed, generation, recovery_deadline, current_due, rtp_generation).await
+                        let aux_mix = defer_aux.then(|| crate::audio_out::MainAudioMix {
+                            navigation: &mut tts_mix, speech: (!defer_voice).then_some(&mut voice.mix),
+                            media_gain: gain,
+                        });
+                        a.send_main_tick_with_recovery(mixed, generation, recovery_deadline, current_due, rtp_generation, aux_mix).await
                     };
+                    if a.realtime_flush_enabled {
+                        let current_playback = if result.is_ok() && duck_hold == 0 { auxiliary.flush_playback_generation() } else { None };
+                        if let Some(cut) = a.take_realtime_flush(current_playback) {
+                            auxiliary.realtime_flush.send_replace(Some(cut));
+                        }
+                    }
                     pacing.costs.send_us = pacing.costs.send_us.max(send_started.elapsed().as_micros());
                     if let Some(costs) = a.io_costs.take() {
                         pacing.costs.aac.merge(costs.aac);
                         pacing.costs.udp.merge(costs.udp);
                     }
                     pacing.expired_aac += std::mem::take(&mut a.expired_aac_frames);
+                    pacing.aac_input_overflow += std::mem::take(&mut a.aac_queue_dropped_frames);
                     pacing.expired_media += std::mem::take(&mut a.expired_pcm_frames);
                     if let Err(error)=result {
                         if a.stream_type() == 103 {
@@ -1190,7 +1419,35 @@ async fn audio_pump(
                     counters.payload_bytes = a.payload_bytes_sent();
                     counters.signal_packets += a.tick_signal_packets(mixed, written);
                 }
-                if let Some(line) = pacing.periodic() { emit_log(&line); }
+                if let Some(line) = pacing.periodic() {
+                    emit_log(&line);
+                    // Ownership may change during a send await. Do not label an old window
+                    // with the current grant or carry it over a quick take/return.
+                    let report_ownership = main_pcm_ownership(out.as_ref(), &auxiliary);
+                    levels.select_ownership(report_ownership.map(|state| (state.losses, state.owned)), paused);
+                    let report_owned = report_ownership.map_or_else(|| out.as_ref().is_some_and(AudioOut::owns_audio), |state| state.owned);
+                    // This is the prepared block, not receiver playback or a successful RTP write.
+                    emit_log(&format!("AUDIO-LEVEL: RTSP#{} stream={:?} type={:?} {} owner_phone={report_owned} stage=prepared_not_receiver mono_ns={}",
+                        rtsp.unwrap_or(0), sender_id.map(|id| id.stream_id), out.as_ref().map(AudioOut::stream_type),
+                        levels.take_report(),
+                        crate::timing::monotonic_nanos()));
+                    if let Some(line) = out.as_mut().and_then(AudioOut::take_aac_level_report) { emit_log(&line); }
+                    let queue = crate::audio_clock::MediaQueue { generation: mixed_generation, rate: mix_rate, frames: media_mix.len()/2 };
+                    if let Some((scope,snapshot))=out.as_ref().and_then(|sender|sender.clock_observation(paused,clock_source_epoch,clock_source_frames,queue)) {
+                        if clock_window.scope()!=Some(scope) {clock_window.select(Some(scope),Some(snapshot));}
+                        else if let Some(line)=clock_window.report(snapshot) {emit_log(&line);}
+                    }
+                    if let Some(line)=out.as_mut().and_then(AudioOut::take_aac_selfcheck_report) {emit_log(&line);}
+                    if let (Some(id), Some(anchor)) = (sender_id, out.as_ref().and_then(AudioOut::main_audio_anchor)) {
+                        let video_clock = pipeline.lock().main_video_clock;
+                        if let Some((conn, video_pts_us, video_write_ns)) = video_clock {
+                            let head = media_queue_trace.head_clock(media_mix.len() / 2, mix_rate);
+                            emit_log(&format!("AV-CLOCK: RTSP#{} audio_stream={} rtp={} sample_ns={} capture_ns={:?} pcm_head_ingress_ns={:?} video_conn={} video_pts_us={} video_write_ns={} receiver_presentation=unknown",
+                                id.rtsp, id.stream_id, anchor.rtp, anchor.nanos, anchor.capture_nanos, head.map(|clock| clock.0),
+                                conn, video_pts_us, video_write_ns));
+                        }
+                    }
+                }
                 // 每秒报一次实际发包速率：48000/352 ≈ 136/s。低于它就是漏拍，
                 // 接收端会表现为 late/discontinuity 增长、听感断续。
                 if rate_mark.elapsed() >= Duration::from_secs(1) {
@@ -1231,12 +1488,15 @@ pub(crate) async fn video_pump(
     mut screen_ready_rx: mpsc::Receiver<crate::screen_session::ScreenCommand>,
     video_rx: crate::video_queue::Receiver,
     carwith_profile: Option<String>, fps:u32, source_owner:Option<u64>,
+    carwith_source_max_edge: Option<u32>,
 ) {
     let diagnostic_phase = VideoLogLease(source_owner.and_then(crate::carwith_source::diagnostic_phase));
     let transcode = carwith_profile.is_some();
     let mut converter = crate::video_transcode::Router::for_carwith_profile(
         carwith_profile.as_deref(), fps, crate::video_transcode::hardware_factory(),
     );
+    converter.source_max_edge = carwith_source_max_edge;
+    let source_budget = source_owner.and_then(crate::carwith_source::observe_source_budget);
     let mut converted=std::collections::VecDeque::new();
     let mut sender: Option<ScreenSender> = None;
     let mut commands_open = true;
@@ -1251,9 +1511,15 @@ pub(crate) async fn video_pump(
     let mut recovering_backlog = false;
     let mut waiting_for_live_sync = false;
     let mut last_backlog_request = None;
+    let mut capacity_warning_shown = false;
+    let mut capacity_reported_ready = false;
     // 16ms tick：仅用于 keepAlive 节拍（真帧由视频泵推送）
     let mut tick = tokio::time::interval(Duration::from_millis(16));
     loop {
+        if !capacity_warning_shown && sender.is_some() && converter.hardware_capacity_blocks_video() {
+            capacity_warning_shown = true;
+            emit_state("carwith_video_capacity", "unavailable");
+        }
         let outback_projection = video_pipeline.lock().outback_projection;
         if converter.set_outback_projection(outback_projection) {
             converted.clear();
@@ -1407,6 +1673,16 @@ pub(crate) async fn video_pump(
                                 crate::screen::RecoveryAccessUnit::Skip => continue,
                             }
                         }
+                        if let (Some(budget), Some(s)) = (&source_budget, sender.as_mut()) {
+                            let selected = *budget.borrow();
+                            if converter.set_source_budget(selected) {
+                                s.reset_source();
+                                if origin == FrameOrigin::Live {
+                                    s.note_keyframe_request("source_budget");
+                                    if let Some(owner) = source_owner { crate::carwith_source::request_fresh_video(owner); }
+                                }
+                            }
+                        }
                         if let Some(s) = &sender {
                             s.observe_source_sync(&data, pts_us, codec, origin, video_rx.last_dequeue_age_ms());
                         }
@@ -1470,9 +1746,19 @@ pub(crate) async fn video_pump(
                         }
                         let written_frames = s.frames_sent() - before_frames;
                         if written_frames > 0 {
-                            if let Some((projection, content)) = converter.outback_content() {
+                            if capacity_warning_shown || (converter.is_source_limited() && !capacity_reported_ready) {
+                                capacity_warning_shown = false;
+                                capacity_reported_ready = true;
+                                emit_state("carwith_video_capacity", "available");
+                            }
+                            {
                                 let mut pipeline = video_pipeline.lock();
-                                if pipeline.outback_projection == Some(projection) { pipeline.outback_presented = Some(content); }
+                                if let Some(conn) = s.connection_id() {
+                                    pipeline.main_video_clock = Some((conn, pts, crate::timing::monotonic_nanos()));
+                                }
+                                if let Some((projection, content)) = converter.outback_content() {
+                                    if pipeline.outback_projection == Some(projection) { pipeline.outback_presented = Some(content); }
+                                }
                             }
                             diagnostic_phase.set_streaming(true);
                             if recovering_backlog {
@@ -1557,6 +1843,21 @@ mod video_pump_tests {
 
     use super::*;
     #[test]
+    fn native_configs_without_navigation_audio_preference_use_mixing() {
+        let mut json = serde_json::json!({
+            "device_id":"test","car_ip":"127.0.0.1","airplay_port":7000,
+            "width":1920,"height":720,"fps":60,"identity_path":"unused",
+        });
+        let config: EngineConfig = serde_json::from_value(json.clone()).unwrap();
+        assert!(!config.independent_navigation_audio);
+        assert!(config.enable_audio);
+
+        json["independent_navigation_audio"] = serde_json::json!(true);
+        let config: EngineConfig = serde_json::from_value(json).unwrap();
+        assert!(config.independent_navigation_audio);
+    }
+
+    #[test]
     fn obsolete_recovery_flags_do_not_enable_the_new_experiment() {
         let mut json=serde_json::json!({
             "device_id":"test","car_ip":"127.0.0.1","airplay_port":7000,
@@ -1584,7 +1885,7 @@ mod video_pump_tests {
         let stats = Arc::new(Mutex::new(PumpStat::default()));
         let stop = Arc::new(Notify::new());
         let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
-        let pump = tokio::spawn(video_pump(stop, stats, true, pipeline, rx, video_rx, None, 30, None));
+        let pump = tokio::spawn(video_pump(stop, stats, true, pipeline, rx, video_rx, None, 30, None, None));
         commands.send(crate::screen_session::ScreenCommand::Install(ScreenSender::new(
             phone.into_split().1, crate::screen::ScreenCipher::ChaCha([7; 32]), 1920, 720, false,
         ))).await.unwrap();
@@ -1633,7 +1934,7 @@ mod video_pump_tests {
         sender.attach_diagnostics(pipeline.clone(), 8);
         commands.send(crate::screen_session::ScreenCommand::Install(sender)).await.unwrap();
         let pump = tokio::spawn(video_pump(Arc::new(Notify::new()), stats.clone(), true, pipeline.clone(),
-            rx, video_rx, None, 30, None));
+            rx, video_rx, None, 30, None, None));
         tokio::task::yield_now().await;
         let trace = pipeline.lock().keyframe_trace.upgrade().expect("installed sender trace");
 
@@ -1659,7 +1960,7 @@ mod video_pump_tests {
             let (commands,rx)=mpsc::channel(2);let (source,video_rx)=crate::video_queue::channel();
             let stats=Arc::new(Mutex::new(PumpStat::default()));let stop=Arc::new(Notify::new());
             let pipeline=Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
-            let pump=crate::callback_context::spawn(video_pump(stop.clone(),stats.clone(),recovery,pipeline,rx,video_rx,None,30,None));
+            let pump=crate::callback_context::spawn(video_pump(stop.clone(),stats.clone(),recovery,pipeline,rx,video_rx,None,30,None,None));
             commands.send(crate::screen_session::ScreenCommand::Install(ScreenSender::new(
                 write,crate::screen::ScreenCipher::ChaCha([7;32]),1920,720,false,
             ))).await.unwrap();
@@ -1706,6 +2007,8 @@ struct AudioPumpThread {
 }
 
 impl AudioPumpThread {
+    const STOP_BUDGET_MS: u64 = 500;
+
     async fn start(shutdown: Arc<crate::shutdown::EngineShutdown>,
         pump: impl std::future::Future<Output = ()> + Send + 'static) -> std::io::Result<Self> {
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
@@ -1740,8 +2043,22 @@ impl AudioPumpThread {
 
     async fn stop(self) {
         drop(self.cancel);
-        let _ = self.done.await;
+        if tokio::time::timeout(Duration::from_millis(Self::STOP_BUDGET_MS), self.done).await.is_err() {
+            emit_log("SESSION-CLOSE: audio thread stop timed out; continuing control cleanup");
+        }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_blocked_audio_thread_cannot_block_session_teardown() {
+    let (cancel, stopped) = tokio::sync::oneshot::channel();
+    let (_complete, done) = tokio::sync::oneshot::channel();
+    let pump = AudioPumpThread { cancel, done };
+
+    tokio::time::timeout(Duration::from_secs(1), pump.stop()).await
+        .expect("session cleanup must continue even when the audio thread never signals completion");
+    assert!(stopped.await.is_err());
 }
 
 #[cfg(test)]
@@ -1790,13 +2107,15 @@ async fn forced_engine_abort_keeps_completion_pending_until_audio_thread_exits()
 }
 
 impl EngineTasks {
+    const SHUTDOWN_BUDGET_MS: u64 = 250;
+
     fn spawn(&mut self, future: impl std::future::Future<Output = ()> + Send + 'static) {
         self.0.push(crate::callback_context::spawn(future));
     }
     async fn shutdown(&mut self) {
         for task in &self.0 { task.abort(); }
         let tasks = std::mem::take(&mut self.0);
-        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        let _ = tokio::time::timeout(Duration::from_millis(Self::SHUTDOWN_BUDGET_MS), async {
             for task in tasks { let _ = task.await; }
         }).await;
     }
@@ -1856,23 +2175,36 @@ impl VoicePcm {
         // the larger bound while the backlog drains after media is restored.
         if holding || self.mix.len() > regular { 10 * regular } else { regular }
     }
-    fn push(&mut self,rate:u32,channels:u8,data:&[u8],mix_rate:u32,holding:bool)->bool {
-        if self.format!=Some((rate,channels)) {return false;}
+    fn push(&mut self,rate:u32,channels:u8,data:&[u8],mix_rate:u32,holding:bool)->Option<usize> {
+        if self.format!=Some((rate,channels)) {return None;}
         let limit = self.queue_limit(mix_rate, holding);
         self.remain.push(data,rate,channels,mix_rate,&mut self.mix);
-        let overflow=self.mix.len().saturating_sub(limit);
-        if overflow>0 {self.mix.drain(..overflow);}
-        true
+        Some(trim_mixed_pcm(&mut self.mix, limit))
     }
 }
 
+// Queues are interleaved stereo. Retire whole frames and report frames, not samples.
+fn trim_mixed_pcm(queue: &mut VecDeque<i16>, sample_limit: usize) -> usize {
+    let overflow = (queue.len() / 2).saturating_sub(sample_limit / 2);
+    if overflow != 0 { queue.drain(..overflow * 2); }
+    overflow
+}
+
 fn mix_audio_sample(media:i16,tts:i16,voice:i16,gain:f32)->i16 {
-    ((media as f32*gain) as i32+tts as i32+voice as i32).clamp(i16::MIN as i32,i16::MAX as i32) as i16
+    crate::audio_out::mix_media_sample(media, i32::from(tts) + i32::from(voice), gain)
 }
 
 #[cfg(test)]
 mod voice_mix_tests {
     use super::*;
+    #[test]
+    fn mixed_queue_overflow_retires_only_the_oldest_whole_frames() {
+        let mut queue = VecDeque::from([-1, 1, -2, 2, -3, 3]);
+        assert_eq!(trim_mixed_pcm(&mut queue, 6), 0);
+        queue.extend([-4, 4, -5, 5]);
+        assert_eq!(trim_mixed_pcm(&mut queue, 6), 2);
+        assert_eq!(queue, [-3, 3, -4, 4, -5, 5]);
+    }
     #[test]
     fn carlife_44100_media_clock_and_waveform_are_independent_of_packet_size() {
         let raw: Vec<_> = (0..44_100).flat_map(|i| {
@@ -1898,21 +2230,21 @@ mod voice_mix_tests {
     fn voice_end_preserves_tail_and_new_init_cannot_replay_old_reply() {
         let mut voice=VoicePcm::default();
         let pcm=1500i16.to_le_bytes().repeat(160);
-        assert!(!voice.push(16000,1,&pcm,48000,false));
+        assert_eq!(voice.push(16000,1,&pcm,48000,false), None);
         voice.init(16000,1);
-        assert!(voice.push(16000,1,&pcm,48000,false));
+        assert_eq!(voice.push(16000,1,&pcm,48000,false), Some(0));
         let queued=voice.mix.len(); assert!(queued>0);
         voice.stop();
         assert_eq!(voice.mix.len(),queued);
-        assert!(!voice.push(16000,1,&pcm,48000,false));
+        assert_eq!(voice.push(16000,1,&pcm,48000,false), None);
         assert_eq!(mix_audio_sample(0,0,take_or_zero(&mut voice.mix),0.25),1500);
         voice.init(4000,1);
-        assert!(voice.push(4000,1,&pcm,48000,false));
+        assert_eq!(voice.push(4000,1,&pcm,48000,false), Some(0));
         assert!(voice.mix.len()>queued);
         voice.init(48000,2);
         assert!(voice.mix.is_empty());
-        assert!(!voice.push(16000,1,&pcm,48000,false));
-        assert!(voice.push(48000,2,&[1;500000],48000,false));
+        assert_eq!(voice.push(16000,1,&pcm,48000,false), None);
+        assert_eq!(voice.push(48000,2,&[1;500000],48000,false), Some(101_000));
         assert_eq!(voice.mix.len(),TARGET_RATE as usize);
     }
     #[test]
@@ -1921,15 +2253,15 @@ mod voice_mix_tests {
         let pcm = 1500i16.to_le_bytes().repeat(160);
         let start = tokio::time::Instant::now();
         voice.init(16000, 1);
-        assert!(voice.push(16000, 1, &pcm, 48000, true));
+        assert_eq!(voice.push(16000, 1, &pcm, 48000, true), Some(0));
         voice.update_hold(start, true);
         voice.update_hold(start + Duration::from_secs(4), true);
         assert!(!voice.mix.is_empty());
         voice.update_hold(start + Duration::from_secs(5), false);
         assert!(voice.mix.is_empty());
-        assert!(!voice.push(16000, 1, &pcm, 48000, false));
+        assert_eq!(voice.push(16000, 1, &pcm, 48000, false), None);
         voice.init(16000, 1);
-        assert!(voice.push(16000, 1, &pcm, 48000, false));
+        assert_eq!(voice.push(16000, 1, &pcm, 48000, false), Some(0));
     }
     #[test]
     fn independent_voice_is_audible_with_silent_media_and_saturates_with_tts() {
@@ -1974,7 +2306,9 @@ struct AudioPumpStat {
 pub enum CarLifeEvent {
     GoToDesktop,
     Navigation(Option<crate::carlife::navigation::NavigationUpdate>),
+    NavigationReplay(crate::carwith_source::NavigationReplay),
     NavigationReset,
+    NavigationAudioReset,
     SourceReset { cache_cleared: Option<Arc<Notify>> },
     /// Replay for a new screen transport without resetting active audio/navigation.
     VideoReplay,
@@ -2139,7 +2473,7 @@ mod main_audio_command_tests {
                 data.resize((4800 + 19200) * 4, 0);
                 data.extend(1200i16.to_le_bytes().repeat(4800 * 2));
             }
-            events.send(SourceEvent::AudioData { received_at: std::time::Instant::now(),
+            events.send(SourceEvent::AudioData { capture_nanos: None, received_at: std::time::Instant::now(),
                 tts: false, rate: 48000, channels: 2, data }).unwrap();
             for _ in 0..32 {
                 if stats.lock().playing { break; }
@@ -2302,7 +2636,7 @@ mod main_audio_command_tests {
         let(first,peer,local)=output().await;assert!(ready.send(first).is_ok());
         let mut packet=[0;4096];tokio::time::timeout(Duration::from_secs(1),peer.recv(&mut packet)).await.unwrap().unwrap();
         assert_eq!(pipeline.lock().activation_snapshot("SCREEN_SETUP").unwrap().main_audio_stream_type, Some(100));
-        events.send(SourceEvent::AudioData{received_at:std::time::Instant::now(),tts:false,rate:48000,channels:2,data:10000i16.to_le_bytes().repeat(12000)}).unwrap();
+        events.send(SourceEvent::AudioData{ capture_nanos: None,received_at:std::time::Instant::now(),tts:false,rate:48000,channels:2,data:10000i16.to_le_bytes().repeat(12000)}).unwrap();
         let(ack,done)=tokio::sync::oneshot::channel();
         commands.send(MainCommand::Pause { reply: ack, hold_mixed_voice: false }).unwrap();
         let outgoing = tokio::time::timeout(Duration::from_millis(250), done).await.unwrap().unwrap();
@@ -2345,7 +2679,7 @@ mod main_audio_command_tests {
         let mut packet = [0;4096];
         tokio::time::timeout(Duration::from_secs(1),peer.recv(&mut packet)).await.unwrap().unwrap();
         for (received_at, sample) in [(before_take, -901i16), (std::time::Instant::now(), 300i16)] {
-            events.send(SourceEvent::AudioData { tts:false, rate:48000, channels:2, received_at,
+            events.send(SourceEvent::AudioData { capture_nanos: None, tts:false, rate:48000, channels:2, received_at,
                 data:sample.to_le_bytes().repeat(4096) }).unwrap();
         }
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -2390,7 +2724,7 @@ mod main_audio_command_tests {
                 let task = crate::callback_context::spawn(audio_pump(Arc::default(), Arc::default(),
                     claims, rx, audio, cmd, input, test_pipeline()));
                 let enqueue = |sample: i16, count, received_at| {
-                    events.send(SourceEvent::AudioData { tts: false, rate: 48000, channels: 2,
+                    events.send(SourceEvent::AudioData { capture_nanos: None, tts: false, rate: 48000, channels: 2,
                         received_at, data: sample.to_le_bytes().repeat(count) }).unwrap();
                 };
                 let mut wire = [0; 8192];
@@ -2433,6 +2767,47 @@ mod main_audio_command_tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn mixed_navigation_drains_completed_utterances_in_order() {
+        let (sender, peer, _) = output().await;
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let (events, audio) = mpsc::unbounded_channel();
+        let (_commands, cmd) = mpsc::unbounded_channel();
+        let (claims, mut claimed) = mpsc::channel(4);
+        let task = tokio::spawn(audio_pump(Arc::default(), Arc::default(), claims, rx, audio, cmd,
+            Arc::default(), test_pipeline()));
+        assert!(ready.send(sender).is_ok());
+        let mut packet = [0; 4096];
+        peer.recv(&mut packet).await.unwrap();
+
+        let pcm = |value: i16| SourceEvent::AudioData { tts: true, rate: 48_000, channels: 2,
+            data: value.to_le_bytes().repeat(SPF * 2), capture_nanos: None, received_at: std::time::Instant::now() };
+        events.send(SourceEvent::AudioInit { tts: true, rate: 48_000, channels: 2 }).unwrap();
+        events.send(pcm(9000)).unwrap();
+        events.send(SourceEvent::ResetNavigationAudio).unwrap();
+        for sample in [1234i16, 2345] {
+            events.send(SourceEvent::AudioInit { tts: true, rate: 48_000, channels: 2 }).unwrap();
+            events.send(pcm(sample)).unwrap();
+            events.send(SourceEvent::AudioStop { tts: true }).unwrap();
+            events.send(pcm(-1000)).unwrap(); // Late PCM after STOP must stay silent.
+        }
+        // The media claim confirms the pump consumed both STOPs before the next tick.
+        events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+        claimed.recv().await.unwrap();
+        for expected in [1234i16, 2345, 0] {
+            tokio::time::advance(crate::audio_pacing::period(48_000)).await;
+            let n = peer.recv(&mut packet).await.unwrap();
+            let nonce = u64::from_le_bytes(packet[n-8..n].try_into().unwrap());
+            let pcm = crate::crypto::chacha_open(&[7; 32], &crate::crypto::nonce64(nonce),
+                &packet[12..n-8], &packet[4..12]).unwrap();
+            assert_eq!(pcm.len(), SPF * 4);
+            assert!(pcm.chunks_exact(2).all(|value| value == expected.to_be_bytes()),
+                "expected a full RTP packet of {expected}, got first sample {}", i16::from_be_bytes([pcm[0], pcm[1]]));
+        }
+        task.abort();
+        let _ = task.await;
+    }
+
     #[tokio::test]
     async fn navigation_and_speech_mix_at_both_negotiated_pcm_rates() {
         for mix_rate in [44100,48000] {
@@ -2451,7 +2826,7 @@ mod main_audio_command_tests {
             // Left-only stereo navigation and mono speech should produce different L/R sums.
             let nav:Vec<_>=[1000i16,0].into_iter().flat_map(i16::to_le_bytes).collect();
             events.send(SourceEvent::AudioInit{tts:true,rate:24000,channels:2}).unwrap();
-            events.send(SourceEvent::AudioData{received_at:std::time::Instant::now(),tts:true,rate:24000,channels:2,data:nav.repeat(4800)}).unwrap();
+            events.send(SourceEvent::AudioData{ capture_nanos: None,received_at:std::time::Instant::now(),tts:true,rate:24000,channels:2,data:nav.repeat(4800)}).unwrap();
             events.send(SourceEvent::VoiceAudioInit{rate:16000,channels:1}).unwrap();
             events.send(SourceEvent::VoiceAudioData{rate:16000,channels:1,data:2000i16.to_le_bytes().repeat(3200)}).unwrap();
             tokio::time::timeout(Duration::from_secs(1),async {
@@ -2464,6 +2839,141 @@ mod main_audio_command_tests {
             }).await.expect("both navigation and speech must reach stereo media RTP");
             task.abort(); let _=task.await;
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn realtime_pcm_skip_preserves_mixed_navigation_and_speech_samples() {
+        for navigation in [true, false] {
+            let (sender, peer, _) = output().await;
+            let (ready, rx) = tokio::sync::oneshot::channel();
+            let (events, audio) = mpsc::unbounded_channel();
+            let (_commands, cmd) = mpsc::unbounded_channel();
+            let (claims, mut claimed) = mpsc::channel(4);
+            let task = tokio::spawn(audio_pump(Arc::default(), Arc::default(), claims, rx, audio, cmd,
+                Arc::default(), test_pipeline()));
+            assert!(ready.send(sender).is_ok());
+            let mut packet = [0; 4096];
+            peer.recv(&mut packet).await.unwrap();
+            let initial_ts = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+
+            let input: Vec<_> = (1000i16..1240).flat_map(i16::to_le_bytes).collect();
+            let mut expected = VecDeque::new();
+            let mut reference = PcmToStereo::default();
+            reference.push(&input, 16_000, 1, 48_000, &mut expected);
+            let init = if navigation { SourceEvent::AudioInit { tts: true, rate: 16_000, channels: 1 } }
+                else { SourceEvent::VoiceAudioInit { rate: 16_000, channels: 1 } };
+            let pcm = |data: &[u8]| if navigation {
+                SourceEvent::AudioData { tts: true, rate: 16_000, channels: 1, data: data.to_vec(),
+                    capture_nanos: None, received_at: std::time::Instant::now() }
+            } else {
+                SourceEvent::VoiceAudioData { rate: 16_000, channels: 1, data: data.to_vec() }
+            };
+            events.send(init).unwrap();
+            // 118 mono samples yield one RTP block and leave an interpolation
+            // endpoint in the resampler for the next source packet.
+            let split = 118 * size_of::<i16>();
+            events.send(pcm(&input[..split])).unwrap();
+            let slot = crate::audio_pacing::period(48_000);
+            for (index, delay) in [Duration::from_millis(50), slot].into_iter().enumerate() {
+                if index == 1 { events.send(pcm(&input[split..])).unwrap(); }
+                // Synchronize with intake without adding anything to the media queue.
+                events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+                claimed.recv().await.unwrap();
+                tokio::time::advance(delay).await;
+                let n = peer.recv(&mut packet).await.unwrap();
+                let ts = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+                if index == 0 {
+                    assert_ne!(packet[1] & 0x80, 0, "missed slots must still produce an RTP gap");
+                    assert!(ts.wrapping_sub(initial_ts) > SPF as u32);
+                }
+                let nonce = u64::from_le_bytes(packet[n-8..n].try_into().unwrap());
+                let pcm = crate::crypto::chacha_open(&[7; 32], &crate::crypto::nonce64(nonce),
+                    &packet[12..n-8], &packet[4..12]).unwrap();
+                let samples: Vec<_> = pcm.chunks_exact(2).map(|bytes| i16::from_be_bytes([bytes[0], bytes[1]])).collect();
+                assert_eq!(samples.len(), SPF * 2);
+                for (offset, (actual, wanted)) in samples.into_iter().zip(expected.drain(..SPF * 2)).enumerate() {
+                    assert_eq!(actual, wanted, "navigation={navigation}, block={index}, sample={offset}");
+                }
+            }
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn realtime_pcm_skip_fades_media_without_fading_mixed_navigation() {
+        let (sender, peer, _) = output().await;
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let (events, audio) = mpsc::unbounded_channel();
+        let (_commands, cmd) = mpsc::unbounded_channel();
+        let (claims, mut claimed) = mpsc::channel(4);
+        let task = tokio::spawn(audio_pump(Arc::default(), Arc::default(), claims, rx, audio, cmd,
+            Arc::default(), test_pipeline()));
+        assert!(ready.send(sender).is_ok());
+        let mut packet = [0; 4096];
+        peer.recv(&mut packet).await.unwrap();
+        let refill = || {
+            for (tts, sample) in [(false, 8000i16), (true, 1000)] {
+                events.send(SourceEvent::AudioData { capture_nanos: None, received_at: std::time::Instant::now(), tts,
+                    rate: 48_000, channels: 2, data: sample.to_le_bytes().repeat(24_000) }).unwrap();
+            }
+            events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+        };
+        events.send(SourceEvent::AudioInit { tts: true, rate: 48_000, channels: 2 }).unwrap();
+        refill();
+        claimed.recv().await.unwrap();
+        let recv_pcm = || async {
+            let mut packet = [0; 4096];
+            let n = peer.recv(&mut packet).await.unwrap();
+            let nonce = u64::from_le_bytes(packet[n-8..n].try_into().unwrap());
+            let pcm = crate::crypto::chacha_open(&[7;32], &crate::crypto::nonce64(nonce), &packet[12..n-8], &packet[4..12]).unwrap();
+            let sample = |frame: usize| i16::from_be_bytes([pcm[frame * 4], pcm[frame * 4 + 1]]);
+            (packet[1] & 0x80 != 0, [sample(0), sample(120), sample(240), sample(SPF - 1)])
+        };
+        let drain_catch_up = || {
+            let mut wire = [0; 4096];
+            while peer.try_recv(&mut wire).is_ok() {}
+        };
+        let slot = crate::audio_pacing::period(48_000);
+        tokio::time::advance(slot * 2).await;
+        for _ in 0..2 {
+            let (marker, samples) = recv_pcm().await;
+            assert!(!marker, "successful catch-up keeps the RTP timeline continuous");
+            assert!(samples[0] > 1000 && samples.iter().all(|&value| value == samples[0]));
+        }
+        drain_catch_up();
+
+        // Missed slots within 60 ms now recover continuously. Force a real gap.
+        let stall = crate::audio_pacing::RECOVERY_DEADLINE + slot * 3;
+        tokio::time::advance(stall).await;
+        let (marker, [first, middle, end, last]) = recv_pcm().await;
+        assert!(marker, "the recovered packet must follow an RTP discontinuity");
+        assert_eq!(first, 1000, "navigation must retain its full level at the join");
+        assert!(first < middle && middle < end);
+        assert_eq!(end, last);
+        drain_catch_up();
+
+        for _ in 0..2 {
+            refill();
+            claimed.recv().await.unwrap();
+            tokio::time::advance(stall).await;
+            let (marker, samples) = recv_pcm().await;
+            assert!(marker);
+            assert!(samples[0] > 1000 && samples.iter().all(|&value| value == samples[0]),
+                "repeated skips must not restart the fade");
+            drain_catch_up();
+        }
+        for _ in 0..9 {
+            tokio::time::advance(slot).await;
+            assert!(!recv_pcm().await.0);
+        }
+        refill();
+        claimed.recv().await.unwrap();
+        tokio::time::advance(stall).await;
+        let (marker, samples) = recv_pcm().await;
+        assert!(marker);
+        assert_eq!(samples[0], 1000, "a separate stall must fade after stable playback");
+        task.abort();
     }
 
     #[tokio::test]
@@ -2555,7 +3065,7 @@ mod main_audio_command_tests {
         events.send(SourceEvent::VoiceAudioInit{rate:48000,channels:2}).unwrap();
         events.send(SourceEvent::VoiceAudioData{rate:48000,channels:2,data:1000i16.to_le_bytes().repeat(12000)}).unwrap();
         events.send(SourceEvent::AudioInit{tts:true,rate:48000,channels:2}).unwrap();
-        events.send(SourceEvent::AudioData{received_at:std::time::Instant::now(),tts:true,rate:48000,channels:2,data:2000i16.to_le_bytes().repeat(12000)}).unwrap();
+        events.send(SourceEvent::AudioData{ capture_nanos: None,received_at:std::time::Instant::now(),tts:true,rate:48000,channels:2,data:2000i16.to_le_bytes().repeat(12000)}).unwrap();
         tokio::time::timeout(Duration::from_secs(1),async {while !stats.lock().playing {tokio::task::yield_now().await;}}).await.unwrap();
         input.configure(&info, &[Kind::Speech,Kind::Navigation]);
         let(out,peer,_)=output().await;assert!(ready.send(out).is_ok());

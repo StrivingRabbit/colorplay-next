@@ -36,7 +36,13 @@ internal class EngineEventListener(
         deliver { target.onStats(fps, frames, kbps, audioPlaying, ducking) }
     override fun onNightMode(night: Boolean) = deliver { target.onNightMode(night) }
     override fun onReceiverUi(kind: String, payload: String) = deliver { target.onReceiverUi(kind, payload) }
-    override fun onMediaKey(usage: Int) = deliver { target.onMediaKey(usage) }
+    override fun onMediaKey(usage: Int) {
+        prepareMediaKeyInput(usage).run()
+    }
+    override fun prepareMediaKeyInput(usage: Int): Runnable {
+        val action = target.prepareMediaKey(usage)
+        return Runnable { deliver(action) }
+    }
     // Native holds its modes lock. The target orders this event with pause/retirement on the
     // separate audio lock and rechecks owner there; never wait for general callback delivery here.
     override fun onReceiverAudioTake(taken: Boolean) {
@@ -61,13 +67,17 @@ internal class EngineEventListener(
     }
     override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) =
         deliver { target.onIap2Start(id, deviceId, deviceName, profileId) }
-    override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long): Boolean {
+    override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
+        receivedAtMillis: Long, eventChannel: Boolean): Boolean {
         var accepted = false
-        deliver { accepted = target.onIap2Ingress(id, ticket, bytes, writtenSynAck) }
+        deliver { accepted = target.onIap2Ingress(id, ticket, bytes, writtenSynAck, receivedAtMillis, eventChannel) }
         return accepted
     }
     override fun acquireHudIap2Write(id: Long, generation: Long, ticket: Long): Long =
         if (gate.isCurrent(owner)) target.acquireHudIap2Write(id, generation, ticket) else 0L
+
+    override fun canStartIap2Write(id: Long, generation: Long, ticket: Long): Boolean =
+        gate.isCurrent(owner) && target.canStartIap2Write(id, generation, ticket)
     override fun onIap2ScreenSetupAccepted(id: Long) = deliver { target.onIap2ScreenSetupAccepted(id) }
     // Stop is already scoped by the Wi-Fi iAP2 ID. Retire the old worker even while waiting.
     override fun onIap2Stop(id: Long) = target.onIap2Stop(id)

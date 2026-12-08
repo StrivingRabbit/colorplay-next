@@ -48,6 +48,14 @@
     <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
     <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE" />
     <uses-feature android:name="android.software.companion_device_setup" android:required="false" />
+    <!-- Used when Android has authorized ongoing-call access for this app. -->
+    <uses-permission android:name="android.permission.MANAGE_ONGOING_CALLS" tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <!-- Optional access for paired CarPlay receivers' iAP2 favorites and recents subscriptions. -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
     <!-- 语音助手/音频采集（预留）：本机自采音频供后续推流链路使用，
          当前仅声明权限，不采集任何音频。 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -71,15 +79,21 @@
         <package android:name="com.oplus.carplus" />
         <package android:name="com.coloros.carplus" />
         <package android:name="com.baidu.carlife.oppo" />
+        <package android:name="com.vivo.carlauncher" />
+        <package android:name="com.vivo.car.networking" />
+        <package android:name="com.baidu.carlife.vivo" />
+        <package android:name="com.android.incallui" />
         <package android:name="com.samsung.android.carlink" />
         <package android:name="com.samsung.android.smartcarlink" />
         <package android:name="com.baidu.carlife.samsung" />
         <package android:name="com.baidu.carlife.honor" />
+        <package android:name="com.hihonor.auto" />
         <package android:name="com.baidu.carlife" />
         <package android:name="com.miui.voiceassist" />
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.autonavi.minimap" />
         <package android:name="com.baidu.BaiduMap" />
+        <package android:name="com.google.android.apps.maps" />
         <package android:name="com.tencent.qqmusic" />
         <package android:name="com.netease.cloudmusic" />
         <package android:name="com.luna.music" />
@@ -101,6 +115,7 @@
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:localeConfig="@xml/supported_locales"
         android:supportsRtl="true"
         android:theme="@style/Theme.HyperCar">
 
@@ -118,7 +133,7 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="fullUser"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|locale|layoutDirection"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -133,10 +148,19 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:resizeableActivity="true"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|locale|layoutDirection"
             android:theme="@style/Theme.HyperCar" />
 
         <!-- P1：音乐卡片的数据源。需要用户在系统设置里授予「通知使用权」。 -->
+        <service
+            android:name=".iap2.Iap2InCallService"
+            android:exported="true"
+            android:permission="android.permission.BIND_INCALL_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.InCallService" />
+            </intent-filter>
+        </service>
+
         <service
             android:name=".carui.MusicNotificationListener"
             android:exported="true"

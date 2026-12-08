@@ -1,8 +1,9 @@
 package io.github.hypercar.carui
 
-import kotlinx.coroutines.flow.MutableStateFlow
+import io.github.hypercar.R
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /** Coordinates are in receiver display pixels, independently of UI density/encoder alignment. */
 data class DisplayRect(val x: Int, val y: Int, val width: Int, val height: Int) {
@@ -28,8 +29,32 @@ enum class CarDockEdge {
     }
 }
 
+internal data class CarHomeArrangement(val dockEdge: CarDockEdge, val mapOnRight: Boolean)
+
+internal enum class CarDrivingMode(@androidx.annotation.StringRes val labelRes: Int) {
+    AUTO(R.string.car_auto), LEFT(R.string.car_left_hand_drive), RIGHT(R.string.car_right_hand_drive);
+
+    fun arrangement(receiver: DisplayLayout?): CarHomeArrangement {
+        val right = when (this) {
+            AUTO -> receiver?.rightHandDrive == true
+            LEFT -> false
+            RIGHT -> true
+        }
+        val edge = when {
+            receiver?.dockEdge == CarDockEdge.BOTTOM -> CarDockEdge.BOTTOM
+            right -> CarDockEdge.RIGHT
+            else -> CarDockEdge.LEFT
+        }
+        return CarHomeArrangement(edge, mapOnRight = right)
+    }
+
+    companion object {
+        fun fromPreference(value: String?): CarDrivingMode = entries.firstOrNull { it.name == value } ?: AUTO
+    }
+}
+
 data class DisplayLayout(val width: Int, val height: Int, val view: DisplayRect, val safe: DisplayRect,
-    val drawOutside: Boolean, val dockEdge: CarDockEdge = CarDockEdge.AUTO) {
+    val drawOutside: Boolean, val dockEdge: CarDockEdge = CarDockEdge.AUTO, val rightHandDrive: Boolean = false) {
     fun contentBounds(canvasWidth: Int, canvasHeight: Int): DisplayRect = scale(safe, canvasWidth, canvasHeight)
     fun backgroundBounds(canvasWidth: Int, canvasHeight: Int): DisplayRect = scale(if (drawOutside) view else safe, canvasWidth, canvasHeight)
     private fun scale(area: DisplayRect, canvasWidth: Int, canvasHeight: Int): DisplayRect {

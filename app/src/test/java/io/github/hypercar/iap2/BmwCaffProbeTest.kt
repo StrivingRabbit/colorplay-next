@@ -11,7 +11,8 @@ class BmwCaffProbeTest {
 
     @Test fun capturedCloseStaysWithDialAfterPromotion() {
         val probe = BmwCaffProbe(1)
-        assertEquals(dial, probe.poll("BMW", 0, false, manual = true))
+        assertEquals(wait, probe.poll("BMW", 0, false))
+        assertEquals(dial, probe.poll("BMW", BmwCaffProbe.NORMAL_GRACE_MS, false))
         assertTrue(probe.recordSdp(true))
         var closed = false
         val owners = RfcommConnections<java.io.Closeable>()
@@ -28,16 +29,56 @@ class BmwCaffProbeTest {
         assertTrue(closed)
     }
 
-    @Test fun healthyCtrlLetsRepeatedShortClassicWindowsPassWithoutConsumingDial() {
+    @Test fun repeatedShortWindowsCannotRestartPreparedCtrlGrace() {
         val p = BmwCaffProbe(1)
         assertEquals(extended, p.poll("BMW", 0, true))
         assertEquals(wait, p.poll("BMW", 10_000, true))
         assertEquals(wait, p.poll(null, 11_000, true))
         assertEquals(extended, p.poll("BMW", 18_000, true))
-        assertEquals(wait, p.poll("BMW", 32_999, true))
+        assertEquals(wait, p.poll("BMW", 20_999, true))
         assertFalse(p.attempted)
-        assertEquals(dial, p.poll("BMW", 33_000, true))
+        assertEquals(dial, p.poll("BMW", 21_000, true))
         assertEquals(wait, p.poll("BMW", 60_000, false))
+    }
+
+    @Test fun reconnectStillGetsInboundGraceWhenCtrlBudgetIsNearlySpent() {
+        val p = BmwCaffProbe(1)
+        p.poll("BMW", 0, true)
+        assertEquals(wait, p.poll(null, 14_000, true))
+        assertEquals(wait, p.poll(null, 100_000, true))
+        assertEquals(extended, p.poll("BMW", 200_000, true))
+        assertEquals(wait, p.poll("BMW", 202_999, true))
+        assertEquals(dial, p.poll("BMW", 203_000, true))
+    }
+
+    @Test fun preparedCtrlWhileOfflineLetsFirstClassicWindowDialAfterInboundGrace() {
+        val p = BmwCaffProbe(1)
+        assertEquals(wait, p.poll(null, 0, true))
+        assertEquals(wait, p.poll(null, 20_000, true))
+        assertFalse(p.attempted)
+        assertEquals(extended, p.poll("BMW", 30_000, true))
+        assertEquals(wait, p.poll("BMW", 32_999, true))
+        assertEquals(dial, p.poll("BMW", 33_000, true))
+    }
+
+    @Test fun lostCtrlWhileOfflineRestartsItsPreparedGrace() {
+        val p = BmwCaffProbe(1)
+        p.poll(null, 0, true)
+        p.poll(null, 20_000, false)
+        assertEquals(extended, p.poll("BMW", 21_000, true))
+        assertEquals(wait, p.poll("BMW", 24_000, true))
+        assertEquals(wait, p.poll("BMW", 35_999, true))
+        assertEquals(dial, p.poll("BMW", 36_000, true))
+    }
+
+    @Test fun differentCarCannotInheritPreparedCtrlGrace() {
+        val p = BmwCaffProbe(1)
+        p.poll("BMW1", 0, true)
+        p.poll(null, 1_000, true)
+        assertEquals(extended, p.poll("BMW2", 18_000, true))
+        assertEquals(wait, p.poll("BMW2", 21_000, true))
+        assertEquals(wait, p.poll("BMW2", 32_999, true))
+        assertEquals(dial, p.poll("BMW2", 33_000, true))
     }
 
     @Test fun lostCtrlRestoresOrdinaryGraceAndNetworkChurnCannotStarvePersistentPeer() {
@@ -51,23 +92,6 @@ class BmwCaffProbeTest {
         assertEquals(extended, q.poll("BMW", 2_999, true))
         assertEquals(wait, q.poll("BMW", 14_999, false))
         assertEquals(dial, q.poll("BMW", 15_000, true))
-    }
-
-    @Test fun manualDialSkipsGraceButStillRequiresOnlinePeerAndConsumesOneOpportunity() {
-        val p = BmwCaffProbe(1)
-        assertEquals(wait, p.poll(null, 100, ctrlReady = true, manual = true))
-        assertFalse(p.attempted)
-        assertEquals(dial, p.poll("BMW", 101, ctrlReady = true, manual = true))
-        assertTrue(p.attempted)
-        assertEquals(wait, p.poll("BMW", 102, ctrlReady = true, manual = true))
-        assertEquals(wait, p.poll("BMW", 20_000, ctrlReady = false))
-    }
-
-    @Test fun cancelledProbeCannotBeStartedManually() {
-        val p = BmwCaffProbe(1)
-        p.cancel()
-        assertEquals(wait, p.poll("BMW", 101, ctrlReady = false, manual = true))
-        assertFalse(p.attempted)
     }
 
     @Test fun realInviteOrInboundCancelsEvenBeforeExtendedGraceExpires() {
@@ -85,6 +109,13 @@ class BmwCaffProbeTest {
         assertNull(BmwCaffProbe.target("bmw_id85", null, "HEADSET", bonded, cars))
         assertNull(BmwCaffProbe.target("bmw_id85", "OLD", null, bonded, cars))
         assertNull(BmwCaffProbe.target("bmw_id9", "CAR", null, bonded, cars))
+    }
+
+    @Test fun id6OnlyUsesAnExplicitlySelectedBondedDevice() {
+        val bonded = setOf("CAR", "OTHER")
+        assertEquals("CAR", BmwCaffProbe.target("bmw_id6", "car", "OTHER", bonded, setOf("CAR")))
+        assertNull(BmwCaffProbe.target("bmw_id6", null, "CAR", bonded, setOf("CAR")))
+        assertNull(BmwCaffProbe.target("bmw_id6", "MISSING", "CAR", bonded, setOf("CAR")))
     }
     @Test fun requiresContinuousClassicProfileAndOnlyQueriesOncePerAttempt() {
         val probe = BmwCaffProbe(4)

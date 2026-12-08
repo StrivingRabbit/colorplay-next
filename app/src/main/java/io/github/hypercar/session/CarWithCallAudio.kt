@@ -1,6 +1,7 @@
 package io.github.hypercar.session
 
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Binder
 import android.os.SystemClock
@@ -11,6 +12,7 @@ import io.github.hypercar.spike.CallAudioOfferEnd
 import io.github.hypercar.spike.ICallAudioRoute
 import io.github.hypercar.spike.SpikeShell
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -34,20 +36,20 @@ internal object CarWithCallAudio {
         }
     }
 
-    private class ForegroundCall(val retryKey: String, rate: Int, var routeGeneration: Long?) {
-        val rates = CallAudioRates(rate)
+    private class ForegroundCall(val retryKey: String, val rates: CallAudioRates, var routeGeneration: Long?, val diagnosticId: Long) {
         var offer: Offer? = null
         var returnedFromHfpPending = false
     }
 
     suspend fun monitor(context: Context, token: Long, rate: Int, current: () -> Boolean,
-                        receiver: String?, log: (String) -> Unit) {
+                        receiver: String?, onOfferLink: (Long, Long, Boolean?) -> Unit = { _, _, _ -> },
+                        log: (String) -> Unit) {
         fun armed() = current() && RustCoreBridge.nativeCallAudioArmed(token)
         withArmedMonitor(::armed) {
             coroutineScope {
                 val shellOffer = AtomicReference<Offer?>()
                 val hfp = receiver?.takeIf { it.isNotBlank() }?.let { address ->
-                    CarHfpAudio(context, address) { generation ->
+                    CarHfpAudio(context, address, current) { generation ->
                         val offer = shellOffer.get()
                         if (offer != null && offer.routeGeneration?.let { it < generation } == true) {
                             // Telecom reads on the monitor thread can still be in flight.
@@ -56,7 +58,7 @@ internal object CarWithCallAudio {
                     }
                 }
                 try {
-                    monitorCall(context, token, rate, ::armed, receiver, hfp, shellOffer, log)
+                    monitorCall(context, token, rate, ::armed, receiver, hfp, shellOffer, onOfferLink, log)
                 } finally {
                     hfp?.close()
                 }
@@ -76,16 +78,21 @@ internal object CarWithCallAudio {
 
     private suspend fun monitorCall(context: Context, token: Long, rate: Int, armed: () -> Boolean,
                                     receiver: String?, bluetooth: CarHfpAudio?, shellOffer: AtomicReference<Offer?>,
-                                    log: (String) -> Unit) {
+                                    onOfferLink: (Long, Long, Boolean?) -> Unit, log: (String) -> Unit) {
         val audio = context.getSystemService(AudioManager::class.java) ?: return
         val owner = Binder()
         var foreground: ForegroundCall? = null
+        var callSequence = 0L
         var offerId = 0L
         var nextBindAt = 0L
         var reportedUnavailable: String? = null
-        var usingCarHfp = false
+        var tracingHfpEpisode = false
+        var lastScoStatus: Boolean? = null
         var awaitingHfp = bluetooth != null
         var identityPolled = false
+        val hfpHistory = HfpCallHistory()
+        var hfpIdentityProbe: Deferred<String?>? = null
+        var nextHfpIdentityProbeAt = 0L
         fun diagnosticStatus() = runCatching { SpikeShell.callAudioStatus() }.getOrNull() ?: "shell_status_unavailable"
         fun flushIdentityDiagnostics() {
             if (!identityPolled) return
@@ -104,15 +111,40 @@ internal object CarWithCallAudio {
                     bluetooth?.awaitInitialState()
                     continue
                 }
-                val hfp = usesCarHfp(inCall, receiver) { bluetooth?.readCallAudioState() == true }
-                if (hfp != usingCarHfp) {
-                    usingCarHfp = hfp
-                    log(if (hfp) "CALL-AUDIO: target car SCO active; Android handles the call"
-                        else "CALL-AUDIO: target car SCO no longer active")
+                val routeBeforeCheck = bluetooth?.routeGeneration
+                var observedSco: Boolean? = null
+                val hfp = usesCarHfp(inCall, receiver) {
+                    observedSco = bluetooth?.readCallAudioState()
+                    observedSco == true
+                }
+                if (!armed()) break
+                val checkedRoute = bluetooth?.routeGeneration
+                if (!hfp && checkedRoute != routeBeforeCheck) continue
+                if (!inCall) {
+                    hfpIdentityProbe?.cancel()
+                    hfpIdentityProbe = null
+                    nextHfpIdentityProbeAt = 0L
+                    hfpHistory.clear()
+                } else {
+                    hfpIdentityProbe?.takeIf { it.isCompleted }?.let {
+                        hfpHistory.observe(it.await())
+                        hfpIdentityProbe = null
+                    }
+                }
+                if (hfp || tracingHfpEpisode) {
+                    if (lastScoStatus != observedSco) {
+                        log(when (observedSco) {
+                            true -> "CALL-AUDIO: target car SCO active; Android handles the call"
+                            false -> "CALL-AUDIO: target car SCO no longer active"
+                            null -> "CALL-AUDIO: target car SCO status unknown"
+                        })
+                    }
+                    tracingHfpEpisode = inCall && observedSco != false
+                    lastScoStatus = observedSco.takeIf { tracingHfpEpisode }
                 }
                 foreground?.let { call ->
                     val offer = call.offer
-                    val generation = bluetooth?.routeGeneration
+                    val generation = checkedRoute
                     if (hfp || call.routeGeneration != generation) call.returnedFromHfpPending = true
                     call.routeGeneration = generation
                     if (offer != null) {
@@ -135,6 +167,16 @@ internal object CarWithCallAudio {
                 if (hfp) {
                     flushIdentityDiagnostics()
                     reportedUnavailable = null
+                    hfpHistory.observe(null)
+                    val now = SystemClock.elapsedRealtime()
+                    if (hfpIdentityProbe == null && now >= nextHfpIdentityProbeAt && ShizukuTools.isReady) {
+                        nextHfpIdentityProbeAt = now + REBIND_INTERVAL_MS
+                        hfpIdentityProbe = SpikeShell.probeHfpCallIdentity(stillOnHfp = {
+                            bluetooth != null && bluetooth.routeGeneration == checkedRoute &&
+                                bluetooth.readCallAudioState() == true && bluetooth.routeGeneration == checkedRoute &&
+                                audio.mode == AudioManager.MODE_IN_CALL && armed()
+                        }, log = log)
+                    }
                     awaitRouteChange()
                     continue
                 }
@@ -161,6 +203,9 @@ internal object CarWithCallAudio {
                     flushIdentityDiagnostics()
                     null
                 }
+                // A new SCO connection during the Telecom read invalidates this attempt, even
+                // if that SCO connection has already ended by the time Telecom replies.
+                if (bluetooth?.routeGeneration != checkedRoute) continue
                 val activeOffer = foreground?.offer
                 if (activeOffer != null && activeOffer.lease != identity?.lease) {
                     if (!activeOffer.withdrawn) log("CALL-AUDIO: phone call identity changed ${diagnosticStatus()}")
@@ -169,7 +214,11 @@ internal object CarWithCallAudio {
                     continue
                 }
                 if (identity != null && foreground?.retryKey != identity.retryKey) {
-                    foreground = ForegroundCall(identity.retryKey, rate, bluetooth?.routeGeneration)
+                    val advertisedRates = runCatching {
+                        audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                            .firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }?.sampleRates?.toSet()
+                    }.getOrNull().orEmpty()
+                    foreground = ForegroundCall(identity.retryKey, CallAudioRates(rate, advertisedRates), checkedRoute, ++callSequence)
                 }
                 val call = foreground
                 if (identity == null || call == null) {
@@ -182,16 +231,17 @@ internal object CarWithCallAudio {
                     }
                 } else {
                     reportedUnavailable = null
-                    if (call.offer == null && call.returnedFromHfpPending) {
-                        call.returnedFromHfpPending = false
-                        call.rates.resumeAfterHfp()
-                    }
-                    if (call.rates.canOffer && call.offer == null) {
+                    if (call.offer == null && (call.rates.canOffer || call.returnedFromHfpPending)) {
                         while (armed() && audio.mode == AudioManager.MODE_IN_CALL) {
-                            val routeGeneration = bluetooth?.routeGeneration
+                            val routeGeneration = checkedRoute
                             fun routeAllowsStart() = armed() && audio.mode == AudioManager.MODE_IN_CALL &&
                                 (bluetooth == null || bluetooth.mayStart(checkNotNull(routeGeneration)))
                             if (!routeAllowsStart()) break
+                            if (call.returnedFromHfpPending) {
+                                call.returnedFromHfpPending = false
+                                call.rates.resumeAfterHfp()
+                            }
+                            if (!call.rates.canOffer) break
                             val captureRate = call.rates.currentRate
                             if (captureRate == null) {
                                 call.rates.reject()
@@ -207,6 +257,7 @@ internal object CarWithCallAudio {
                                 }
                             }
                             shellOffer.set(offer)
+                            onOfferLink(offer.id, call.diagnosticId, hfpHistory.knownReturn(call.retryKey, observedSco))
                             try {
                                 val socket = try {
                                     SpikeShell.openCallAudio(owner, token, offer.id, identity.lease, captureRate, route)
@@ -240,6 +291,7 @@ internal object CarWithCallAudio {
                 awaitRouteChange()
             }
         } finally {
+            hfpIdentityProbe?.cancel()
             shellOffer.set(null)
             if (foreground?.offer != null) runCatching { SpikeShell.closeCallAudio(token) }
             flushIdentityDiagnostics()
@@ -247,8 +299,31 @@ internal object CarWithCallAudio {
     }
 }
 
-internal class CallAudioRates(preferred: Int) {
+internal class HfpCallHistory {
+    private var observedHfp = false
+    private var confirmedCall: String? = null
+
+    fun observe(retryKey: String?) {
+        observedHfp = true
+        if (retryKey != null) confirmedCall = retryKey
+    }
+
+    fun knownReturn(retryKey: String, observedSco: Boolean?): Boolean? = when {
+        confirmedCall == retryKey -> true
+        observedHfp || observedSco != false -> null
+        else -> false
+    }
+
+    fun clear() {
+        observedHfp = false
+        confirmedCall = null
+    }
+}
+
+internal class CallAudioRates(preferred: Int, advertised: Set<Int> = emptySet()) {
+    // App and shell device inventories can differ. The shell still validates every endpoint.
     private val rates = listOf(preferred, 16_000, 24_000, 48_000, 44_100).distinct()
+        .sortedBy { it !in advertised }
     private var index = 0
     private var retriedStream = false
     private var retriedAfterHfp = false

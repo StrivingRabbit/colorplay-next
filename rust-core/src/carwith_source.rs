@@ -3,11 +3,51 @@ use std::{collections::VecDeque, sync::Arc, time::{Duration, Instant}};
 use parking_lot::Mutex;
 use once_cell::sync::Lazy;
 use tokio::sync::mpsc;
-use crate::{engine::{CarLifeEvent, EngineConfig}, carlife::{CarLifeConfig, CarLifeHub, DialStop}, video_format::{FrameOrigin, VideoCodec}};
+use crate::{engine::{CarLifeEvent, EngineConfig}, carlife::{CarLifeConfig, CarLifeHub, CarWithSourceBudget, CarWithSourcePolicy, DialStop}, video_format::{FrameOrigin, VideoCodec}};
 
 const MAX_GOP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_GOP_FRAMES: usize = 180;
 const MAX_GOP_AGE: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Default)]
+struct NavigationCache {
+    revision: u64,
+    cue: Option<(crate::carlife::navigation::NavigationUpdate, u64)>,
+}
+
+impl NavigationCache {
+    fn replace(&mut self, cue: Option<(crate::carlife::navigation::NavigationUpdate, u64)>) {
+        self.revision = self.revision.wrapping_add(1);
+        self.cue = cue;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NavigationReplay {
+    cache: Arc<Mutex<NavigationCache>>,
+    revision: u64,
+}
+
+impl NavigationReplay {
+    pub(crate) fn with_current<T>(&self,
+        consume: impl FnOnce(&crate::carlife::navigation::NavigationUpdate, u64) -> T) -> Option<T> {
+        let cache = self.cache.lock();
+        if cache.revision != self.revision { return None; }
+        cache.cue.as_ref().map(|(cue, sampled_at)| consume(cue, *sampled_at))
+    }
+}
+
+fn elapsed_realtime_millis() -> u64 {
+    #[cfg(target_os = "android")]
+    {
+        // Same clock as Android SystemClock.elapsedRealtime(), including suspend.
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) } == 0 {
+            return (t.tv_sec as u64) * 1000 + (t.tv_nsec as u64) / 1_000_000;
+        }
+    }
+    crate::timing::monotonic_nanos() / 1_000_000
+}
 
 #[derive(Default)]
 struct Feed {
@@ -16,6 +56,7 @@ struct Feed {
     gop: VecDeque<CarLifeEvent>, bytes: usize, since: Option<Instant>,
     codec: Option<VideoCodec>, size: Option<(u32,u32)>, source_fps: Option<u32>,
     formats: [Option<CarLifeEvent>;3], handshake: bool,
+    navigation: Arc<Mutex<NavigationCache>>,
     media_rate: tokio::sync::watch::Sender<Option<u32>>,
     #[cfg(test)]
     frames: u64,
@@ -27,10 +68,15 @@ impl Feed {
             CarLifeEvent::SourceReset { cache_cleared } => {
                 self.clear_video(); self.parameters.clear(); self.codec=None;
                 self.size=None; self.source_fps=None; self.formats=[None,None,None]; self.handshake=false;
+                self.navigation.lock().replace(None);
                 self.media_rate.send_replace(None);
                 if let Some(cleared) = cache_cleared { cleared.notify_one(); }
             }
             CarLifeEvent::Handshake => self.handshake=true,
+            CarLifeEvent::Navigation(Some(update)) if matches!(update.action, 1 | 2) =>
+                self.navigation.lock().replace(Some((update.clone(), elapsed_realtime_millis()))),
+            CarLifeEvent::Navigation(Some(update)) if update.action == 3 => self.navigation.lock().replace(None),
+            CarLifeEvent::NavigationReset => self.navigation.lock().replace(None),
             CarLifeEvent::EncoderFrameRate(rate) => self.source_fps = Some(*rate),
             CarLifeEvent::EncoderResolution{width,height} => {
                 if self.size.is_some_and(|old|old!=(*width,*height)) {
@@ -44,6 +90,7 @@ impl Feed {
             }
             CarLifeEvent::VoiceAudioInit{..} => self.formats[2]=Some(event.clone()),
             CarLifeEvent::AudioStop{tts} => self.formats[*tts as usize]=None,
+            CarLifeEvent::NavigationAudioReset => self.formats[1]=None,
             CarLifeEvent::VoiceAudioStop => self.formats[2]=None,
             CarLifeEvent::ClientLeft{video:true} => {self.clear_video(); self.handshake=false;}
             _=>{}
@@ -87,6 +134,14 @@ impl Feed {
         let (tx,rx)=mpsc::unbounded_channel();
         let _=tx.send((CarLifeEvent::SourceReset { cache_cleared: None }, FrameOrigin::Live));
         if self.handshake {let _=tx.send((CarLifeEvent::Handshake, FrameOrigin::Live));}
+        {
+            let mut cache = self.navigation.lock();
+            cache.revision = cache.revision.wrapping_add(1);
+            if cache.cue.is_some() {
+                let replay = NavigationReplay { cache: self.navigation.clone(), revision: cache.revision };
+                let _ = tx.send((CarLifeEvent::NavigationReplay(replay), FrameOrigin::Cached));
+            }
+        }
         for format in self.formats.iter().flatten() {let _=tx.send((format.clone(), FrameOrigin::Cached));}
         self.target=Some(tx); self.replay(); rx
     }
@@ -105,17 +160,25 @@ struct Prepared {
     owner: u64, hub: Arc<CarLifeHub>, feed: Arc<Mutex<Feed>>,
     display: crate::carlife::DisplayRequest, microphone: Option<Arc<crate::mic_probe::ProbeControl>>,
     vehicle_gps: Arc<crate::carlife::vehicle_gps::PendingLocation>,
+    source_budget: Option<CarWithSourcePolicy>,
     stop: Arc<DialStop>, task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Prepared {
-    fn drop(&mut self) {self.stop.cancel(); self.task.abort(); if let Some(mic)=&self.microphone {mic.request(false);}}
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.task.abort();
+        self.feed.lock().navigation.lock().replace(None);
+        if let Some(mic)=&self.microphone {mic.request(false);}
+    }
 }
 #[derive(Default)]
 struct Slot {newest:u64, current:Option<Prepared>}
 static SOURCE: Lazy<Mutex<Slot>>=Lazy::new(||Mutex::new(Slot::default()));
 
-pub(crate) fn prepare(owner:u64,cfg:&EngineConfig, system_canvas:Option<crate::carlife::SystemCanvasHint>)->Result<(),String> {
-    prepare_for(owner, cfg, system_canvas, None, move |startup| crate::reopen_carwith_entry(owner, startup))
+pub(crate) fn prepare(owner:u64,cfg:&EngineConfig, system_canvas:Option<crate::carlife::SystemCanvasHint>,
+    source_budget: Option<CarWithSourcePolicy>,
+)->Result<(),String> {
+    prepare_source(owner, cfg, system_canvas, None, source_budget, move |startup| crate::reopen_carwith_entry(owner, startup))
 }
 
 pub(crate) fn prepare_for(
@@ -123,6 +186,17 @@ pub(crate) fn prepare_for(
     cfg: &EngineConfig,
     system_canvas: Option<crate::carlife::SystemCanvasHint>,
     receiver: Option<crate::carlife::ReceiverDisplay>,
+    reopen: impl Fn(bool) + Send + Sync + 'static,
+) -> Result<(), String> {
+    prepare_source(owner, cfg, system_canvas, receiver, None, reopen)
+}
+
+fn prepare_source(
+    owner: u64,
+    cfg: &EngineConfig,
+    system_canvas: Option<crate::carlife::SystemCanvasHint>,
+    receiver: Option<crate::carlife::ReceiverDisplay>,
+    source_budget: Option<CarWithSourcePolicy>,
     reopen: impl Fn(bool) + Send + Sync + 'static,
 ) -> Result<(), String> {
     let mut slot=SOURCE.lock();
@@ -150,6 +224,9 @@ pub(crate) fn prepare_for(
         manufacturer:if system {cfg.hu_manufacturer.clone()} else {String::new()},
         model:if system {cfg.hu_model.clone()} else {String::new()},
         width:cfg.width,height:cfg.height,fps:cfg.carwith_fps(),
+        source_max_edge:cfg.carwith_source_max_edge(),
+        source_budget:source_budget.clone(),
+        recover_missing_first_frame: !system && cfg.carwith_recover_missing_first_frame,
         cached_system_canvas:system_canvas.filter(|_|system || cfg.denso_outback_hint),
         bt_address:if system && !cfg.hu_bt_address.is_empty() {cfg.hu_bt_address.clone()} else {cfg.device_id.clone()},
         bt_name:if system && !cfg.hu_bt_name.is_empty() {cfg.hu_bt_name.clone()} else {"HyperCar".into()},
@@ -158,7 +235,7 @@ pub(crate) fn prepare_for(
         reopen)?;
     let feed=Arc::new(Mutex::new(Feed::default()));let sink=feed.clone();
     let task=tokio::spawn(async move {while let Some(event)=events.recv().await {sink.lock().receive(event);}});
-    slot.current=Some(Prepared{owner,hub:Arc::new(hub),feed,display,microphone,vehicle_gps,stop,task});
+    slot.current=Some(Prepared{owner,hub:Arc::new(hub),feed,display,microphone,vehicle_gps,source_budget,stop,task});
     drop(slot);
     crate::emit_log(&format!("CARWITH-SOURCE: owner={owner} seven-channel service prepared independently of AirPlay"));
     Ok(())
@@ -186,6 +263,11 @@ pub(crate) fn stop(owner:u64) {
 // Fork startup admission stays separate from upstream's evolving prepare signature.
 pub(crate) fn awaiting_startup(owner: u64) -> bool {
     SOURCE.lock().current.as_ref().is_some_and(|source| source.owner == owner && source.stop.awaiting_startup())
+}
+
+pub(crate) fn observe_source_budget(owner: u64) -> Option<tokio::sync::watch::Receiver<Option<CarWithSourceBudget>>> {
+    let slot = SOURCE.lock();
+    slot.current.as_ref().filter(|source| source.owner == owner)?.source_budget.as_ref().map(CarWithSourcePolicy::subscribe)
 }
 
 pub(crate) fn with_hub(owner: u64, action: impl FnOnce(&CarLifeHub)) -> bool {
@@ -266,8 +348,8 @@ mod tests {
             "carwith_cached_canvas":true,"carwith_cached_max_fps":30
         })).unwrap();
         stop(710);
-        assert!(prepare(710, &config, None).is_err());
-        prepare(711, &config, None).unwrap();
+        assert!(prepare(710, &config, None, None).is_err());
+        prepare(711, &config, None, None).unwrap();
         let first = attach(711).unwrap();
         let cached = *first.display.borrow();
         assert_eq!(cached.size, (2880, 960));
@@ -278,7 +360,7 @@ mod tests {
             display.confirmed = true;
         });
         stop(710);
-        prepare(711, &config, None).unwrap();
+        prepare(711, &config, None, None).unwrap();
         let next_engine = attach(711).unwrap();
         assert!(Arc::ptr_eq(&first.hub, &next_engine.hub));
         let confirmed = *next_engine.display.borrow();
@@ -288,7 +370,7 @@ mod tests {
 
         let system_config = EngineConfig { system_carlife_source: true, ..config };
         let hint = crate::carlife::SystemCanvasHint { size: (2880, 960), is_current: Arc::new(|| true) };
-        prepare(712, &system_config, Some(hint)).unwrap();
+        prepare(712, &system_config, Some(hint), None).unwrap();
         let system = attach(712).unwrap();
         let system_hint = *system.display.borrow();
         stop(712);
@@ -336,7 +418,7 @@ mod tests {
             "width":2736,"height":800,"fps":30,"identity_path":"","carlife_source":true
         })).unwrap();
         let owner=90001;
-        prepare(owner,&config,None).unwrap();
+        prepare(owner,&config,None,None).unwrap();
         println!("SOURCE-PREWARM READY: launch CarWith now; wait 25s without AirPlay");
         tokio::time::sleep(Duration::from_secs(25)).await;
         {
@@ -393,9 +475,61 @@ mod tests {
         assert_eq!(kinds,vec![0x67,0x68,0x65,0x41]);
     }
 
+    #[test]
+    fn reattaching_replays_guidance_only_until_cancel_or_source_reset() {
+        use crate::carlife::navigation::NavigationUpdate;
+        let mut feed = Feed::default();
+        let update = NavigationUpdate { action: 2, turn: Some(7), distance: Some(35), road: String::new() };
+        let restored = |feed: &mut Feed| {
+            let mut rx = feed.attach();
+            assert!(matches!(rx.try_recv(), Ok((CarLifeEvent::SourceReset { .. }, FrameOrigin::Live))));
+            std::iter::from_fn(|| rx.try_recv().ok()).find_map(|(event, origin)| match (event, origin) {
+                (CarLifeEvent::NavigationReplay(replay), FrameOrigin::Cached) => replay.with_current(|cue, _| cue.clone()),
+                _ => None,
+            })
+        };
+        feed.receive(CarLifeEvent::Navigation(Some(update.clone())));
+        assert_eq!(restored(&mut feed), Some(update.clone()));
+        feed.receive(CarLifeEvent::Navigation(None));
+        assert_eq!(restored(&mut feed), Some(update.clone()));
+        feed.receive(CarLifeEvent::Navigation(Some(NavigationUpdate { action: 3, ..update.clone() })));
+        assert_eq!(restored(&mut feed), None);
+        feed.receive(CarLifeEvent::Navigation(Some(update.clone())));
+        feed.receive(CarLifeEvent::NavigationReset);
+        assert_eq!(restored(&mut feed), None);
+        feed.receive(CarLifeEvent::Navigation(Some(update)));
+        feed.receive(CarLifeEvent::SourceReset { cache_cleared: None });
+        assert_eq!(restored(&mut feed), None);
+    }
+
     #[tokio::test]
     async fn screen_replay_writes_cached_avc_idr_without_a_new_source_frame() {
         verify_first_idr(FrameOrigin::Cached).await;
+    }
+
+    #[test]
+    fn queued_navigation_replay_cannot_outlive_its_attach_cancel_or_reset() {
+        use crate::carlife::navigation::NavigationUpdate;
+        let mut feed = Feed::default();
+        let update = NavigationUpdate { action: 2, turn: Some(7), distance: Some(35), road: String::new() };
+        let capture = |feed: &mut Feed| {
+            let mut rx = feed.attach();
+            std::iter::from_fn(|| rx.try_recv().ok()).find_map(|(event, _)| match event {
+                CarLifeEvent::NavigationReplay(replay) => Some(replay),
+                _ => None,
+            }).unwrap()
+        };
+        feed.receive(CarLifeEvent::Navigation(Some(update.clone())));
+        let old_attach = capture(&mut feed);
+        let current = capture(&mut feed);
+        assert_eq!(old_attach.with_current(|cue, _| cue.clone()), None);
+        assert_eq!(current.with_current(|cue, _| cue.clone()), Some(update.clone()));
+        feed.receive(CarLifeEvent::Navigation(Some(NavigationUpdate { action: 3, ..update.clone() })));
+        assert_eq!(current.with_current(|cue, _| cue.clone()), None);
+        feed.receive(CarLifeEvent::Navigation(Some(update)));
+        let before_reset = capture(&mut feed);
+        feed.receive(CarLifeEvent::SourceReset { cache_cleared: None });
+        assert_eq!(before_reset.with_current(|cue, _| cue.clone()), None);
     }
 
     #[tokio::test]
@@ -438,7 +572,7 @@ mod tests {
         let stop = Arc::new(Notify::new());
         let pump = tokio::spawn(crate::engine::video_pump(
             stop.clone(), Default::default(), true,
-            Arc::new(Mutex::new(crate::pipeline::Pipeline::new())), installs, video, None, 30, None,
+            Arc::new(Mutex::new(crate::pipeline::Pipeline::new())), installs, video, None, 30, None, None,
         ));
         let ready = Instant::now();
         tokio::time::timeout(Duration::from_secs(1), async {

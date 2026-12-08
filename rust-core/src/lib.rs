@@ -13,6 +13,12 @@ mod nbt;
 mod negotiation_cleanup;
 mod audio_out;
 mod audio_diagnostics;
+mod audio_levels;
+mod nav_media_diagnostics;
+mod audio_clock;
+mod audio_selfcheck;
+mod audio_metrics;
+mod realtime_flush;
 mod audio_pacing;
 mod audio_resample;
 mod aac;
@@ -23,15 +29,18 @@ mod aux_audio;
 mod aux_setup;
 mod mic_probe;
 mod call_aac_eld;
+mod navigation_eld;
 mod call_audio;
 mod audio_resource;
 mod bplist;
 mod consumer_hid;
 mod voice_key;
+mod media_key;
 mod crypto;
 mod carlife;
 mod carwith_source;
 mod yadea_source;
+mod yadea_yuv;
 mod engine;
 mod modes;
 #[cfg(test)]
@@ -73,7 +82,7 @@ mod wire_compat;
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::sync::Arc;
 
-use jni::objects::{GlobalRef, JByteArray, JClass, JLongArray, JObject, JShortArray, JString};
+use jni::objects::{GlobalRef, JByteArray, JClass, JIntArray, JLongArray, JObject, JShortArray, JString};
 use jni::sys::{jboolean, jint, jlong, jlongArray, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use once_cell::sync::Lazy;
@@ -212,6 +221,11 @@ pub(crate) fn emit_hid_log(line: &str) {
     notify_log_listener(line);
 }
 
+/// Authentication diagnostics are written to logcat and disk by the Android log worker.
+pub(crate) fn emit_auth_log(line: &str) {
+    notify_log_listener(line);
+}
+
 fn notify_log_listener(line: &str) {
     call_listener("onLog", |env, obj| {
         env.with_local_frame(16, |env| {
@@ -306,6 +320,21 @@ pub(crate) fn emit_media_key(usage: u32) {
     });
 }
 
+fn prepare_media_key(usage: u32) -> Option<GlobalRef> {
+    let mut prepared = None;
+    call_listener("prepareMediaKeyInput", |env, obj| env.with_local_frame(2, |env| {
+        let action = env.call_method(obj, "prepareMediaKeyInput", "(I)Ljava/lang/Runnable;",
+            &[(usage as jint).into()])?.l()?;
+        if !action.is_null() { prepared = Some(env.new_global_ref(action)?); }
+        Ok(())
+    }));
+    prepared
+}
+
+fn run_media_key(action: GlobalRef) {
+    let _ = with_env(|env| env.call_method(action.as_obj(), "run", "()V", &[]).map(|_| ()));
+}
+
 pub(crate) fn emit_voice_assistant() {
     call_listener("onVoiceAssistant", |env,obj| env.call_method(obj,"onVoiceAssistant","()V",&[]).map(|_| ()));
 }
@@ -344,10 +373,17 @@ pub(crate) fn emit_force_keyframe() {
     });
 }
 
-pub(crate) fn emit_carwith_navigation(token:u64, update:Option<&carlife::navigation::NavigationUpdate>, source_reset:bool) {
+pub(crate) fn emit_carwith_navigation(token:u64, update:Option<&carlife::navigation::NavigationUpdate>, source_reset:bool,
+    replay_sampled_at: Option<u64>) {
     if token==0 {return;}
     let payload=if source_reset { r#"{"reset":true}"#.into() }
-        else { update.and_then(|n|serde_json::to_string(n).ok()).unwrap_or_else(||"null".into()) };
+        else { update.and_then(|n| {
+            if let Some(at) = replay_sampled_at {
+                let mut value = serde_json::to_value(n).ok()?;
+                value["replaySampledAt"] = at.into();
+                Some(value.to_string())
+            } else { serde_json::to_string(n).ok() }
+        }).unwrap_or_else(||"null".into()) };
     call_listener("onCarWithNavigation", |env,obj| {
         let data=env.new_string(payload)?;
         env.call_method(obj,"onCarWithNavigation","(JLjava/lang/String;)V",&[(token as jlong).into(),(&data).into()]).map(|_|())
@@ -364,12 +400,13 @@ pub(crate) fn emit_iap2_start(id: u64, device: &str, device_name: &str, profile_
     });
 }
 
-pub(crate) fn emit_iap2_ingress(id: u64, ticket: u64, written_syn_ack: u64, bytes: &[u8]) -> bool {
+pub(crate) fn emit_iap2_ingress(id: u64, ticket: u64, written_syn_ack: u64, received_at_ms: u64, bytes: &[u8], event: bool) -> bool {
     let mut accepted = false;
     call_listener("onIap2Ingress", |env, obj| {
         let data = env.byte_array_from_slice(bytes)?;
-        accepted = env.call_method(obj, "onIap2Ingress", "(JJ[BJ)Z",
-            &[(id as jlong).into(), (ticket as jlong).into(), (&data).into(), (written_syn_ack as jlong).into()])?.z()?;
+        accepted = env.call_method(obj, "onIap2Ingress", "(JJ[BJJZ)Z",
+            &[(id as jlong).into(), (ticket as jlong).into(), (&data).into(), (written_syn_ack as jlong).into(),
+              (received_at_ms as jlong).into(), (event as jboolean).into()])?.z()?;
         Ok(())
     });
     accepted
@@ -410,6 +447,16 @@ pub(crate) fn emit_iap2_screen_setup_accepted(id: u64) {
     });
 }
 
+pub(crate) fn can_start_iap2_write(id: u64, generation: u64, ticket: u64) -> bool {
+    let mut allowed = false;
+    call_listener("canStartIap2Write", |env, obj| {
+        allowed = env.call_method(obj, "canStartIap2Write", "(JJJ)Z",
+            &[(id as jlong).into(), (generation as jlong).into(), (ticket as jlong).into()])?.z()?;
+        Ok(())
+    });
+    allowed
+}
+
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2PeerSyn(
     _env: JNIEnv, _class: JClass, id: jlong,
@@ -427,13 +474,35 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendWif
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendIap2(
     env: JNIEnv, _class: JClass, id: jlong, generation: jlong, bytes: JByteArray,
-    hud_message_id: jint, hud_serial: jlong, ticket: jlong, hud_first: jboolean,
+    hud_message_id: jint, hud_serial: jlong, ticket: jlong, hud_first: jboolean, first_write_deadline: jlong,
+    live_first: jboolean, hud_replay_route: jlong, hud_replay_component: jint,
+    hud_lane_route: jlong, hud_lane_grant: jlong,
 ) -> jboolean {
-    if id <= 0 { return JNI_FALSE; }
+    if id <= 0 || first_write_deadline < 0 || hud_replay_route < 0 ||
+        hud_lane_route < 0 || hud_lane_grant < 0 || (hud_lane_route == 0) != (hud_lane_grant == 0) { return JNI_FALSE; }
+    let replay = if hud_replay_route > 0 {
+        let Ok(component) = u16::try_from(hud_replay_component) else { return JNI_FALSE; };
+        Some((hud_replay_route as u64, component))
+    } else { None };
     match env.convert_byte_array(&bytes) {
-        Ok(data) => if wifi_iap2::send_packet(id as u64, generation as u64, data, hud_message_id, hud_serial, ticket, hud_first != JNI_FALSE) { JNI_TRUE } else { JNI_FALSE },
+        Ok(data) => if wifi_iap2::send_packet(id as u64, generation as u64, data, hud_message_id, hud_serial,
+            ticket, hud_first != JNI_FALSE, first_write_deadline as u64, live_first != JNI_FALSE, replay,
+            (hud_lane_route > 0).then_some((hud_lane_route as u64, hud_lane_grant as u64)))
+            { JNI_TRUE } else { JNI_FALSE },
         _ => JNI_FALSE,
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2HudReplayWritten(
+    _env: JNIEnv, _class: JClass, id: jlong, route: jlong, component: jint, message_id: jint,
+) -> jboolean {
+    let (Ok(component), Ok(message)) = (u16::try_from(component), u16::try_from(message_id)) else {
+        return JNI_FALSE;
+    };
+    if id > 0 && route > 0 && wifi_iap2::hud_replay_written(id as u64, route as u64, component, message) {
+        JNI_TRUE
+    } else { JNI_FALSE }
 }
 
 #[no_mangle]
@@ -441,6 +510,13 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCancelW
     _env: JNIEnv, _class: JClass, id: jlong, generation: jlong, ticket: jlong,
 ) {
     if id > 0 && ticket > 0 { wifi_iap2::cancel_pending_start(id as u64, generation as u64, ticket as u64); }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2HudWriteStarted(
+    _env: JNIEnv, _class: JClass, id: jlong, generation: jlong, ticket: jlong,
+) -> jboolean {
+    wifi_iap2::hud_write_started(id as u64, generation as u64, ticket as u64) as jboolean
 }
 
 #[no_mangle]
@@ -477,6 +553,23 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2NavigationConfirmed(
+    _env: JNIEnv, _class: JClass, id: jlong, generation: jlong, route: jlong,
+) -> jboolean {
+    if id > 0 && generation >= 0 && route > 0 && wifi_iap2::navigation_confirmed(id as u64, generation as u64, route as u64) {
+        JNI_TRUE
+    } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2NavigationGrant(
+    _env: JNIEnv, _class: JClass, id: jlong, generation: jlong, route: jlong,
+) -> jlong {
+    if id <= 0 || generation < 0 || route <= 0 { return 0; }
+    wifi_iap2::navigation_grant(id as u64, generation as u64, route as u64).unwrap_or(0) as jlong
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2SendCapacity(
     _env: JNIEnv, _class: JClass, id: jlong, generation: jlong,
 ) -> jint {
@@ -491,6 +584,14 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeMarkWif
     if id > 0 && wifi_iap2::mark_ready_generation(id as u64, Some(generation as u64), ready != JNI_FALSE) {
         JNI_TRUE
     } else { JNI_FALSE }
+}
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2TransportRejection(
+    _env: JNIEnv, _class: JClass, id: jlong, generation: jlong, seen_cutoff: jlong,
+) -> jlong {
+    if id > 0 && generation >= 0 {
+        wifi_iap2::transport_rejection(id as u64, generation as u64, seen_cutoff)
+    } else { -2 }
 }
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2BarrierReached(
@@ -601,6 +702,19 @@ fn call_listener(method: &str, f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::err
     let guard = LISTENER.read();
     let Some(global) = guard.as_ref() else { return };
     let _ = with_env(|env| f(env, global.as_obj()));
+}
+
+fn verify_mfi_sap(certificate: &[u8], transcript: &[u8; 64], signature: &[u8]) -> Option<bool> {
+    let mut verified = None;
+    call_listener("verifyMfiSap", |env, obj| env.with_local_frame(3, |env| {
+        let certificate = env.byte_array_from_slice(certificate)?;
+        let transcript = env.byte_array_from_slice(transcript)?;
+        let signature = env.byte_array_from_slice(signature)?;
+        verified = Some(env.call_method(obj, "verifyMfiSap", "([B[B[B)Z",
+            &[(&certificate).into(), (&transcript).into(), (&signature).into()])?.z()?);
+        Ok(())
+    }));
+    verified
 }
 
 /// All self-rendered gestures use the same generation-aware callback.
@@ -770,7 +884,26 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSetTouc
     };
 }
 
-/// 启动全链路网关：controlFd（已连车机 AirPlay 端口）+ socket 供给器 + 引擎配置 JSON。
+fn resolve_carwith_source_mode(size: (u32, u32), fps: u32) -> Option<carlife::CarWithVideoMode> {
+    let (width, height) = size;
+    if !(2..=16_384).contains(&width) || !(2..=16_384).contains(&height) || !(1..=60).contains(&fps) {
+        return None;
+    }
+    let bridge = TRANSCODER_BRIDGE.read().clone()?;
+    let [w, h, rate] = with_env(|env| env.with_local_frame(2, |env| {
+        let result = env.call_method(bridge.as_obj(), "resolveCarWithSourceMode", "(III)[I",
+            &[(width as jint).into(), (height as jint).into(), (fps as jint).into()])?.l()?;
+        let mut mode = [0; 3];
+        env.get_int_array_region(&JIntArray::from(result), 0, &mut mode)?;
+        Ok(mode)
+    }))?;
+    if !(2..=width.min(2560) as jint).contains(&w) || !(2..=height.min(2560) as jint).contains(&h) ||
+        w % 2 != 0 || h % 2 != 0 || !(1..=fps as jint).contains(&rate) {
+        return None;
+    }
+    Some(((w as u32, h as u32), rate as u32))
+}
+
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePrepareCarWith(
     mut env:JNIEnv, _class:JClass, json:JString, owner:jlong, cached_width:jint, cached_height:jint, validator:JObject,
@@ -788,8 +921,10 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePrepare
                 ).unwrap_or(false)),
             })
         } else { None };
+        let source_budget = (cfg.carlife_source && !cfg.system_carlife_source && !cfg.denso_outback_hint)
+            .then(|| carlife::CarWithSourcePolicy::new(resolve_carwith_source_mode));
         let _entered=TOKIO_RT.enter();
-        carwith_source::prepare(owner as u64,&cfg,canvas)
+        carwith_source::prepare(owner as u64,&cfg,canvas,source_budget)
     }));
     match result {Ok(Ok(()))=>JNI_TRUE, error=>{emit_log(&format!("CARWITH-SOURCE: prepare failed: {error:?}"));JNI_FALSE}}
 }
@@ -908,7 +1043,7 @@ fn native_start_impl(
     let carwith_source_owner = carwith_source.then_some(cfg.carwith_source_owner);
     let carwith_touch_source = cfg.carlife_source.then(|| source_tx.clone());
     let (touch_tx, mut touch_rx) = mpsc::unbounded_channel::<TouchInput>();
-    let (key_tx, key_rx) = mpsc::unbounded_channel::<u32>();
+    let (key_tx, key_rx) = mpsc::unbounded_channel::<media_key::QueuedKey>();
     let voice_input=voice_key::Input::new(key_tx.clone());
     cfg.input_generation=voice_input.token;
     let touch_generation = voice_input.token;
@@ -927,10 +1062,11 @@ fn native_start_impl(
     // Self-rendered media still uses source_tx/source_rx; CarWith routes only its own input above.
     // 触摸坐标目标：手机实际编码尺寸（nativeSetVideoSize 直接更新）；
     // 与 /info 的 encoder_size 分开，避免车机显示参数覆盖后 HID 坐标被缩放错。
-    let touch_size = Arc::new(parking_lot::Mutex::new((
-        cfg.width.max(2),
-        cfg.height.max(2),
-    )));
+    let touch_size = Arc::new(parking_lot::Mutex::new(if carwith_source {
+        (0, 0)
+    } else {
+        (cfg.width.max(2), cfg.height.max(2))
+    }));
     let touch_size_engine = touch_size.clone();
     let pipeline = Arc::new(parking_lot::Mutex::new(pipeline::Pipeline::new()));
     let engine_pipeline = pipeline.clone();
@@ -1011,10 +1147,16 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStopGra
 ) -> jboolean { let _lifecycle = ENGINE_LIFECYCLE.lock(); if stop_engine(true) { JNI_TRUE } else { JNI_FALSE } }
 
 fn stop_engine(graceful: bool) -> bool {
+    if graceful && ENGINE.lock().is_none() {
+        emit_log("SESSION-CLOSE: skip TEARDOWN reason=no_engine");
+        return true;
+    }
     shutdown::stop_retaining(&ENGINE, |handle| {
         handle.shutdown.request(graceful);
-        // Auxiliary audio can take 4 s, followed by media task cleanup and bounded RTSP releases.
-        let budget_ms = if graceful { 7_000 } else { 2_000 };
+        // Include all cleanup phases and leave time for the final session reply.
+        let budget_ms = if graceful {
+            engine::MEDIA_SHUTDOWN_BUDGET_MS + airplay::GRACEFUL_RTSP_CLOSE_BUDGET_MS + 500
+        } else { 2_000 };
         let done = handle.shutdown.wait_done(std::time::Duration::from_millis(budget_ms));
         if !done {
             emit_log("SESSION-CLOSE: 旧引擎停止超时，强制取消");
@@ -1091,6 +1233,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushAud
     pcm: JShortArray,
     rate: jint,
     channels: jint,
+    capture_nanos: jlong,
 ) {
     let Ok(len) = env.get_array_length(&pcm) else {
         return;
@@ -1109,6 +1252,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushAud
             rate: rate.max(8000) as u32,
             channels: channels.clamp(1, 2) as u8,
             received_at: std::time::Instant::now(),
+            capture_nanos: u64::try_from(capture_nanos).ok().filter(|value| *value != 0),
             data: bytes,
         });
     }
@@ -1123,7 +1267,7 @@ fn navigation_audio_event(rate:jint,channels:jint,pcm:Option<&[i16]>)->Option<en
     let (rate,channels)=navigation_audio_format(rate,channels,pcm.map(<[i16]>::len))?;
     Some(match pcm {
         None=>engine::SourceEvent::AudioInit{tts:true,rate,channels},
-        Some(pcm)=>engine::SourceEvent::AudioData{received_at:std::time::Instant::now(),tts:true,rate,channels,data:pcm.iter().flat_map(|s|s.to_le_bytes()).collect()},
+        Some(pcm)=>engine::SourceEvent::AudioData{received_at:std::time::Instant::now(),capture_nanos:None,tts:true,rate,channels,data:pcm.iter().flat_map(|s|s.to_le_bytes()).collect()},
     })
 }
 fn send_navigation_audio(event:engine::SourceEvent) {
@@ -1205,6 +1349,15 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyM
         }).is_ok()) as jboolean
 }
 
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeOfferFocus(
+    _env: JNIEnv, _class: JClass, token: jlong, x: jint, y: jint, w: jint, h: jint, heading: jint,
+) -> jboolean {
+    let offer = receiver_ui::FocusOffer { token, rect: [x,y,w,h], heading };
+    ENGINE.lock().as_ref().is_some_and(|engine| !engine.shutdown.requested()
+        && engine.source_tx.send(engine::SourceEvent::OfferFocus(offer)).is_ok()) as jboolean
+}
+
 /// Queue a choice from the receiver's last active view-area declaration.
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeRequestViewArea(
@@ -1235,9 +1388,10 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeVoiceKe
 }
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendVoiceKey(
-    _env: JNIEnv, _class: JClass, token: jlong, action: jint,
+    _env: JNIEnv, _class: JClass, token: jlong, action: jint, wifi_iap2: jboolean,
 ) -> jboolean {
-    if ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested() && h.voice_input.send(token as u64, action)) {
+    if ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested() &&
+        h.voice_input.send(token as u64, action, wifi_iap2 != JNI_FALSE)) {
         JNI_TRUE
     } else { JNI_FALSE }
 }

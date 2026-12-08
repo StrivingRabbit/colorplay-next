@@ -523,16 +523,22 @@ internal class CallOutputJournal(
 
     private fun decode(bytes: ByteArray): Record {
         val fields = ByteBuffer.wrap(bytes)
-        val state = when (fields.long) {
+        val marker = fields.long
+        val change = decodeVolume(marker)
+        val state = when (marker) {
             confirmed -> State.RESTORE
             boot, -boot -> State.MUTE_UNCONFIRMED // Older versions used +boot before dispatch.
-            else -> State.CLEAR
+            else -> when {
+                change == null -> State.CLEAR
+                marker ushr 52 and 15L == 1L -> State.RESTORE
+                else -> State.MUTE_UNCONFIRMED
+            }
         }
         val callNumber = fields.long
         val expiresAt = fields.long
         val pid = fields.int.takeIf { it > 1 }
         val scope = if (state != State.CLEAR && callNumber >= 0 && expiresAt > 0)
-            CallOutputRecoveryScope(callNumber, expiresAt, pid) else null
+            CallOutputRecoveryScope(callNumber, expiresAt, pid, change) else null
         return Record(state, scope)
     }
 
@@ -559,6 +565,7 @@ internal class CallOutputJournal(
 
     private fun stage(state: State, scope: CallOutputRecoveryScope?, finish: (Byte, Byte) -> Unit) {
         require(state == State.CLEAR || scope != null)
+        require(scope?.volume == null)
         val marker = when (state) {
             State.CLEAR -> 0L
             State.RESTORE -> confirmed
@@ -576,7 +583,17 @@ internal class CallOutputJournal(
         finish(previous, (if (next == 0) SELECT_A else SELECT_B).toByte())
     }
 
+    private fun decodeVolume(marker: Long): CallVolumeReduction? {
+        if (marker and 0xffffffffL != boot) return null
+        val header = marker ushr 32
+        if (header and 0xff000000L != VOLUME_TAG || (header ushr 20 and 15L) !in 1L..2L) return null
+        return runCatching {
+            CallVolumeReduction((header ushr 16 and 15L).toInt(), (header ushr 8 and 255L).toInt(), (header and 255L).toInt())
+        }.getOrNull()
+    }
+
     private companion object {
+        const val VOLUME_TAG = 0x56000000L
         const val LEGACY_SIZE = 56 // Active and archived legacy records, including both Telecom PIDs.
         const val RECORD_SIZE = 28
         const val SLOT_SIZE = 2 * RECORD_SIZE
@@ -599,7 +616,8 @@ internal class CallOutputJournal(
     }, retryWhenMuted = retryWhenMuted, waitForMute = current().state == State.MUTE_UNCONFIRMED)
 }
 
-internal data class CallOutputRecoveryScope(val callNumber: Long, val expiresAt: Long, val telecomPid: Int? = null) {
+internal data class CallOutputRecoveryScope(val callNumber: Long, val expiresAt: Long, val telecomPid: Int? = null,
+                                           val volume: CallVolumeReduction? = null) {
     fun remaining(now: Long) = now >= 0 && expiresAt > now && expiresAt - now <= WINDOW_MS
     fun atWriteCompletion(now: Long) = if (telecomPid != null)
         copy(expiresAt = now + WINDOW_MS) else this
@@ -612,6 +630,15 @@ internal data class CallOutputRecoveryScope(val callNumber: Long, val expiresAt:
     companion object {
         const val WINDOW_MS = 6_000L
     }
+}
+
+// Issue #180 from Galaxy Z Fold7 (q7q) on Android 16.
+internal fun shouldPrefillCallUplinkBeforePlay(manufacturer: String, device: String, sdk: Int): Boolean =
+    manufacturer.equals("samsung", ignoreCase = true) && device == "q7q" && sdk == 36
+
+internal fun callUplinkPrimeFrames(rate: Int, startThresholdFrames: Int, bufferFrames: Int): Int {
+    val startupBudgetFrames = rate * 300 / 1_000
+    return maxOf(rate / 50, startThresholdFrames).coerceAtMost(minOf(bufferFrames, startupBudgetFrames))
 }
 
 /** Live PSTN downlink/extraction and uplink/injection owned by the authorized shell service. */
@@ -681,12 +708,19 @@ internal class ShellCallAudio(
                 }
                 val recovery = if (pending == CallOutputJournal.State.CLEAR || scope == null) null else {
                     val volume by lazy { audioManager(context) }
+                    val handset by lazy { HandsetCallVolume() }
+                    val change = scope.volume
                     val issuedUnmute = AtomicBoolean(false)
-                    state.recover({ volume.isStreamMute(AudioManager.STREAM_VOICE_CALL) }, retryWhenMuted = false) {
+                    state.recover({ change?.let { handset.reduced(it) }
+                        ?: volume.isStreamMute(AudioManager.STREAM_VOICE_CALL) }, retryWhenMuted = change != null) {
                         val confirmed = pending == CallOutputJournal.State.RESTORE
                         check(canRestoreCallOutput(scope, confirmed, volume) && recoveryWindowOpen())
-                        check(issuedUnmute.compareAndSet(false, true))
-                        setHandsetMute(volume, false)
+                        if (change != null) {
+                            handset.restore(change)
+                        } else {
+                            check(issuedUnmute.compareAndSet(false, true))
+                            setHandsetMute(volume, false)
+                        }
                     }
                 }
                 if (lifetime.whileRunning {
@@ -1066,20 +1100,39 @@ internal class ShellCallAudio(
             }) {
             return recordDeniedLease(active, OPEN_IDENTITY_UNCONFIRMED)
         }
+        val prefillBeforePlay = shouldPrefillCallUplinkBeforePlay(Build.MANUFACTURER, Build.DEVICE, Build.VERSION.SDK_INT)
+        val startThresholdFrames = if (prefillBeforePlay) active.track.startThresholdInFrames else null
+        val bufferFrames = if (prefillBeforePlay) active.track.bufferSizeInFrames else null
+        val prefillSilence = if (startThresholdFrames != null && bufferFrames != null) {
+            ByteArray(callUplinkPrimeFrames(rate, startThresholdFrames, bufferFrames) * 2)
+        } else null
+        var primedBeforePlay = 0
         // Opening the recorder can consume the proof's lifetime. Confirm again before playing into the call.
         if (!callIdentity.confirmsStart(active.callId, authorize = { deadline ->
+                if (prefillSilence != null) {
+                    // A streaming track may delay starting until the buffer reaches its start threshold.
+                    primedBeforePlay = active.endpoint.runAudioWhileAuthorized(startBefore = deadline) {
+                        active.track.write(prefillSilence, 0, prefillSilence.size, AudioTrack.WRITE_NON_BLOCKING)
+                    } ?: return@confirmsStart false
+                    if (primedBeforePlay < 0) {
+                        active.endReason.compareAndSet(null, "uplink_prime_failed_$primedBeforePlay")
+                        error("telephony uplink prime failed: $primedBeforePlay")
+                    }
+                }
                 active.endpoint.runAudioWhileAuthorized(startBefore = deadline) {
                     active.track.play()
                     check(active.record.recordingState == AudioRecord.RECORDSTATE_RECORDING)
                     check(active.track.playState == AudioTrack.PLAYSTATE_PLAYING)
                 } != null
             }, preflight = ::ownsEndpoint)) return recordDeniedLease(active, OPEN_IDENTITY_UNCONFIRMED)
-        // Some devices report the actual route only once playback has started. Prime it with silence.
-        val silence = ByteArray(rate / 50 * 2)
+        val silence = prefillSilence ?: ByteArray(rate / 50 * 2)
         if (!ownsEndpoint()) return
-        val primed = active.endpoint.runAudioWhileAuthorized {
-            active.track.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING)
-        } ?: return recordDeniedLease(active)
+        val primed = if (prefillSilence != null) primedBeforePlay else {
+            // The established path primes the track after playback has been started.
+            active.endpoint.runAudioWhileAuthorized {
+                active.track.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING)
+            } ?: return recordDeniedLease(active)
+        }
         val routeStarted = SystemClock.elapsedRealtime()
         val routeDeadline = routeStarted + 300
         while (active.track.routedDevice?.type != AudioDeviceInfo.TYPE_TELEPHONY &&
@@ -1088,8 +1141,11 @@ internal class ShellCallAudio(
             SystemClock.sleep(10)
         }
         val routedType = active.track.routedDevice?.type
+        val prefillTrace = if (prefillSilence != null) {
+            " start_threshold_frames=$startThresholdFrames buffer_frames=$bufferFrames"
+        } else ""
         trace("route start token=${active.token} offer=${active.offer} requested_rate=$rate routed_type=$routedType " +
-            "primed_bytes=$primed expected_bytes=${silence.size} wait_ms=${SystemClock.elapsedRealtime() - routeStarted}")
+            "primed_bytes=$primed expected_bytes=${silence.size} wait_ms=${SystemClock.elapsedRealtime() - routeStarted}$prefillTrace")
         if (routedType != AudioDeviceInfo.TYPE_TELEPHONY) {
             active.endReason.compareAndSet(null, "uplink_route_rejected_type_$routedType")
             traceInputRoutes(manager, active.token, active.offer)

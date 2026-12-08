@@ -30,7 +30,7 @@ name: Build Release APK
 
 on:
   push:
-    branches-ignore: ['alpha'] # alpha 由独立同步工作流检查、构建与预发布，避免重复出包
+    branches-ignore: ['alpha', 'alpha-candidate/**'] # Alpha 候选由独立工作流检查、构建与预发布，避免重复出包
   workflow_dispatch:
     inputs:
       publish:

@@ -5,11 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
-enum class CarThemeMode(val label: String) {
-    AUTO("自动"),
-    LIGHT("白天"),
-    DARK("暗夜"),
-}
+enum class CarThemeMode { AUTO, LIGHT, DARK }
 
 /**
  * 车机 UI 自己的偏好（与手机 App 的 SettingsStore 分开，避免车机设置污染手机侧）。
@@ -29,12 +25,10 @@ object CarUiSettings {
         private set
     var themeMode: CarThemeMode by mutableStateOf(CarThemeMode.AUTO)
         private set
+    internal var drivingMode: CarDrivingMode by mutableStateOf(CarDrivingMode.AUTO)
+        private set
     var wallpaper: CarWallpaper by mutableStateOf(CarWallpaper.GUANGYING)
         private set
-    /** 车机最近的日夜信号；null = 还没收到，自动主题回退到手机系统深色模式。 */
-    var carNight: Boolean? by mutableStateOf(null)
-        private set
-
     fun init(context: Context) {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -48,6 +42,7 @@ object CarUiSettings {
         themeMode = runCatching {
             CarThemeMode.valueOf(p.getString("theme_mode", CarThemeMode.AUTO.name)!!)
         }.getOrDefault(CarThemeMode.AUTO)
+        drivingMode = CarDrivingMode.fromPreference(p.getString("driving_mode", null))
         wallpaper = CarWallpapers.fromId(p.getString("wallpaper", CarWallpaper.GUANGYING.id))
     }
 
@@ -83,10 +78,6 @@ object CarUiSettings {
         prefs?.edit()?.putStringSet("projection_packages", selected)?.apply()
     }
 
-    fun onCarNight(night: Boolean) {
-        carNight = night
-    }
-
     fun updateWallpaper(wallpaper: CarWallpaper) {
         this.wallpaper = wallpaper
         prefs?.edit()?.putString("wallpaper", wallpaper.id)?.apply()
@@ -95,5 +86,11 @@ object CarUiSettings {
     fun updateThemeMode(mode: CarThemeMode) {
         themeMode = mode
         prefs?.edit()?.putString("theme_mode", mode.name)?.apply()
+    }
+
+    internal fun updateDrivingMode(mode: CarDrivingMode) {
+        if (drivingMode == mode) return
+        drivingMode = mode
+        prefs?.edit()?.putString("driving_mode", mode.name)?.apply()
     }
 }

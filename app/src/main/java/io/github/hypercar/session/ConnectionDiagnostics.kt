@@ -23,6 +23,19 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
     }
 
     private val idleAcl = linkedMapOf<String, AclEdges>()
+    private val liveAcl = linkedMapOf<String, AclEdges>()
+
+    /** Physical classic ACL edges from the manifest receiver, valid across attempt boundaries. */
+    @Synchronized internal fun recordLiveAcl(peer: String, connected: Boolean, observedAt: Long) {
+        val edges = liveAcl.getOrPut(peer.uppercase()) { AclEdges() }
+        if (liveAcl.size > 16) liveAcl.remove(liveAcl.keys.first())
+        edges.record(connected, observedAt)
+    }
+
+    @Synchronized internal fun clearLiveAcl() = liveAcl.clear()
+
+    @Synchronized internal fun liveAclConnected(peer: String): Boolean? =
+        liveAcl[peer.uppercase()]?.let { it.up != null && !it.disconnected }
 
     enum class Stage {
         REQUESTED, DEPENDENCIES_CHECKED, BLUETOOTH_LISTENING, IAP2_STARTED,
@@ -31,27 +44,39 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         FIRST_VIDEO_FRAME, WAITING_INVITATION, UI_STARTED,
         BT_INBOUND_ADMITTED, CTRL_TCP_ACCEPTED, CTRL_INVITE_HEAD, CTRL_INVITE_ACK,
     }
+    internal enum class LinkObservation(val label: String) {
+        CTRL_INVITE("live_ctrl_invite"), WIFI_RADIO("wifi_radio"), WIFI_LOST("wifi_lost"),
+    }
+    internal data class WifiRadioReading(val capabilities: String, val bssid: String?, val frequency: Int?, val rssi: Int?) {
+        val signalBand: Int? get() = rssi?.let { Math.floorDiv(it, 10) }
+    }
+    internal data class RadioLog(val engine: Long, val at: Long, val detail: String)
+    private data class WifiRadioSample(val networkHandle: Long, val at: Long, val reading: WifiRadioReading)
     private data class Attempt(
         val id: Long, val source: String, val profile: String, val started: Long, val startedUptime: Long,
         val reached: LinkedHashMap<Stage, Long> = linkedMapOf(),
         val notes: LinkedHashMap<Stage, String> = linkedMapOf(),
         var outcome: String = "WAITING", var reason: String = "", var ended: Long? = null,
+        var endedUptime: Long? = null,
         var transport: Transport? = null,
+        var latestRadio: WifiRadioSample? = null,
         val earlyInbound: ArrayDeque<Pair<String, Long>> = ArrayDeque(),
-        val observations: MutableMap<Observation, Pair<Long, String>> = mutableMapOf(),
         val acl: LinkedHashMap<String, AclEdges> = linkedMapOf(),
         var admittedAclWake: AclWake? = null,
         val ctrlReached: MutableMap<Stage, Long> = mutableMapOf(),
-        var ctrlPort: String? = null,
     )
     private data class Transport(
         val engine: Long, val peer: String?, val anchorUptime: Long, val anchorEpoch: Long,
+        val networkHandle: Long?,
         var rtsp: Long? = null, var opened: Long? = null, var closed: Long? = null,
         var closeReason: String? = null, var tcp: String? = null, var reentry: Long? = null,
         var lastInbound: Long? = null,
     ) {
         val mediaRecent = ArrayDeque<MediaEvent>()
         val mediaKeyEvents = linkedMapOf<String, MediaEvent>()
+        val firstLinkObservations = mutableMapOf<LinkObservation, MediaEvent>()
+        val lastLinkObservations = mutableMapOf<LinkObservation, MediaEvent>()
+        var lastRadioLog: WifiRadioSample? = null
         val videoSavedAt = mutableMapOf<String, Long>()
         private val keyframeRequests = linkedMapOf<KeyframeRequest, MutableMap<String, MediaEvent>>()
 
@@ -78,7 +103,15 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
             "event_close=[${closeReason ?: "unknown"}]"
 
         fun summary() = clockAndEvent() +
-            " video_tcp=[${tcp ?: "unknown"}] rfcomm_reentry_ms=${reentry ?: "unknown"}" + mediaTimeline()
+            " video_tcp=[${tcp ?: "unknown"}]" + reentrySummary() + linkTimeline() + mediaTimeline()
+
+        fun reentrySummary() = " rfcomm_reentry_ms=${reentry ?: "unknown"}"
+
+        fun linkTimeline() = if (firstLinkObservations.isEmpty()) "" else
+            (firstLinkObservations.values + lastLinkObservations.values)
+                .distinct().sortedBy { it.at }.joinToString(" | ", prefix = " link_timeline=[", postfix = "]") {
+                    "${it.at}ms ${it.kind} ${it.detail}"
+                }
 
         fun mediaTimeline() = if (!hasMediaEvents()) "" else
             (mediaKeyEvents.values + mediaRecent + keyframeRequests.values.flatMap { it.values })
@@ -94,6 +127,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
 
     private companion object {
         const val MAX_KEYFRAME_REQUESTS = 4
+        const val LATE_WIFI_LOSS_MS = 2_000L
     }
     private val mediaProcess = java.util.UUID.randomUUID()
     private var serial = 0L
@@ -101,12 +135,15 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
     private val ctrlStages = setOf(Stage.CTRL_REGISTERED, Stage.CTRL_TCP_ACCEPTED, Stage.CTRL_INVITE_HEAD,
         Stage.CTRL_INVITE_ACK, Stage.CTRL_INVITED)
 
-    @Synchronized fun engineStarted(id: Long, engine: Long, peer: String?, uptime: Long, epoch: Long) {
-        val a = history.lastOrNull()?.takeIf { it.id == id && it.ended == null } ?: return
-        val t = Transport(engine, peer, uptime, epoch)
+    @Synchronized internal fun engineStarted(id: Long, engine: Long, peer: String?, uptime: Long, epoch: Long,
+                                            networkHandle: Long? = null): RadioLog? {
+        val a = history.lastOrNull()?.takeIf { it.id == id && it.ended == null } ?: return null
+        val t = Transport(engine, peer, uptime, epoch, networkHandle)
         for ((address, at) in a.earlyInbound) if (address.equals(peer, true)) t.accepted(at)
         a.earlyInbound.clear()
         a.transport = t
+        val baseline = a.latestRadio?.takeIf { it.networkHandle == networkHandle } ?: return null
+        return recordRadio(t, baseline)
     }
 
     @Synchronized fun eventChannel(id: Long, engine: Long, rtsp: Long, at: Long, cause: String, tcp: String) {
@@ -119,6 +156,73 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
             t.closeReason = clean(cause)
             if (tcp.isNotEmpty()) t.tcp = tcp
         }
+    }
+
+    /** A validated head belongs to the engine active at receipt, even if EOF wins the journal lock. */
+    @Synchronized internal fun ctrlInvitationReceived(id: Long, engine: Long, networkHandle: Long, at: Long, detail: String): Boolean {
+        val attempt = history.find { it.id == id } ?: return false
+        val transport = attempt.transport?.takeIf { it.engine == engine && it.networkHandle == networkHandle && at >= it.anchorUptime }
+            ?: return false
+        if (transport.closed?.let { at > it } == true || attempt.endedUptime?.let { at > it } == true) return false
+        return recordLink(transport, at, LinkObservation.CTRL_INVITE, detail)
+    }
+
+    @Synchronized internal fun wifiRadio(id: Long, networkHandle: Long, at: Long, reading: WifiRadioReading): RadioLog? {
+        val attempt = history.lastOrNull()?.takeIf { it.id == id && it.ended == null } ?: return null
+        val previous = attempt.latestRadio
+        if (previous != null && at < previous.at) return null
+        val sample = WifiRadioSample(networkHandle, at, reading)
+        attempt.latestRadio = sample
+        val transport = attempt.transport?.takeIf { it.networkHandle == networkHandle } ?: return null
+        return recordRadio(transport, sample)
+    }
+
+    private fun recordRadio(transport: Transport, sample: WifiRadioSample): RadioLog? {
+        val last = transport.lastRadioLog
+        val reading = sample.reading
+        val prior = last?.reading
+        val bssidChanged = if (prior?.bssid != null && reading.bssid != null) !reading.bssid.equals(prior.bssid, true) else null
+        if (last != null) {
+            val newBssid = reading.bssid != null && prior?.bssid == null
+            val newFrequency = reading.frequency != null && reading.frequency != prior?.frequency
+            val signalChanged = reading.signalBand != null && reading.signalBand != prior?.signalBand && sample.at - last.at >= 2_000
+            if (reading.capabilities == prior?.capabilities && !newBssid && bssidChanged != true && !newFrequency && !signalChanged) return null
+        }
+        val at = maxOf(sample.at, transport.anchorUptime)
+        val detail = "${reading.capabilities} rssi_dbm=${reading.rssi ?: "unknown"} frequency_mhz=${reading.frequency ?: "unknown"} " +
+            "bssid_changed=${bssidChanged ?: "unknown"} baseline=${last == null} sample_uptime_ms=${sample.at}"
+        if (!recordLink(transport, at, LinkObservation.WIFI_RADIO, detail)) return null
+        transport.lastRadioLog = sample.copy(reading = reading.copy(
+            bssid = reading.bssid ?: prior?.bssid, frequency = reading.frequency ?: prior?.frequency,
+            rssi = reading.rssi ?: prior?.rssi,
+        ))
+        return RadioLog(transport.engine, at, detail)
+    }
+
+    /** The Android callback may trail native EOF while that same network is still being torn down. */
+    @Synchronized internal fun wifiLost(id: Long, networkHandle: Long, observedEngine: Long, at: Long, detail: String): Long? {
+        val attempt = history.lastOrNull()?.takeIf { it.id == id } ?: return null
+        val transport = attempt.transport?.takeIf { it.networkHandle == networkHandle && at >= it.anchorUptime &&
+            (observedEngine == 0L || observedEngine == it.engine) } ?: return null
+        val ended = attempt.ended
+        if (ended != null && clockMillis() - ended !in 0..LATE_WIFI_LOSS_MS) return null
+        return transport.engine.takeIf { recordLink(transport, at, LinkObservation.WIFI_LOST, detail) }
+    }
+
+    private fun recordLink(t: Transport, at: Long, kind: LinkObservation, detail: String): Boolean {
+        val last = t.lastLinkObservations[kind]
+        val event = MediaEvent(at, kind.label, clean(detail))
+        if (last != null && at < last.at) {
+            val first = t.firstLinkObservations.getValue(kind)
+            if (kind == LinkObservation.WIFI_RADIO || at >= first.at) return false
+            // The two Wi-Fi callbacks (or simultaneous invitations) can reach the journal out of order.
+            t.firstLinkObservations[kind] = event
+            return true
+        }
+        if (event == last) return false
+        t.firstLinkObservations.putIfAbsent(kind, event)
+        t.lastLinkObservations[kind] = event
+        return true
     }
 
     @Synchronized internal fun mediaEvent(id: Long, engine: Long, line: String): Boolean {
@@ -167,10 +271,11 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
 
     @Synchronized internal fun mediaSummaries(): Map<String, String> = buildMap {
         for (attempt in history) {
-            val transport = attempt.transport?.takeIf { it.hasMediaEvents() } ?: continue
+            val transport = attempt.transport?.takeIf { it.hasMediaEvents() || it.firstLinkObservations.isNotEmpty() } ?: continue
             val key = "$mediaProcess/${attempt.id}/${transport.engine}"
             put(key, "ATTEMPT#${attempt.id} process=$mediaProcess engine=${transport.engine} profile=${attempt.profile} " +
-                "outcome=${attempt.outcome} ${transport.clockAndEvent()}${transport.mediaTimeline()} reason=${attempt.reason}")
+                "outcome=${attempt.outcome} ${transport.clockAndEvent()}${transport.reentrySummary()}" +
+                "${transport.linkTimeline()}${transport.mediaTimeline()} reason=${attempt.reason}")
         }
     }
 
@@ -214,6 +319,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         val now = clockMillis()
         history.lastOrNull()?.takeIf { it.ended == null }?.let {
             it.outcome = "SUPERSEDED"; it.ended = now
+            it.endedUptime = startedUptime
         }
         val attempt = Attempt(reserveAttemptId(), clean(source), clean(profile), now, startedUptime)
         // Only the original idle edge that actually opens this round may predate it.
@@ -237,7 +343,6 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         val elapsed = (clockMillis() - a.started).coerceAtLeast(0)
         a.reached.putIfAbsent(stage, elapsed)
         if (stage in ctrlStages) a.ctrlReached.putIfAbsent(stage, elapsed)
-        if (stage == Stage.CTRL_REGISTERED) a.ctrlPort = detail.takeIf { it.isNotBlank() }?.let(::clean)
         if (stage == Stage.RECORD) a.outcome = "ACTIVATING"
         if (stage == Stage.CONTROL_READY && Stage.FIRST_VIDEO_FRAME !in a.reached) a.outcome = "CONTROL_READY"
         if (stage == Stage.FIRST_VIDEO_FRAME) a.outcome = "VIDEO_WRITING"
@@ -245,9 +350,10 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         if (detail.isNotBlank()) a.notes[stage] = clean(detail)
     }
 
-    @Synchronized fun finish(id: Long, outcome: String, reason: String) {
+    @Synchronized fun finish(id: Long, outcome: String, reason: String, endedUptime: Long? = null) {
         val a = history.lastOrNull()?.takeIf { it.id == id && it.ended == null } ?: return
         a.outcome = clean(outcome); a.reason = clean(reason); a.ended = clockMillis()
+        a.endedUptime = endedUptime
     }
 
     @Synchronized fun report(): List<String> = history.map { a ->
@@ -260,23 +366,6 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
             "receiver_display=unknown receiver_audio=unknown " +
             "last=${a.reached.keys.last()} milestones=[$milestones] notes=[$notes] " +
             (a.transport?.let { it.summary() + " " } ?: "") + "reason=${a.reason}"
-    }
-
-    internal enum class Observation(val label: String) {
-        CARD_UNLOCKED("已刷卡"), ABOUT_TO_SELECT_CARPLAY("即将点旧设备 CarPlay"),
-        OLD_CARPLAY_ERROR("旧设备 CarPlay 报错"), NEW_LIST_PHONE_SELECTED("在连接新设备列表点手机"),
-        MDNS_LOCAL_ANNOUNCEMENT("本机完整 mDNS 通告（最近观察）"),
-        MDNS_PEER_QUERY("对端 CarPlay ctrl mDNS 查询（最近观察）"),
-    }
-
-    /** Latest occurrence per kind; the full timeline remains in the normal session log. */
-    @Synchronized internal fun observe(id: Long, kind: Observation, detail: String = "", at: Long = clockMillis()): Boolean {
-        val attempt = history.lastOrNull()?.takeIf { it.id == id && it.ended == null } ?: return false
-        val offset = at - attempt.started
-        if (offset >= (attempt.observations[kind]?.first ?: Long.MIN_VALUE)) {
-            attempt.observations[kind] = offset to clean(detail)
-        }
-        return true
     }
 
     /** Called for the original broadcast, with the round bound under the same lock as begin/finish. */
@@ -331,48 +420,11 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
     @Synchronized internal fun newCtrlEpoch(id: Long) {
         val a = history.lastOrNull()?.takeIf { it.id == id && it.ended == null } ?: return
         a.ctrlReached.clear()
-        a.ctrlPort = null
-        a.observations.remove(Observation.MDNS_LOCAL_ANNOUNCEMENT)
-        a.observations.remove(Observation.MDNS_PEER_QUERY)
     }
 
     @Synchronized internal fun isWaitingForCtrlTcp(id: Long): Boolean {
         val current = history.lastOrNull()?.takeIf { it.id == id && it.ended == null } ?: return false
         return Stage.CTRL_REGISTERED in current.ctrlReached && Stage.CTRL_TCP_ACCEPTED !in current.ctrlReached
-    }
-
-    @Synchronized internal fun connectionSnapshot(id: Long, listeningPort: Int?, aclPeer: String? = null): String? {
-        val a = history.lastOrNull()?.takeIf { it.id == id } ?: return null
-        val target = aclPeer ?: a.transport?.peer
-        val acl = a.aclFor(target)
-        fun formatTime(at: Long?) = at?.let { "${if (it >= 0) "+" else ""}$it ms" } ?: "未记录"
-        return buildString {
-            appendLine("HyperCar 连接快照 · #${a.id} · ${if (a.ended == null) "进行中" else "最近已结束"}")
-            appendLine("来源=${a.source} 档案=${a.profile} 状态=${a.outcome}；时间以本轮开始为 0 ms，负值表示本轮开始前")
-            appendLine("当前 ctrl 端口：${listeningPort ?: "未监听"}；最近一段 ctrl 监听的注册端口：${a.ctrlPort ?: "未记录"}")
-            for (kind in Observation.entries) {
-                val event = a.observations[kind]
-                val detail = event?.second.orEmpty()
-                appendLine("${kind.label}：${formatTime(event?.first)}${if (detail.isBlank()) "" else "（$detail）"}")
-            }
-            if (target.isNullOrBlank() && a.acl.size > 1) {
-                appendLine("车机蓝牙 ACL：本轮观察到多台车机，当前对端尚未确认")
-            } else {
-                appendLine("车机蓝牙 ACL 连上：${formatTime(acl?.up?.minus(a.started))}")
-                appendLine("车机蓝牙 ACL 断开：${formatTime(acl?.down?.minus(a.started))}" +
-                    if (acl?.profileDrop == true) "（应用主动降级）" else "")
-            }
-            fun stage(label: String, stage: Stage) {
-                val at = if (stage in ctrlStages) a.ctrlReached[stage] else a.reached[stage]
-                appendLine("$label：${at?.let { "+$it ms" } ?: "未记录"}")
-            }
-            stage("绑定车机 Wi-Fi", Stage.WIFI_BOUND)
-            stage("蓝牙 …cafe 入站交给 iAP2", Stage.BT_INBOUND_ADMITTED)
-            stage("App 接收 ctrl TCP", Stage.CTRL_TCP_ACCEPTED)
-            stage("读取 HTTP 邀请请求头", Stage.CTRL_INVITE_HEAD)
-            stage("收到有效 HTTP 邀请", Stage.CTRL_INVITED)
-            append("未记录不代表未发生；App 未接收 TCP 不代表车机没发 SYN。")
-        }
     }
 
     private fun clean(value: String): String = value.replace(Regex("[\\r\\n\\t]"), " ").take(300)

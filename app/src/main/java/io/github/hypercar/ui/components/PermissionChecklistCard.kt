@@ -1,5 +1,7 @@
 package io.github.hypercar.ui.components
 
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -27,9 +29,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.hypercar.R
 import io.github.hypercar.perm.AppPermissions
 import io.github.hypercar.perm.PermGroup
 import io.github.hypercar.perm.PermissionSummary
@@ -56,6 +58,7 @@ import io.github.hypercar.ui.theme.TextSecondary
 @Composable
 fun PermissionChecklistCard(
     summary: PermissionSummary,
+    selfDrawn: Boolean,
     locationServiceOn: Boolean,
     onRequest: (PermGroup) -> Unit,
     onRequestAll: () -> Unit,
@@ -75,12 +78,13 @@ fun PermissionChecklistCard(
     // 卡片是否显示：必需项缺失，或还有可优化的项
     val overlayMissing = !summary.overlay
     val batteryMissing = !summary.batteryWhitelisted
-    if (requiredMissing == 0 && !overlayMissing && !batteryMissing && summary.notificationAccess) return
+    val phoneMissing = selfDrawn && !summary.phoneState
+    if (requiredMissing == 0 && !phoneMissing && !overlayMissing && !batteryMissing && summary.notificationAccess) return
 
     // 可选项（自启动/电池）在 HyperOS 上无法回读，用户可主动收起，避免首页常年挂卡
     val context = LocalContext.current
     var optionalDismissed by remember { mutableStateOf(summary.optionalDismissed) }
-    if (requiredMissing == 0 && optionalDismissed) return
+    if (requiredMissing == 0 && !phoneMissing && optionalDismissed) return
 
     GlassPanel(
         modifier = modifier.fillMaxWidth(),
@@ -97,20 +101,20 @@ fun PermissionChecklistCard(
             )
             Spacer(modifier = Modifier.size(10.dp))
             Text(
-                text = "1. 设置权限",
+                text = stringResource(R.string.phone_1_grant_permissions),
                 style = MaterialTheme.typography.titleSmall,
                 color = TextPrimary,
                 modifier = Modifier.weight(1f),
             )
             Text(
-                text = if (requiredMissing > 0) "缺 $requiredMissing 项必需" else "可选优化",
+                text = if (requiredMissing > 0) stringResource(R.string.phone_required_missing, requiredMissing) else stringResource(R.string.phone_optional_settings),
                 style = MaterialTheme.typography.labelSmall,
                 color = if (requiredMissing > 0) AmberWarning else TextSecondary,
             )
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "系统对侧载应用默认拒绝通知/定位等权限，需手动授予；否则对应功能会静默失效。",
+            text = stringResource(R.string.phone_sideload_permissions_hint),
             style = MaterialTheme.typography.bodySmall,
             color = TextSecondary,
             maxLines = 2,
@@ -120,19 +124,19 @@ fun PermissionChecklistCard(
 
         // ---- 必需项（可验证）----
         StatusRow(
-            title = "附近设备（蓝牙 + Wi-Fi）",
-            detail = "连接车机热点、iAP2 配对、上车自动唤醒",
+            title = stringResource(R.string.phone_nearby_bluetooth_wifi),
+            detail = stringResource(R.string.phone_nearby_permission_hint),
             granted = summary.nearby,
             required = true,
             onClick = { onRequest(PermGroup.Nearby) },
         )
         if (summary.locationRequired) {
             StatusRow(
-                title = "定位",
+                title = stringResource(R.string.phone_location),
                 detail = if (summary.location && !locationServiceOn) {
-                    "已授权，但系统定位服务未开启——Android 12 仍连不上热点"
+                    stringResource(R.string.phone_location_service_disabled)
                 } else {
-                    "Android 12/12L 连车机热点需要"
+                    stringResource(R.string.phone_location_permission_hint)
                 },
                 granted = summary.location && locationServiceOn,
                 required = true,
@@ -144,17 +148,26 @@ fun PermissionChecklistCard(
         }
         if (summary.notificationRequired) {
             StatusRow(
-                title = "通知",
-                detail = "前台服务常驻通知；被隐藏时部分系统会回收服务",
+                title = stringResource(R.string.phone_notifications),
+                detail = stringResource(R.string.phone_notification_permission_hint),
                 granted = summary.notification,
                 required = true,
                 onClick = { onRequest(PermGroup.Notification) },
             )
         }
+        if (selfDrawn) {
+            StatusRow(
+                title = stringResource(R.string.phone_phone_state),
+                detail = stringResource(R.string.phone_phone_state_hint),
+                granted = summary.phoneState,
+                required = false,
+                onClick = { onRequest(PermGroup.PhoneState) },
+            )
+        }
         // Music metadata is optional and must not block CarWith or video connection.
         StatusRow(
-            title = "通知使用权（音乐卡片）",
-            detail = "自绘音乐卡片读取播放信息需要；不影响建立连接，CarWith 无需此项",
+            title = stringResource(R.string.phone_notification_access_music_card),
+            detail = stringResource(R.string.phone_music_access_hint),
             granted = summary.notificationAccess,
             required = false,
             onClick = onNotificationAccess,
@@ -167,8 +180,8 @@ fun PermissionChecklistCard(
 
         // 悬浮窗可用 Settings.canDrawOverlays 验证 → 状态行
         StatusRow(
-            title = "悬浮窗（自动上车连接需要）",
-            detail = "允许后台唤醒连接服务；未授权仍可前台手动连接",
+            title = stringResource(R.string.phone_auto_connect_overlay),
+            detail = stringResource(R.string.phone_auto_connect_overlay_hint),
             granted = summary.overlay,
             required = false,
             onClick = onOpenOverlay,
@@ -177,16 +190,16 @@ fun PermissionChecklistCard(
         // 电池：能查到就是 ✓；查不到（HyperOS 常见）就退化成操作行，不画灰点
         if (summary.batteryWhitelisted) {
             StatusRow(
-                title = "电池优化白名单",
-                detail = "已加入白名单，熄屏后不会被低电耗限流",
+                title = stringResource(R.string.phone_battery_optimization_exemption),
+                detail = stringResource(R.string.phone_battery_exempt_hint),
                 granted = true,
                 required = false,
                 onClick = onBattery,
             )
         } else {
             ActionRow(
-                title = "电池优化白名单",
-                detail = "避免熄屏后被视为低电耗限流；HyperOS 在「应用信息 → 省电策略」里设为无限制",
+                title = stringResource(R.string.phone_battery_optimization_exemption),
+                detail = stringResource(R.string.phone_battery_settings_hint),
                 onClick = onBattery,
             )
         }
@@ -195,28 +208,28 @@ fun PermissionChecklistCard(
         // 读不到（多数版本）退化成操作行，不画状态点
         when (summary.autostart) {
             true -> StatusRow(
-                title = "自启动",
-                detail = "已允许；杀进程后仍能收到车机蓝牙广播",
+                title = stringResource(R.string.phone_autostart),
+                detail = stringResource(R.string.phone_autostart_allowed_hint),
                 granted = true,
                 required = false,
                 onClick = onAutostart,
             )
             else -> ActionRow(
-                title = "自启动（HyperOS / MIUI）",
+                title = stringResource(R.string.phone_autostart_hyperos_miui),
                 detail = if (summary.autostart == false) {
-                    "当前被系统禁止；未开启时杀进程后收不到蓝牙广播"
+                    stringResource(R.string.phone_autostart_blocked_hint)
                 } else {
-                    "系统专有开关；不开启则杀进程后收不到蓝牙广播（应用无法回读状态）"
+                    stringResource(R.string.phone_autostart_unknown_hint)
                 },
                 onClick = onAutostart,
             )
         }
 
-        if (requiredMissing == 0) {
+        if (requiredMissing == 0 && !phoneMissing) {
             // 必需项已齐备：给用户一个收起入口（这两项的状态我们永远读不到）
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "不再提示这些可选项",
+                text = stringResource(R.string.phone_hide_these_optional_suggestions),
                 style = MaterialTheme.typography.labelMedium,
                 color = TextSecondary,
                 modifier = Modifier
@@ -229,15 +242,19 @@ fun PermissionChecklistCard(
             )
         }
 
-        if (requiredMissing > 0) {
+        if (requiredMissing > 0 || phoneMissing) {
             Spacer(modifier = Modifier.height(14.dp))
             CapsuleButton(
-                text = "一键授予必需权限",
+                text = when {
+                    !phoneMissing -> stringResource(R.string.phone_grant_required_permissions)
+                    requiredMissing == 0 -> stringResource(R.string.phone_request_phone_state_permission)
+                    else -> stringResource(R.string.phone_request_permissions)
+                },
                 onClick = onRequestAll,
                 modifier = Modifier.fillMaxWidth(),
                 filled = true,
             )
-            Text("权限被拒绝？前往应用设置", color = ElectricCyan,
+            Text(stringResource(R.string.phone_permission_denied_open_app_settings), color = ElectricCyan,
                 style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.clickable { AppPermissions.openAppDetails(context) }.padding(vertical = 8.dp))
         }
@@ -298,7 +315,7 @@ private fun StatusRow(
         }
         if (!granted) {
             Text(
-                text = "去授予",
+                text = stringResource(R.string.phone_grant),
                 style = MaterialTheme.typography.labelMedium,
                 color = ElectricCyan,
                 modifier = Modifier.padding(start = 10.dp),
@@ -352,7 +369,7 @@ private fun ActionRow(
             )
         }
         Text(
-            text = "去设置",
+            text = stringResource(R.string.phone_open_settings),
             style = MaterialTheme.typography.labelMedium,
             color = ElectricCyan,
             modifier = Modifier.padding(start = 10.dp),

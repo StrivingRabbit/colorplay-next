@@ -1,5 +1,9 @@
 package io.github.hypercar.core
 
+import io.github.hypercar.headunit.ProfileBlockReason
+import io.github.hypercar.settings.VideoReceiverTarget
+import io.github.hypercar.settings.VideoSourceStatus
+
 /**
  * 会话状态模型 —— UI（Compose）与 Orchestrator 之间的唯一契约。
  *
@@ -14,10 +18,10 @@ sealed interface LinkState {
     data class Negotiating(val step: String) : LinkState
 
     /** 控制会话已激活；媒体通道需独立检查，不表示车机已显示或喇叭已出声。 */
-    data class Connected(val carName: String, val sinceMillis: Long) : LinkState
+    data class Connected(val carName: String, val sinceMillis: Long, val fallbackProfileId: String? = null) : LinkState
 
     /** 失败：[reason] 人话原因，[recoverable] 是否可自动重试。 */
-    data class Failed(val reason: String, val recoverable: Boolean = true) : LinkState
+    data class Failed(val reason: String, val recoverable: Boolean = true, val profileBlock: ProfileBlockReason? = null) : LinkState
 
     data object Stopping : LinkState
 }
@@ -43,6 +47,8 @@ data class SessionSnapshot(
     val pipeline: PipelineDiagnostics = PipelineDiagnostics(),
     val link: LinkState = LinkState.Idle,
     val video: VideoStats = VideoStats(),
+    val videoSourceStatus: VideoSourceStatus? = null,
+    val receiverVideoTarget: VideoReceiverTarget? = null,
     val audio: AudioStats = AudioStats(),
     val shizukuReady: Boolean = false,
     val targetCar: String? = null,
@@ -61,4 +67,14 @@ data class SessionSnapshot(
     val lastExportPath: String? = null,
     /** 最近日志（环形缓冲，供「诊断」页展示，无需 adb）。 */
     val recentLogs: List<String> = emptyList(),
-)
+) {
+    internal fun receiverTargetFor(source: String): VideoReceiverTarget? =
+        receiverVideoTarget?.takeIf { it.source == source && (link is LinkState.Connected || link is LinkState.Negotiating) }
+
+    internal fun videoSourceStatusFor(source: String?, peer: String?): VideoSourceStatus? =
+        videoSourceStatus?.takeIf {
+            peer != null && peer.equals(it.peer, ignoreCase = true) && source == it.source && link is LinkState.Connected
+        }
+
+    internal fun clearVideoAssessment() = copy(videoSourceStatus = null, receiverVideoTarget = null)
+}

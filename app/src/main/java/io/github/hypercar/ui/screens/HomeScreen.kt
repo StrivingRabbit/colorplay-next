@@ -1,7 +1,10 @@
 package io.github.hypercar.ui.screens
 
-import androidx.compose.foundation.clickable
-
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import io.github.hypercar.R
+import io.github.hypercar.core.localizedStatus
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.WindowInsets
@@ -23,14 +26,35 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import io.github.hypercar.core.LinkState
 import io.github.hypercar.core.SessionSnapshot
+import io.github.hypercar.headunit.displayText
 import io.github.hypercar.perm.PermGroup
 import io.github.hypercar.perm.PermissionSummary
+import io.github.hypercar.settings.SettingsStore
+import io.github.hypercar.settings.SettingsRevision
+import io.github.hypercar.settings.VideoHardwareCapabilities
+import io.github.hypercar.settings.VideoPerformance
+import io.github.hypercar.settings.VideoCodecPolicy
+import io.github.hypercar.settings.VideoEncodingPlan
+import io.github.hypercar.settings.VideoReceiverTarget
+import io.github.hypercar.session.CarWithSourceProvider
+import io.github.hypercar.session.PairingEvidence
+import io.github.hypercar.session.StartupReadiness
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.floatingChromeTopPadding
 import io.github.hypercar.ui.components.PermissionChecklistCard
@@ -39,6 +63,10 @@ import io.github.hypercar.ui.components.StatusHeroCard
 import io.github.hypercar.ui.components.ConnectionStageCard
 import io.github.hypercar.ui.theme.TextPrimary
 import io.github.hypercar.ui.theme.TextSecondary
+import io.github.hypercar.ui.theme.AmberWarning
+import io.github.hypercar.ui.theme.MintGreen
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * 首页：英雄大卡 + 统计芯片 + 最近日志预览（最近 5 行，等宽小字，自动滚到底部）。
@@ -50,6 +78,7 @@ fun HomeScreen(
     onRefreshSetup: () -> Unit,
     snapshot: SessionSnapshot,
     onStart: () -> Unit,
+    onMakeDiscoverable: (() -> Unit)?,
     onStop: () -> Unit,
     onToggleAutoConnect: (Boolean) -> Unit,
     onRequestDegradedPermission: () -> Unit,
@@ -63,18 +92,23 @@ fun HomeScreen(
     onOpenShizukuSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    var pairingGuideExpanded by rememberSaveable { mutableStateOf(false) }
     val autoConnect = remember(io.github.hypercar.settings.SettingsRevision.value) {
         io.github.hypercar.settings.SettingsStore.autoConnect
     }
     val selection = io.github.hypercar.headunit.HeadUnitProfiles.selection()
-    val profileId = (selection.profile ?: selection.lockedProfile)?.id.orEmpty()
-    val startBlockReason = (listOfNotNull(selection.blockReason) + startup.manualIssues).joinToString("；")
+    LocalConfiguration.current
+    val profileLabel = selection.displayLabel(context)
+    val badgeKey = (selection.profile ?: selection.lockedProfile)?.badgeKey.orEmpty()
+    val startBlockReason = (listOfNotNull(selection.blockReason(context)) + startup.manualIssues.map { it.localizedStatus(context) }).joinToString(stringResource(R.string.phone_issue_separator))
     // 权限检查卡在两种布局里共用
     @Composable
     fun Checklist() {
         val ctx = androidx.compose.ui.platform.LocalContext.current
         PermissionChecklistCard(
             summary = permissions,
+            selfDrawn = startup.source == "car_ui",
             locationServiceOn = locationServiceOn,
             onRequest = onRequestPermission,
             onRequestAll = onRequestAllPermissions,
@@ -89,7 +123,7 @@ fun HomeScreen(
     @Composable
     fun Setup() {
         if (!startup.manualReady) {
-            Text("首次使用 · 完成以下设置后才能连接", color = TextPrimary,
+            Text(stringResource(R.string.phone_first_setup_title), color = TextPrimary,
                 style = MaterialTheme.typography.titleMedium)
             Checklist()
             CarSourceSection(startup = startup, onRefreshSetup = onRefreshSetup,
@@ -97,7 +131,7 @@ fun HomeScreen(
                     snapshot.link is io.github.hypercar.core.LinkState.Negotiating)
             val ctx = androidx.compose.ui.platform.LocalContext.current
             if (!startup.bluetoothEnabled || !startup.wifiEnabled) {
-                io.github.hypercar.ui.components.CapsuleButton("开启蓝牙 / Wi-Fi", onClick = {
+                io.github.hypercar.ui.components.CapsuleButton(stringResource(R.string.phone_turn_on_bluetooth_wi_fi), onClick = {
                     ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS))
                 }, modifier = Modifier.fillMaxWidth(), filled = false)
             }
@@ -138,16 +172,17 @@ fun HomeScreen(
                         connectionAttemptId = snapshot.connectionAttemptId,
                         autoConnectEnabled = autoConnect,
                         onStartClick = onStart,
+                        onMakeDiscoverable = onMakeDiscoverable,
                         onStopClick = onStop,
                         onToggleAutoConnect = onToggleAutoConnect,
                         autoConnectToggleEnabled = startup.automaticReady || autoConnect,
-                        profileLabel = selection.label,
-                        profileId = profileId,
+                        profileLabel = profileLabel,
+                        badgeKey = badgeKey,
                     )
                     StatGrid(
                         snapshot = snapshot,
                         onOpenShizuku = onOpenShizukuSettings,
-                        degradedHint = degradedChipHint(snapshot),
+                        degradedHint = degradedChipHint(snapshot, startup),
                     )
                 }
                 Column(
@@ -162,7 +197,8 @@ fun HomeScreen(
                     if (snapshot.link is io.github.hypercar.core.LinkState.Connected) {
                         ConnectionStageCard(snapshot.pipeline.takeIf { it.active }
                             ?: io.github.hypercar.core.PipelineDiagnostics())
-                    } else FirstConnectGuideCard()
+                    }
+                    FirstConnectGuideCard(startup, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
                 }
             }
         } else {
@@ -183,25 +219,86 @@ fun HomeScreen(
                     connectionAttemptId = snapshot.connectionAttemptId,
                     autoConnectEnabled = autoConnect,
                     onStartClick = onStart,
+                    onMakeDiscoverable = onMakeDiscoverable,
                     onStopClick = onStop,
                     onToggleAutoConnect = onToggleAutoConnect,
                     autoConnectToggleEnabled = startup.automaticReady || autoConnect,
-                    profileLabel = selection.label,
-                    profileId = profileId,
+                    profileLabel = profileLabel,
+                    badgeKey = badgeKey,
                 )
                 // 四枚状态芯片改成 2×2：原来单行横滑，Shizuku 在窄屏上被挤出屏幕
                 StatGrid(
                     snapshot = snapshot,
                     onOpenShizuku = onOpenShizukuSettings,
-                    degradedHint = degradedChipHint(snapshot),
+                    degradedHint = degradedChipHint(snapshot, startup),
                 )
                 if (startup.manualReady) Checklist()
                 if (snapshot.link is io.github.hypercar.core.LinkState.Connected) {
                     ConnectionStageCard(snapshot.pipeline.takeIf { it.active }
                         ?: io.github.hypercar.core.PipelineDiagnostics())
-                } else FirstConnectGuideCard()
+                }
+                FirstConnectGuideCard(startup, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
+                Spacer(modifier = Modifier.height(8.dp))
             }
         }
+    }
+}
+
+@Composable
+private fun PhoneVideoPerformance(source: String?, snapshot: SessionSnapshot, profile: String?) {
+    val selected = SettingsStore.targetCarMac
+    val useRecent = selected.isNullOrBlank()
+    val peer = PairingEvidence.assessmentReceiver(selected, SettingsStore.pairedCars)
+    val live = source?.let(snapshot::receiverTargetFor)
+    val liveTarget = live?.takeIf { peer != null && peer.equals(it.peer, ignoreCase = true) &&
+        (!useRecent || snapshot.link is LinkState.Connected) }
+    val receiver = liveTarget ?: if (source != null && peer != null) {
+        val profileKey = profile?.let { PairingEvidence.canvasKey(it, peer) }
+        val profileDisplay = PairingEvidence.cachedDisplay(profileKey, SettingsStore::carWithDisplay)
+        val recentDisplay = profileDisplay ?: if (useRecent) {
+            PairingEvidence.receiverKey(peer)?.let(SettingsStore::unambiguousReceiverDisplay)
+        } else null
+        recentDisplay?.takeIf { it.width >= 320 && it.height >= 240 }
+            ?.let { VideoReceiverTarget(source, it.width, it.height, it.maxFps, peer, it.hevcAllowed) }
+    } else null
+    val sourceStatus = snapshot.videoSourceStatusFor(source, peer)
+    val performance = when {
+        receiver == null -> null
+        sourceStatus != null -> sourceStatus.performance(receiver)
+        else -> {
+            val plan = receiver.applyTo(VideoEncodingPlan.fit(receiver.width, receiver.height, SettingsStore.videoFps))
+            val preferred = VideoCodecPolicy.preferred(SettingsStore.videoCodec, receiver.hevcAllowed == true)
+            key(receiver, plan, preferred) {
+                produceState<VideoPerformance?>(initialValue = null) {
+                    value = withContext(Dispatchers.IO) {
+                        runCatching { VideoHardwareCapabilities.estimatePerformance(receiver.source, plan, preferred) }.getOrNull()
+                    }
+                }.value
+            }
+        }
+    }
+    val color = when (performance) {
+        VideoPerformance.SMOOTH -> MintGreen
+        VideoPerformance.STUTTER_WHILE_INTERACTING -> AmberWarning
+        VideoPerformance.VERY_CHOPPY, VideoPerformance.CANNOT_START -> MaterialTheme.colorScheme.error
+        null -> TextSecondary
+    }
+    Text(stringResource(R.string.phone_phone_streaming_capability, performance?.label?.localizedStatus() ?: stringResource(R.string.phone_awaiting_assessment)), color = color, style = MaterialTheme.typography.bodySmall)
+    if (receiver != null) {
+        val display = buildList {
+            add("${receiver.width}×${receiver.height}")
+            add(receiver.maxFps?.let { stringResource(R.string.phone_max_fps, it) } ?: stringResource(R.string.phone_no_frame_rate_limit_reported))
+            if (receiver.hevcAllowed == true) add(if (liveTarget != null) stringResource(R.string.phone_hevc_negotiated) else stringResource(R.string.phone_previously_negotiated_hevc))
+        }.joinToString(" · ")
+        val receiverLabel = if (useRecent) stringResource(R.string.phone_last_connected_head_unit) else stringResource(R.string.phone_head_unit)
+        Text("$receiverLabel $display", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+        val detail = when {
+            sourceStatus?.unavailable == true -> stringResource(R.string.phone_the_phone_cannot_sustain_streaming)
+            sourceStatus?.encoding != null -> stringResource(R.string.phone_performance_encoder_estimate)
+            sourceStatus != null -> stringResource(R.string.phone_performance_source_pending)
+            else -> stringResource(R.string.phone_performance_hardware_estimate)
+        }
+        Text(detail, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -210,85 +307,119 @@ fun HomeScreen(
  *
  * 只留一句最要紧的：还差什么动作。null = 不需要提示（Shizuku 已启用）。
  */
-private fun degradedChipHint(snapshot: SessionSnapshot): String? = when {
+@Composable
+private fun degradedChipHint(snapshot: SessionSnapshot, startup: StartupReadiness): String? = when {
     snapshot.shizukuReady -> null
-    io.github.hypercar.settings.SettingsStore.systemCarLifeMode -> "CarLife+ 投屏无需 Shizuku"
-    io.github.hypercar.settings.SettingsStore.carWithMode -> "CarWith 无需 Shizuku"
-    else -> "自绘 UI 必须安装、启动并授权"
+    io.github.hypercar.settings.SettingsStore.systemCarLifeMode -> stringResource(R.string.phone_carlife_projection_works_without_shizuku)
+    io.github.hypercar.settings.SettingsStore.carWithMode -> startup.carWithSourceProvider?.let {
+        stringResource(R.string.phone_carwith_works_without_shizuku, it.label)
+    }
+    else -> stringResource(R.string.phone_hypercar_requires_shizuku)
 }
 
 
-/**
- * 「首次连接」引导：车机首次配对必须手动点一次，之后同一台车会自动回连。
- *
- * 车机侧的 CarPlay 授权只在系统界面里，应用无法代劳，所以只能引导用户点一次。
- */
 @Composable
-internal fun FirstConnectGuideCard(modifier: Modifier = Modifier) {
-    val headUnit = io.github.hypercar.headunit.HeadUnitProfiles.selection().profile ?: return
+private fun FirstConnectGuideCard(startup: StartupReadiness, snapshot: SessionSnapshot, expanded: Boolean, onToggleGuide: () -> Unit) {
+    val context = LocalContext.current
+    val revision = SettingsRevision.value
+    val headUnit = remember(revision) { io.github.hypercar.headunit.HeadUnitProfiles.selection().profile }
+    LocalConfiguration.current
+    val headUnitText = headUnit?.displayText(context)
+    val connected = snapshot.link is LinkState.Connected
     GlassPanel(
-        modifier = modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 14.dp),
     ) {
         // 车机档案：品牌/型号决定这套协议按谁的习惯跑，引导里必须点名，
         // 否则用户不知道自己选的对不对（设置里可改）。
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = "3. 首次车机配对",
+                text = stringResource(R.string.phone_streaming_assessment_and_connection_guide),
                 style = MaterialTheme.typography.titleSmall,
                 color = TextPrimary,
+                modifier = Modifier.weight(1f),
             )
-            Spacer(modifier = Modifier.weight(1f))
-            Text(
-                text = "车机：${headUnit.label}",
-                style = MaterialTheme.typography.labelSmall,
-                color = io.github.hypercar.ui.theme.ElectricCyan,
-            )
+            if (headUnitText != null) {
+                Text(
+                    text = stringResource(R.string.phone_head_unit_summary, headUnitText.label),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = io.github.hypercar.ui.theme.ElectricCyan,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.weight(1f).padding(start = 8.dp),
+                )
+            }
         }
         Spacer(modifier = Modifier.height(8.dp))
-        Text(
-            text = "① 完成必需权限和画面来源设置，让「启动连接」可用\n" +
-                "② 手机启动连接，在车机 Apple CarPlay 列表选择本机并确认配对\n" +
-                "③ 等待显示已连接，再确认车机画面、触摸和声音正常",
-            style = MaterialTheme.typography.bodySmall,
-            color = TextSecondary,
-        )
-        if (!headUnit.pairingHint.isNullOrBlank()) {
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "这台车机：" + headUnit.pairingHint,
-                style = MaterialTheme.typography.labelSmall,
-                color = TextSecondary,
-            )
+        key(revision) { PhoneVideoPerformance(startup.source, snapshot, headUnit?.protocolProfileId) }
+        if (connected) return@GlassPanel
+        Spacer(modifier = Modifier.height(4.dp))
+        TextButton(onClick = onToggleGuide, contentPadding = PaddingValues(end = 12.dp)) {
+            Text(if (expanded) stringResource(R.string.phone_hide_connection_steps) else stringResource(R.string.phone_show_first_time_connection_steps))
         }
-        Spacer(modifier = Modifier.height(8.dp))
-        Text(
-            text = "上车自动连接默认开启，需完成悬浮窗授权。可在首页或设置中关闭。",
-            style = MaterialTheme.typography.labelSmall,
-            color = TextSecondary,
-        )
-        Spacer(modifier = Modifier.height(6.dp))
-        val context = androidx.compose.ui.platform.LocalContext.current
-        Text(
-            text = "换车机 / 新增品牌？看「车机档案」说明 →",
-            style = MaterialTheme.typography.labelSmall,
-            color = io.github.hypercar.ui.theme.ElectricCyan,
-            modifier = Modifier.clickable {
-                runCatching {
-                    context.startActivity(
-                        android.content.Intent(
-                            android.content.Intent.ACTION_VIEW,
-                            android.net.Uri.parse(
-                                "https://github.com/fw867/hypercar/blob/main/docs/HEADUNIT-PROFILES.md",
-                            ),
-                        ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
-                    )
-                }
-            },
-        )
+        if (expanded) FirstConnectSteps(startup, headUnitText?.pairingHint)
     }
 }
 
+@Composable
+private fun FirstConnectSteps(startup: StartupReadiness, pairingHint: String?) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val source = startup.source
+    val sourceTip = when (source) {
+        "car_ui" -> stringResource(R.string.phone_guide_hypercar_source)
+        "carwith" -> when (startup.carWithSourceProvider) {
+            CarWithSourceProvider.Xiaomi -> stringResource(R.string.phone_guide_carwith_source)
+            CarWithSourceProvider.Oppo -> stringResource(R.string.phone_guide_car_plus_source)
+            null -> stringResource(R.string.phone_carwith_unavailable)
+        }
+        "system_carlife" -> stringResource(R.string.phone_guide_carlife_source)
+        else -> stringResource(R.string.phone_guide_choose_source)
+    }
+    val carLifeTip = if (source == "system_carlife") {
+        stringResource(R.string.phone_carlife_wireless_tip)
+    } else ""
+    // Older downloaded profiles can still contain the obsolete manual CarPlay selection prompt.
+    val vehicleTip = pairingHint?.takeUnless { it.isBlank() || "选成 CarPlay 手机" in it }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        PairingGuideStep(
+            stringResource(R.string.phone_guide_prepare_title),
+            stringResource(R.string.phone_guide_prepare_phone, sourceTip),
+        )
+        PairingGuideStep(
+            stringResource(R.string.phone_remove_previous_pairing_records),
+            stringResource(R.string.phone_guide_forget_devices),
+        )
+        PairingGuideStep(
+            stringResource(R.string.phone_guide_pair_title),
+            stringResource(R.string.phone_guide_pair,
+                vehicleTip?.let { stringResource(R.string.phone_guide_vehicle_tip, it) }.orEmpty(), carLifeTip),
+        )
+        PairingGuideStep(
+            stringResource(R.string.phone_check_the_picture_and_sound),
+            stringResource(R.string.phone_guide_verify_connection),
+        )
+        TextButton(
+            onClick = {
+                runCatching {
+                    context.startActivity(android.content.Intent(
+                        android.content.Intent.ACTION_VIEW,
+                        android.net.Uri.parse("https://github.com/fw867/hypercar/blob/main/docs/HEADUNIT-PROFILES.md"),
+                    ))
+                }
+            },
+            contentPadding = PaddingValues(end = 12.dp),
+        ) {
+            Text(stringResource(R.string.phone_guide_open_profiles))
+        }
+    }
+}
+
+@Composable
+private fun PairingGuideStep(title: String, description: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(title, style = MaterialTheme.typography.bodySmall, color = TextPrimary, fontWeight = FontWeight.Medium)
+        Text(description, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+    }
+}
 
 
 

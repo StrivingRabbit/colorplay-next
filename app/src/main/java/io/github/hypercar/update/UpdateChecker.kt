@@ -42,11 +42,7 @@ sealed interface UpdateUiState {
 object UpdateCenter {
 
     private const val PREFS = "hypercar_update"
-    private const val KEY_LAST_CHECK = "last_check_at"
     private const val KEY_DISMISSED = "dismissed_tag"
-
-    /** 自动检查间隔：6 小时（手动检查不受限）。 */
-    private const val AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
 
     private val _state = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
     val state: StateFlow<UpdateUiState> = _state
@@ -55,12 +51,6 @@ object UpdateCenter {
     val currentVersion: String get() = BuildConfig.VERSION_NAME
 
     val currentBuild: Int get() = BuildConfig.VERSION_CODE
-
-    /** 启动时是否该自动检查（距上次检查超过 6 小时）。 */
-    fun shouldAutoCheck(context: Context): Boolean {
-        val last = prefs(context).getLong(KEY_LAST_CHECK, 0L)
-        return System.currentTimeMillis() - last > AUTO_CHECK_INTERVAL_MS
-    }
 
     /** 用户已经点过"稍后"的版本不再自动弹窗（仍可在设置里手动检查）。 */
     fun isDismissed(context: Context, tag: String): Boolean =
@@ -74,46 +64,59 @@ object UpdateCenter {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     private val checkLock = Any()
-    private var checkGeneration = 0L
+    private val requests = UpdateCheckRequests()
 
     suspend fun setReceiveAlphaUpdates(context: Context, enabled: Boolean) {
         synchronized(checkLock) {
             SettingsStore.receiveAlphaUpdates = enabled
-            checkGeneration++
+            requests.invalidate()
             _state.value = UpdateUiState.Idle
         }
         check(context, clearDismissed = true)
     }
 
-    /** 手动检查不受自动检查间隔限制；渠道切换使旧请求立即失效。 */
-    suspend fun check(context: Context, clearDismissed: Boolean = false) {
+    /** Every main-screen opening checks once; concurrent automatic requests share the active check. */
+    suspend fun checkOnOpen(context: Context) = performCheck(context, clearDismissed = false, automatic = true)
+
+    /** Explicit checks may supersede an earlier request; channel switches invalidate old results. */
+    suspend fun check(context: Context, clearDismissed: Boolean = false) =
+        performCheck(context, clearDismissed, automatic = false)
+
+    private suspend fun performCheck(context: Context, clearDismissed: Boolean, automatic: Boolean) {
+        val app = context.applicationContext
         val (generation, receiveAlpha) = synchronized(checkLock) {
-            (++checkGeneration to SettingsStore.receiveAlphaUpdates).also {
-                _state.value = UpdateUiState.Checking
-            }
+            val ticket = requests.begin(automatic) ?: return
+            _state.value = UpdateUiState.Checking
+            ticket to SettingsStore.receiveAlphaUpdates
         }
-        withContext(Dispatchers.IO) {
-            val editor = prefs(context).edit()
-            synchronized(checkLock) {
-                if (generation != checkGeneration) return@withContext
-                editor.putLong(KEY_LAST_CHECK, System.currentTimeMillis())
-                if (clearDismissed) editor.remove(KEY_DISMISSED)
-                editor.apply()
-            }
-            val result = try {
-                val latest = fetchLatest(context, receiveAlpha)
-                when {
-                    latest == null -> UpdateUiState.Failed("所选渠道暂无可用的 Release")
-                    isNewer(latest.version, currentVersion) -> UpdateUiState.Available(latest)
-                    else -> UpdateUiState.UpToDate(latest.version)
+        try {
+            withContext(Dispatchers.IO) {
+                synchronized(checkLock) {
+                    if (!requests.isCurrent(generation)) return@withContext
+                    if (clearDismissed) prefs(app).edit().remove(KEY_DISMISSED).apply()
                 }
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (e: Exception) {
-                UpdateUiState.Failed(e.message ?: "检查失败")
+                val result = try {
+                    val latest = fetchLatest(app, receiveAlpha)
+                    when {
+                        latest == null -> UpdateUiState.Failed("所选渠道暂无可用的 Release")
+                        isNewer(latest.version, currentVersion) -> UpdateUiState.Available(latest)
+                        else -> UpdateUiState.UpToDate(latest.version)
+                    }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (e: Exception) {
+                    UpdateUiState.Failed(e.message ?: "检查失败")
+                }
+                synchronized(checkLock) {
+                    if (requests.isCurrent(generation)) _state.value = result
+                }
             }
+        } finally {
             synchronized(checkLock) {
-                if (generation == checkGeneration) _state.value = result
+                // Cancellation must not leave a permanent Checking state that blocks the next opening.
+                if (requests.finish(generation) && _state.value == UpdateUiState.Checking) {
+                    _state.value = UpdateUiState.Idle
+                }
             }
         }
     }

@@ -80,7 +80,7 @@ val LocalGlass = staticCompositionLocalOf { glassFor(DarkAppPalette) }
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun HyperCarTheme(
-    mode: AppThemeMode = AppThemeMode.Dark,
+    mode: AppThemeMode = AppThemeMode.System,
     content: @Composable () -> Unit,
 ) {
     val dark = mode.isDark(isSystemInDarkTheme())

@@ -7,6 +7,8 @@ import android.os.SharedMemory;
 import android.view.Surface;
 import android.view.MotionEvent;
 import io.github.hypercar.spike.ICallAudioRoute;
+import io.github.hypercar.spike.IMapCardTouchAdmission;
+import io.github.hypercar.spike.IPlaybackMediaRefreshAdmission;
 
 interface ISpikeShell {
     /** 返回 "OK id=<n> flags=0x<hex>" 或 "ERR ..."。 */
@@ -85,4 +87,19 @@ interface ISpikeShell {
     boolean attachCallAudioBroker(IBinder broker);
     /** Watches the app process, independently of the Shizuku daemon binder. */
     boolean attachHost(IBinder host);
+    /** Capture identity plus main-page status, status alone, or ["focused", parentUniqueId] for focus without pixels. */
+    String[] observeCarWithMap();
+    int[] captureCarWithMap(IBinder owner, in String[] identity,
+                           int maxWidth, int maxHeight, in SharedMemory pixels);
+    /** Media pipe includes a byte count and CLOCK_MONOTONIC sample timestamp per block. */
+    ParcelFileDescriptor[] startTimedAudioCapture(IBinder owner, int navigationUid);
+
+    /** Consult the app after acquiring the shell display lock and just before injection. */
+    String touchMapCard(int displayId, in MotionEvent event, IMapCardTouchAdmission admission);
+
+    /** Deliver a guarded AMap activity intent directly to ActivityManager. */
+    String startAmapActivity(int displayId, int layout, int entry, IMapCardTouchAdmission admission);
+
+    /** Queue one recorder refresh on the media reader of this capture owner. */
+    boolean requestPlaybackMediaRefresh(IBinder owner, IPlaybackMediaRefreshAdmission admission);
 }

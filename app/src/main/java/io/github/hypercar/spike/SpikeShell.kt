@@ -11,6 +11,8 @@ import android.provider.Settings
 import android.view.Surface
 import android.view.MotionEvent
 import io.github.hypercar.BuildConfig
+import io.github.hypercar.carui.AmapEntry
+import io.github.hypercar.carui.MapPresentation
 import io.github.hypercar.core.RustCoreBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -40,6 +42,18 @@ import java.io.File
  */
 object SpikeShell {
     internal const val MEDIA_CARD_DISPLAY_NAME = "hypercar-media-card"
+    internal const val OWN_DISPLAY_GROUP_FLAG = 1 shl 11
+    internal const val ALWAYS_UNLOCKED_DISPLAY_FLAG = 1 shl 12
+    private val acceptedDisplayFlags = Regex("^OK id=\\d+ flags=0x([0-9a-fA-F]+)\\b")
+
+    private fun grantedCreationFlags(result: String): Int =
+        acceptedDisplayFlags.find(result)?.groupValues?.get(1)?.toIntOrNull(16) ?: 0
+
+    internal fun usedAlwaysUnlockedDisplayFlag(result: String): Boolean =
+        grantedCreationFlags(result) and ALWAYS_UNLOCKED_DISPLAY_FLAG != 0
+
+    internal fun hasHomeDisplayIsolation(result: String): Boolean =
+        grantedCreationFlags(result) and (OWN_DISPLAY_GROUP_FLAG or ALWAYS_UNLOCKED_DISPLAY_FLAG) != 0
 
     @Volatile
     private var service: ISpikeShell? = null
@@ -56,6 +70,8 @@ object SpikeShell {
     private val wifiProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     @OptIn(ExperimentalCoroutinesApi::class)
     private val callAudioProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val hfpIdentityProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private data class CallDiagnosticBinding(val binder: IBinder, val delivery: CallAudioDiagnosticDelivery)
     private val callDiagnosticBindingLock = Any()
     private var callDiagnosticBinding: CallDiagnosticBinding? = null
@@ -85,10 +101,23 @@ object SpikeShell {
     fun startAudioCapture(owner: IBinder): android.os.ParcelFileDescriptor? = service?.startAudioCapture(owner)
     fun startSplitAudioCapture(owner: IBinder, navigationUid: Int): Array<android.os.ParcelFileDescriptor>? =
         service?.startSplitAudioCapture(owner, navigationUid)
+    fun startTimedAudioCapture(owner: IBinder, navigationUid: Int): Array<android.os.ParcelFileDescriptor>? =
+        service?.startTimedAudioCapture(owner, navigationUid)
     fun stopAudioCapture() { service?.stopAudioCapture() }
+    fun requestPlaybackMediaRefresh(owner: IBinder, admission: IPlaybackMediaRefreshAdmission): Boolean =
+        service?.requestPlaybackMediaRefresh(owner, admission) == true
     internal fun pollCallAudioIdentity(verify: Boolean, log: (String) -> Unit): CallAudioBridgeIdentity? {
         val bound = (if (verify) requestOutputJournal() else service) ?: return null
         return pollCallAudioIdentity(bound, verify, log)
+    }
+
+    internal fun probeHfpCallIdentity(stillOnHfp: () -> Boolean, log: (String) -> Unit): Deferred<String?>? {
+        val bound = currentBinding()?.service ?: return null
+        return hfpIdentityProbeScope.async {
+            if (service !== bound || !stillOnHfp()) return@async null
+            val call = runCatching { pollCallAudioIdentity(bound, verify = true, log) }.getOrNull()
+            call?.retryKey?.takeIf { service === bound && stillOnHfp() }
+        }
     }
 
     private fun pollCallAudioIdentity(bound: ISpikeShell, verify: Boolean, log: (String) -> Unit): CallAudioBridgeIdentity? {
@@ -166,20 +195,53 @@ object SpikeShell {
     }
 
     fun updateDisplaySurface(id: Int, surface: Surface?, width: Int, height: Int, dpi: Int): String =
-        service?.updateDisplaySurface(id, surface, width, height, dpi) ?: "ERR shell disconnected"
+        call("updateDisplaySurface") { it.updateDisplaySurface(id, surface, width, height, dpi) }
 
     fun touchEvent(displayId: Int, event: MotionEvent): String =
         call("touchEvent") { it.touchEvent(displayId, event) }
+
+    internal fun touchMapCard(displayId: Int, event: MotionEvent, admission: IMapCardTouchAdmission): String =
+        call("touchMapCard") { it.touchMapCard(displayId, event, admission) }
+
+    internal fun startAmapActivity(id: Int, layout: MapPresentation, entry: AmapEntry, current: () -> Boolean): String =
+        call("startAmapActivity") { service ->
+            service.startAmapActivity(id, layout.mode, entry.ordinal, object : IMapCardTouchAdmission.Stub() {
+                override fun isCurrent() = current()
+            })
+        }
 
     fun prepareProjection(retainedMapName: String): String =
         call("prepareProjection") { it.prepareProjection(retainedMapName) }
 
     internal fun captureInstrumentMap(id: Int, w: Int, h: Int, maxW: Int, maxH: Int): android.graphics.Bitmap? {
         val shell = service ?: return null
+        return readMapPixels(maxW, maxH) { memory ->
+            shell.captureInstrumentMap(displayOwner, id, w, h, maxW, maxH, memory)
+        }
+    }
+
+    internal fun observeCarWithMap(expected: IBinder): Array<String>? {
+        val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
+        return runCatching { bound.observeCarWithMap() }.getOrNull()
+            .takeIf { userServiceBinder === expected }
+    }
+
+    internal fun captureCarWithMap(expected: IBinder, identity: Array<String>, maxW: Int, maxH: Int): android.graphics.Bitmap? {
+        val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
+        val image = readMapPixels(maxW, maxH) { memory ->
+            bound.captureCarWithMap(processHost, identity, maxW, maxH, memory)
+        } ?: return null
+        if (userServiceBinder === expected) return image
+        image.recycle()
+        return null
+    }
+
+    private inline fun readMapPixels(maxW: Int, maxH: Int,
+        capture: (android.os.SharedMemory) -> IntArray?): android.graphics.Bitmap? {
         if (maxW !in 1..960 || maxH !in 1..540) return null
         return runCatching {
             android.os.SharedMemory.create("hypercar-instrument-map", maxW * maxH * 4).use { memory ->
-                val size = shell.captureInstrumentMap(displayOwner, id, w, h, maxW, maxH, memory) ?: return null
+                val size = capture(memory) ?: return null
                 if (size.size != 2 || size[0] !in 1..maxW || size[1] !in 1..maxH) return null
                 val buffer = memory.mapReadOnly()
                 try {
@@ -304,7 +366,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 29)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 32)
         }
         synchronized(bindingState) { binding = attempt }
         SpikeReport.add("SHELL", "调用 bindUserService → ${context.packageName}:spike")
@@ -366,7 +428,7 @@ object SpikeShell {
     }
 
     fun createDisplay(
-        surface: Surface,
+        surface: Surface?,
         width: Int,
         height: Int,
         dpi: Int,

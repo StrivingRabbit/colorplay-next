@@ -2,9 +2,27 @@
 
 import android.content.Context
 import android.content.SharedPreferences
+import io.github.hypercar.net.PhoneIdentitySnapshot
 import io.github.hypercar.yadea.YadeaSettings
 
-internal data class CarWithDisplay(val width: Int, val height: Int, val maxFps: Int? = null)
+internal data class CarWithDisplay(val width: Int, val height: Int, val maxFps: Int? = null, val hevcAllowed: Boolean? = null)
+
+/** Keep the canonical CarLife name separate from the translated profile label shown for an unnamed receiver. */
+internal data class PairedReceiver(val mac: String, val protocolName: String, val fallbackProfileId: String? = null) {
+    val deviceName: String? get() = protocolName.takeIf { fallbackProfileId == null && it.isNotBlank() }
+
+    fun displayName(profileLabel: (String) -> String?): String = fallbackProfileId?.let(profileLabel) ?: protocolName
+
+    companion object {
+        fun fromRecord(row: String): PairedReceiver? {
+            val mac = row.substringBefore('|')
+            if (io.github.hypercar.session.PairingEvidence.receiverKey(mac) == null) return null
+            val fields = row.substringAfter('|', "").substringBeforeLast('|', "")
+            // Legacy records have no provenance, even when their name matches a built-in profile.
+            return PairedReceiver(mac, fields.substringBefore('|'), fields.substringAfter('|', "").ifEmpty { null })
+        }
+    }
+}
 
 /**
  * 设置仓库（SharedPreferences 落盘；UI 只依赖这里的默认值与键名）。
@@ -40,6 +58,9 @@ object SettingsStore {
     private const val KEY_TARGET_NAME = "target_car_name"
     private const val KEY_AUTO_CONNECT = "auto_connect_on_bt"
     private const val KEY_MANUAL_BT_MAC = "manual_bt_mac"
+    private const val KEY_MANUAL_BT_MAC_EXPLICIT = "manual_bt_mac_explicit"
+    private const val KEY_MANUAL_BT_MAC_SOURCE = "manual_bt_mac_source"
+    private const val KEY_BMW_ID85_OBSERVED_HARDWARE_MAC = "bmw_id85_observed_hardware_mac"
     private const val KEY_HEAD_UNIT = "head_unit_profile"
     private const val KEY_REMOTE_PROFILES = "head_unit_remote_json"
     private const val KEY_REMOTE_PROFILES_AT = "head_unit_remote_at"
@@ -55,6 +76,7 @@ object SettingsStore {
     private const val KEY_LAST_AIRPLAY_ENDPOINT = "last_airplay_endpoint"
     private const val KEY_PAIRING_IDENTITY = "pairing_identity"
     private const val KEY_PAIRED_CARS = "paired_cars"
+    private const val KEY_BMW_ID85_PHONE_IDENTITY = "bmw_id85_phone_identity_"
 
     /** MAC 格式（字段写入前先大写归一，再按此校验；不合法直接存 null）。 */
 
@@ -89,25 +111,8 @@ object SettingsStore {
         p().edit().remove("listening_disabled").apply()
     }
 
-    val developerModeEnabled: Boolean
-        get() = p().getBoolean("developer_mode_enabled", false)
-
-    fun enableDeveloperMode() {
-        if (developerModeEnabled) return
-        p().edit().putBoolean("developer_mode_enabled", true).apply()
-        SettingsRevision.bump()
-    }
-
-    var developerMenuVisible: Boolean
-        get() = developerModeEnabled && p().getBoolean("developer_menu_visible", true)
-        set(value) {
-            if (!developerModeEnabled) return
-            p().edit().putBoolean("developer_menu_visible", value).apply()
-            SettingsRevision.bump()
-        }
-
     var appThemeMode: AppThemeMode
-        get() = AppThemeMode.fromValue(p().getString("app_theme_mode", "dark"))
+        get() = AppThemeMode.fromValue(p().getString("app_theme_mode", null))
         set(value) {
             p().edit().putString("app_theme_mode", value.value).apply()
             SettingsRevision.bump()
@@ -185,15 +190,26 @@ object SettingsStore {
         knownCarNetworks = knownCarNetworks + "$ssid|${mac.uppercase(java.util.Locale.ROOT)}"
     }
 
-    internal fun carHotspotBssid(receiver: String?, ssid: String): String? {
-        val key = io.github.hypercar.net.CarWifiApMemory.key(receiver, ssid) ?: return null
-        return io.github.hypercar.net.CarWifiApMemory.normalize(p().getString(key, null))
+    internal fun toyotaLibraryRoute(peer: String): String? =
+        io.github.hypercar.session.PairingEvidence.receiverKey(peer)?.let { p().getString("toyota_library_route.$it", null) }
+
+    internal fun rememberToyotaLibraryRoute(peer: String, route: String) {
+        val key = io.github.hypercar.session.PairingEvidence.receiverKey(peer) ?: return
+        p().edit().putString("toyota_library_route.$key", route).apply()
     }
 
-    internal fun rememberCarHotspotBssid(receiver: String, ssid: String, bssid: String) {
+    internal fun carHotspotBssid(receiver: String?, ssid: String): String? = carHotspotAp(receiver, ssid)?.bssid
+
+    internal fun carHotspotAp(receiver: String?, ssid: String): io.github.hypercar.net.CarWifiApMemory.AccessPoint? {
+        val key = io.github.hypercar.net.CarWifiApMemory.key(receiver, ssid) ?: return null
+        return io.github.hypercar.net.CarWifiApMemory.decode(p().getString(key, null))
+    }
+
+    internal fun rememberCarHotspotAp(receiver: String, ssid: String, ap: io.github.hypercar.net.CarWifiApMemory.AccessPoint) {
         val key = io.github.hypercar.net.CarWifiApMemory.key(receiver, ssid) ?: return
-        val ap = io.github.hypercar.net.CarWifiApMemory.normalize(bssid) ?: return
-        p().edit().putString(key, ap).apply()
+        val previous = carHotspotAp(receiver, ssid)
+        if (ap.frequency == null && previous?.bssid == ap.bssid && previous.frequency != null) return
+        p().edit().putString(key, io.github.hypercar.net.CarWifiApMemory.encode(ap)).apply()
     }
 
     /**
@@ -209,7 +225,7 @@ object SettingsStore {
         set(v) = p().edit().putString(KEY_PAIRING_IDENTITY, v).apply()
 
     /**
-     * 成功配对过（AirPlay 会话曾经激活）的车机记录，元素格式 `MAC|名称|时间戳`。
+     * 成功配对过的车机记录：`MAC|名称|时间戳`，无真实名称时使用 `MAC|协议兜底名|档案ID|时间戳`。
      *
      * 用途：设置页「目标车机」的已配对设备列表里给这些车机打「已配对」标记——
      * 蓝牙已配对 ≠ CarPlay 配对成功过（后者才需要本机保存的 AirPlay 身份）。
@@ -220,13 +236,18 @@ object SettingsStore {
         private set(v) = p().edit().putStringSet(KEY_PAIRED_CARS, v).apply()
 
     /** 记录一台"配对成功过"的车机（同 MAC 覆盖，保留最近 12 台）。 */
-    fun markCarPaired(mac: String, name: String) {
+    @Synchronized fun markCarPaired(mac: String, name: String, fallbackProfileId: String? = null) {
         val m = mac.trim().uppercase()
         if (m.isEmpty() || !m.contains(':')) return
-        val safeName = name.replace('|', '/').ifBlank { "车机" }.take(48)
+        val history = pairedCars
+        val priorDeviceName = if (fallbackProfileId == null) null else history
+            .firstOrNull { it.substringBefore('|').equals(m, ignoreCase = true) }
+            ?.let(PairedReceiver::fromRecord)?.deviceName
+        val safeName = (priorDeviceName ?: name).replace('|', '/').ifBlank { "车机" }.take(48)
+        val profileField = fallbackProfileId?.takeIf { priorDeviceName == null }?.let { "|$it" }.orEmpty()
         val now = System.currentTimeMillis()
-        val kept = pairedCars.filterNot { it.substringBefore('|').equals(m, ignoreCase = true) }
-        pairedCars = (kept + "$m|$safeName|$now")
+        val kept = history.filterNot { it.substringBefore('|').equals(m, ignoreCase = true) }
+        pairedCars = (kept + "$m|$safeName$profileField|$now")
             .sortedByDescending { it.substringAfterLast('|').toLongOrNull() ?: 0L }
             .take(12)
             .toSet()
@@ -237,6 +258,35 @@ object SettingsStore {
         val m = mac.trim()
         if (m.isEmpty()) return false
         return pairedCars.any { it.substringBefore('|').equals(m, ignoreCase = true) }
+    }
+
+    @Synchronized internal fun confirmedId85PhoneIdentity(receiver: String?): ConfirmedPhoneMac? {
+        val key = io.github.hypercar.session.PairingEvidence.receiverKey(receiver) ?: return null
+        if (receiver == null || !isCarPaired(receiver)) return null
+        val preference = KEY_BMW_ID85_PHONE_IDENTITY + key
+        val address = PhoneIdentitySnapshot.normalize(p().getString(preference, null)) ?: return null
+        // Keep the original address readable by older releases. Evidence applies only to that exact address.
+        val fields = p().getString("$preference.evidence", null)?.split('|')
+        if (fields == null || fields.size != 3 || fields[0] != address)
+            return ConfirmedPhoneMac(address, PhoneMacSource.HISTORY, false)
+        return ConfirmedPhoneMac(address, PhoneMacSource.stored(fields[1]), fields[2] == "true")
+    }
+
+    @Synchronized internal fun rememberConfirmedId85PhoneIdentity(
+        receiver: String, address: String, source: PhoneMacSource, controllerMatched: Boolean,
+    ): Boolean {
+        val key = io.github.hypercar.session.PairingEvidence.receiverKey(receiver) ?: return false
+        val value = PhoneIdentitySnapshot.normalize(address) ?: return false
+        if (!isCarPaired(receiver)) return false
+        val previous = confirmedId85PhoneIdentity(receiver)?.takeIf { it.address == value }
+        val record = ConfirmedPhoneMac(value,
+            if (source == PhoneMacSource.HISTORY && previous != null) previous.source else source,
+            controllerMatched || previous?.controllerMatched == true)
+        if (previous == record) return false
+        val preference = KEY_BMW_ID85_PHONE_IDENTITY + key
+        p().edit().putString(preference, value)
+            .putString("$preference.evidence", "$value|${record.source.name}|${record.controllerMatched}").apply()
+        return true
     }
 
     /** 记录的配对时间（毫秒；没有记录返回 null）。 */
@@ -253,21 +303,27 @@ object SettingsStore {
         p().edit().putString("${KEY_PAIRING_IDENTITY}_$key", value).apply()
     }
 
-    fun forgetAllCarPairings() {
+    @Synchronized fun forgetAllCarPairings() {
         val editor = p().edit().remove(KEY_PAIRING_IDENTITY).remove(KEY_PAIRED_CARS)
             .remove(KEY_LAST_AIRPLAY_ENDPOINT).remove("known_car_networks")
-        p().all.keys.filter { it.startsWith("${KEY_PAIRING_IDENTITY}_bt_") }.forEach { editor.remove(it) }
+        p().all.keys.filter {
+            it.startsWith("${KEY_PAIRING_IDENTITY}_bt_") || it.startsWith(KEY_BMW_ID85_PHONE_IDENTITY) ||
+                it.startsWith("toyota_library_route.")
+        }.forEach { editor.remove(it) }
         editor.apply()
     }
 
     /** Preserve the shared phone identity and all other cars' records. Target selection is
      * cleared separately by the session owner after file cleanup succeeds. */
-    fun forgetCarPairing(mac: String) {
+    @Synchronized fun forgetCarPairing(mac: String) {
         val key = requireNotNull(io.github.hypercar.session.PairingEvidence.receiverKey(mac))
         p().edit()
             .putStringSet(KEY_PAIRED_CARS, io.github.hypercar.session.PairingResetRecords.pairedCars(pairedCars, mac))
             .putStringSet("known_car_networks", io.github.hypercar.session.PairingResetRecords.networks(knownCarNetworks, mac))
             .remove("${KEY_PAIRING_IDENTITY}_$key")
+            .remove(KEY_BMW_ID85_PHONE_IDENTITY + key)
+            .remove("${KEY_BMW_ID85_PHONE_IDENTITY}$key.evidence")
+            .remove("toyota_library_route.$key")
             .apply()
     }
     /** 屏幕推送分辨率**兜底值**（车机 `/info` 没回报尺寸时才用）。 */
@@ -293,12 +349,28 @@ object SettingsStore {
     /** CarWith prewarm uses the last display declaration of this receiver. */
     internal fun carWithDisplay(receiver: String?): CarWithDisplay? {
         if (receiver.isNullOrBlank()) return null
+        return readCarWithDisplay(p().all, receiver)
+    }
+
+    /** Display history for an identified receiver when the current profile has no declaration. */
+    internal fun unambiguousReceiverDisplay(receiverKey: String): CarWithDisplay? {
         val values = p().all
+        return values.keys.asSequence()
+            .filter { it.startsWith("carwith_canvas_width_") && it.endsWith(":$receiverKey") }
+            .mapNotNull { readCarWithDisplay(values, it.removePrefix("carwith_canvas_width_")) }
+            .distinct().singleOrNull()
+    }
+
+    private fun readCarWithDisplay(values: Map<String, *>, receiver: String): CarWithDisplay? {
         val width = values["carwith_canvas_width_$receiver"] as? Int ?: return null
         val height = values["carwith_canvas_height_$receiver"] as? Int ?: return null
         if (width !in 2..8192 || height !in 2..8192) return null
         val maxFps = (values["carwith_canvas_max_fps_$receiver"] as? Int)?.takeIf { it > 0 }
-        return CarWithDisplay(width, height, maxFps)
+        return CarWithDisplay(width, height, maxFps, values["carwith_canvas_hevc_$receiver"] as? Boolean)
+    }
+
+    internal fun rememberReceiverHevc(receiver: String) {
+        p().edit().putBoolean("carwith_canvas_hevc_$receiver", true).apply()
     }
 
     internal fun rememberCarWithDisplay(receiver: String, width: Int, height: Int, maxFps: Int?) {
@@ -346,12 +418,21 @@ object SettingsStore {
         get() = p().getBoolean("system_carlife_call_audio", false)
         set(value) = p().edit().putBoolean("system_carlife_call_audio", value).apply()
 
+    // Retain the stored opt-in from versions that offered this only on BMW ID8.5.
+    var selfCallAudio: Boolean
+        get() = p().getBoolean("bmw_id85_self_call_audio", false)
+        set(value) = p().edit().putBoolean("bmw_id85_self_call_audio", value).apply()
+
     // The retired self-rendered speech experiment also gates incoming native callbacks.
     val carVoiceRecognition: Boolean get() = false
 
     var audioCodec: String
         get() = p().getString("audio_codec", "auto")?.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto"
         set(v) { p().edit().putString("audio_codec", v.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto").apply() }
+
+    var independentNavigationAudio: Boolean
+        get() = p().getBoolean("independent_navigation_audio", false)
+        set(value) = p().edit().putBoolean("independent_navigation_audio", value).apply()
 
     /** 车机 /info 声明 keepAliveSendStatsAsBody 时置 true（屏幕 keepAlive 带统计体）。 */
     var keepAliveStats: Boolean
@@ -367,9 +448,9 @@ object SettingsStore {
      * 无 Shizuku 时用的稳定 deviceID（首次生成后持久化，格式仿 MAC）。
      *
      * Android 11+ 把本机真实蓝牙 MAC 锁死（无 root/Shizuku 拿不到）。AirPlay 会话级
-     * SETUP 的 deviceID、iAP2 0x4300/0x4E0C/0x4E0E 的传输标识都要它。
+     * SETUP 的 deviceID、iAP2 0x4300/0x4E0E 的传输标识都要它。
      */
-    val stableDeviceId: String
+    @get:Synchronized val stableDeviceId: String
         get() {
             p().getString(KEY_STABLE_DEVICE_ID, null)?.let { return it }
             // 首次生成：本地管理位置位(0x02) + 单播位清零，规避与真实 MAC 撞车
@@ -380,17 +461,48 @@ object SettingsStore {
             return mac
         }
 
-    // Use the existing preference so addresses entered in older versions retain priority.
     internal val savedPhoneMac = SavedPhoneMac(
         read = { manualBtMac },
-        write = { value ->
-            p().edit().putString(KEY_MANUAL_BT_MAC, value).apply()
+        writeExplicit = { value ->
+            p().edit().putString(KEY_MANUAL_BT_MAC, value)
+                .putBoolean(KEY_MANUAL_BT_MAC_EXPLICIT, value != null)
+                .remove(KEY_MANUAL_BT_MAC_SOURCE).remove(KEY_BMW_ID85_OBSERVED_HARDWARE_MAC).apply()
+            SettingsRevision.bump()
+        },
+        readSelection = { address, revision ->
+            val prefs = p()
+            // Keep pre-flag manual priority without treating old addresses as verified.
+            val explicit = prefs.getBoolean(KEY_MANUAL_BT_MAC_EXPLICIT, true)
+            val evidence = prefs.getString(KEY_MANUAL_BT_MAC_SOURCE, null)
+            val source = when {
+                explicit && prefs.contains(KEY_MANUAL_BT_MAC_EXPLICIT) -> PhoneMacSource.EXPLICIT
+                evidence != null && evidence.substringBefore('|') == address -> PhoneMacSource.stored(evidence.substringAfter('|'))
+                else -> PhoneMacSource.HISTORY
+            }
+            SavedPhoneMac.Selection(address, revision, explicit, source)
+        },
+        writeAutomatic = { value, source ->
+            p().edit().putString(KEY_MANUAL_BT_MAC, value).putBoolean(KEY_MANUAL_BT_MAC_EXPLICIT, false)
+                .putString(KEY_MANUAL_BT_MAC_SOURCE, "$value|${source.name}").apply()
             SettingsRevision.bump()
         },
     )
 
+    internal val id85ObservedHardwareMac: String?
+        get() = PhoneIdentitySnapshot.normalize(p().getString(KEY_BMW_ID85_OBSERVED_HARDWARE_MAC, null))
+
+    internal fun rememberId85ObservedHardwareMac(ticket: Long, address: String): Boolean {
+        val value = PhoneIdentitySnapshot.normalize(address) ?: return false
+        return savedPhoneMac.rememberForRevision(ticket) {
+            val observationChanged = id85ObservedHardwareMac != value
+            if (observationChanged)
+                p().edit().putString(KEY_BMW_ID85_OBSERVED_HARDWARE_MAC, value).apply()
+            savedPhoneMac.remember(ticket, value, PhoneMacSource.HARDWARE) || observationChanged
+        }
+    }
+
     var manualBtMac: String?
-        get() = io.github.hypercar.net.PhoneIdentitySnapshot.normalize(p().getString(KEY_MANUAL_BT_MAC, null))
+        get() = PhoneIdentitySnapshot.normalize(p().getString(KEY_MANUAL_BT_MAC, null))
         set(v) {
             savedPhoneMac.edit(v)
         }
@@ -425,6 +537,7 @@ object SettingsStore {
         headUnitProfile: io.github.hypercar.headunit.HeadUnitProfile,
         systemCarLifeSource: Boolean = systemCarLifeMode,
         systemCarLifeCallAudio: Boolean = false,
+        selfCallAudio: Boolean = false,
         bondedReceiverName: String? = null,
         m2proCanLearn: Boolean = false,
     ): String {
@@ -457,12 +570,21 @@ object SettingsStore {
             append("\"car_ip\":\"").append(esc(carIp)).append("\",")
             append("\"airplay_port\":").append(airplayPort).append(",")
             append("\"head_unit_profile\":").append(org.json.JSONObject.quote(profile.protocolProfileId)).append(",")
+            if (headUnitProfile.id == io.github.hypercar.headunit.HeadUnitProfiles.BMW_ID85.id) {
+                append("\"bmw_id85_siri_prewarm\":true,")
+            }
+            if (!carWithSource && selfCallAudio) append("\"self_call_audio\":true,")
             if (profile.mbuxMediaCompat && !receiverModel.isNullOrBlank()) {
                 append("\"receiver_model\":").append(org.json.JSONObject.quote(receiverModel)).append(",")
             }
             // CarWith 模式：视频/音频源改由本机 CarLife（CarWith）提供（2026-11-03）
             append("\"carlife_source\":").append(if (carWithSource) "true" else "false").append(",")
             append("\"system_carlife_source\":").append(carWithSource && systemCarLifeSource).append(",")
+            if (carWithSource && !systemCarLifeSource) {
+                VideoHardwareCapabilities.carWithProvisionalSourceMaxEdge?.let {
+                    append("\"carwith_source_max_edge\":").append(it).append(",")
+                }
+            }
             if (carWithSource && systemCarLifeSource) {
                 append("\"system_carlife_call_audio\":").append(systemCarLifeCallAudio).append(",")
                 io.github.hypercar.session.CarLifeSourcePolicy.huIdentity(receiverBluetoothMac,targetCarMac,targetCarName,pairedCars)?.let { hu ->
@@ -488,6 +610,7 @@ object SettingsStore {
             append("\"video_codec\":\"").append(VideoCodecPolicy.forHardware(videoCodec, VideoHardwareCapabilities.hevcEncoderAvailable)).append("\",")
             append("\"bmw_capabilities\":").append(profile.protocolProfileId.startsWith("bmw_")).append(",")
             append("\"audio_codec\":\"").append(audioCodec).append("\",")
+            append("\"independent_navigation_audio\":").append(independentNavigationAudio).append(",")
             append("\"self_microphone_asr\":").append(profile.airplayAudioEnabled && carVoiceRecognition && !carWithSource).append(",")
             append("\"keep_alive_stats\":").append(keepAliveStats).append(",")
             append("\"request_receiver_stats\":").append(debugLogEnabled).append(",")

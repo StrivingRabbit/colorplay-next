@@ -124,6 +124,7 @@ pub(crate) fn token_for_test() -> Option<i64> { OFFER.lock().as_ref().map(|inbox
 pub(crate) struct Offers { token: i64, pub rx: mpsc::Receiver<Offer> }
 
 impl Offers {
+    pub(crate) fn token(&self) -> i64 { self.token }
     pub fn arm(format: Format) -> Self {
         let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(1);
@@ -243,8 +244,9 @@ fn accept(format: Format, id: i64, row: &Value) -> Result<(u16, Option<u16>), St
 
 pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStream, prepared: Vec<PreparedFormat>,
     loss_generation: u64, stop: impl std::future::Future<Output = ()>, allocated: &mut Option<i64>,
-    pending: &AtomicBool, announced: &mut bool, outcome: &mut OfferResult,
+    pending: &AtomicBool, announced: &mut bool, outcome: &mut OfferResult, diagnostics: (i64, i64),
 ) -> Result<(), String> {
+    let (token, offer) = diagnostics;
     let mut ownership = session.control.buffered_ownership.subscribe();
     let valid = |state: &crate::buffered_ownership::Ownership| state.owned && state.losses == loss_generation;
     if !valid(&ownership.borrow()) {
@@ -264,7 +266,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
     let mut selected = candidates.next().ok_or("no usable bidirectional telephony format")?;
     let mut setup_fields = SetupFields::Extended(rtcp.as_ref().map(|(_, port)| *port));
     let mut tried_compact = false;
-    let (id, data, sync) = loop {
+    let (id, data, receiver_control_port) = loop {
         let format = selected.format;
         tokio::select! { biased; _ = &mut stop => return Ok(()), _ = std::future::ready(()) => {} }
         if !valid(&ownership.borrow()) {
@@ -330,7 +332,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
     let socket = session.factory.open_udp(host, data).ok_or("no speaker UDP socket")?;
     let receiver = socket.peer_addr().map_err(|e| e.to_string())?;
     let receiver_ip = mic_probe::normalized(receiver.ip());
-    let sync = if let Some(port) = sync {
+    let sync = if let Some(port) = receiver_control_port {
         let mut peer = receiver;
         peer.set_port(port);
         let bound = if let Some((rtcp, _)) = rtcp {
@@ -341,6 +343,11 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
     let output_key = crate::airplay::stream_key(&session.shared, id as u64);
     let mut speaker = AudioOut::new_call_pcm(socket, sync, output_key, format.rate);
     let mut report_socket = speaker.call_report_socket();
+    if report_socket.is_none() {
+        // /feedback clocks can advance even when the unsynchronized receiver is silent.
+        let reason = if receiver_control_port.is_some() { "socket_open_failed" } else { "receiver_omitted_control_port" };
+        crate::emit_log(&format!("CALL-AUDIO: telephony receiver report socket unavailable token={token} offer={offer} stream={id} reason={reason}; keep handset output"));
+    }
     speaker.set_ownership(session.resource.owned.clone());
     speaker.track_rtp_ownership(&session.control.buffered_ownership);
     let input_key = mic_probe::input_key(&session.shared, id as u64);
@@ -391,7 +398,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
         }
     };
     *outcome = OfferResult::SameRate;
-    crate::emit_log(&format!("CALL-AUDIO: telephony SETUP ready type={TYPE} phoneRate={phone_rate} rate={} channels={} codec={:?}",
+    crate::emit_log(&format!("CALL-AUDIO: telephony SETUP ready token={token} offer={offer} stream={id} type={TYPE} phoneRate={phone_rate} rate={} channels={} codec={:?}",
         format.rate, format.channels, format.codec));
     let uplink_ownership = ownership.clone();
     let phone_fd = local.as_raw_fd();
@@ -399,6 +406,8 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
     let (first_rtp_sent, mut first_rtp) = tokio::sync::oneshot::channel();
     let speaker_receipt = Mutex::new(CallSpeakerReceipt::default());
     let expect_reports = report_socket.is_some();
+    let mut downlink_reads = 1_u64;
+    let mut downlink_nonzero_reads = u64::from(initial_pcm.iter().any(|byte| *byte != 0));
     let down = async {
         let mut first_rtp_sent = Some(first_rtp_sent);
         let phone_frames = (format.frames() * phone_rate as usize).div_ceil(format.rate as usize);
@@ -420,6 +429,8 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
                         std::io::ErrorKind::UnexpectedEof => "phone downlink PCM endpoint closed".into(),
                         _ => format!("phone downlink PCM read failed: {error}"),
                     })?;
+                downlink_reads += 1;
+                downlink_nonzero_reads += u64::from(pcm.iter().any(|byte| *byte != 0));
                 resampler.push(&pcm, phone_rate, format.rate, &mut samples);
             }
             let now = tokio::time::Instant::now();
@@ -445,8 +456,11 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
             }
             let sent_at = expect_reports.then(receipt_clock);
             if let Some(sequence) = speaker.send_call_audio(&payload, format.frames() as u32, loss_generation, phone_fd).await
-                .map_err(|error| format!("car speaker RTP send failed: {error}"))? {
-                if let Some(started) = first_rtp_sent.take() { let _ = started.send(()); }
+                .map_err(|error| format!("telephony downlink stopped: {error}"))? {
+                if let Some(started) = first_rtp_sent.take() {
+                    let _ = started.send(());
+                    crate::emit_log(&format!("CALL-AUDIO: telephony first downlink RTP written token={token} offer={offer} stream={id} data_port={data} reports={expect_reports}; receiver playback unconfirmed"));
+                }
                 if let Some(sent_at) = sent_at {
                     let mut receipt = speaker_receipt.lock();
                     receipt.sent(sequence, sent_at);
@@ -489,7 +503,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
                     };
                     let Some(deadline) = speaker_receipt.lock().confirmed(&report[..size], receipt_clock()) else { continue; };
                     if !receipt_logged {
-                        crate::emit_log(&format!("CALL-AUDIO: car confirmed telephony downlink RTP stream={id}"));
+                        crate::emit_log(&format!("CALL-AUDIO: car confirmed telephony downlink RTP token={token} offer={offer} stream={id}"));
                         receipt_logged = true;
                     }
                     let deadline_ms = deadline.as_millis() as u64;
@@ -536,13 +550,15 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
                 .map_err(|error| format!("phone uplink PCM write failed: {error}"))?;
         }
     };
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         _ = &mut stop => Ok(()),
         _ = ownership.changed() => Err("main audio grant changed during call".into()),
         result = down => result,
         result = up => result,
-    }
+    };
+    crate::emit_log(&format!("CALL-AUDIO: telephony downlink RTP writes token={token} offer={offer} stream={id} packets={} phone_pcm_reads={downlink_reads} phone_pcm_nonzero_reads={downlink_nonzero_reads}", speaker.packets_sent()));
+    result
 }
 
 async fn receive_call_report(socket: Option<&UdpSocket>, report: &mut [u8]) -> std::io::Result<usize> {

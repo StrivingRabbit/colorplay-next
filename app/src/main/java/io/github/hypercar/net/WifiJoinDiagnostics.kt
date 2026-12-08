@@ -26,7 +26,12 @@ internal class WifiJoinDiagnostics(
     private val target: String,
     private val output: (String) -> Unit,
 ) {
-    enum class StationProgress { ACTIVE, IDLE, UNKNOWN }
+    enum class StationProgress {
+        ACTIVE, IDLE, UNKNOWN;
+
+        // Redacted or secondary STA state still permits verification by Network handle.
+        val mayVerifyNetwork: Boolean get() = this != IDLE
+    }
 
     val id: String = UUID.randomUUID().toString()
     private val started = SystemClock.elapsedRealtime()
@@ -79,7 +84,8 @@ internal class WifiJoinDiagnostics(
             "app_release_before_loss=${releasedAt?.let { it <= firstLossAt(network.networkHandle, at) } == true}", at / 1_000_000)
     }
 
-    fun start(specifier: WifiNetworkSpecifier, isCurrent: () -> Boolean) {
+    fun start(specifier: WifiNetworkSpecifier, isCurrent: () -> Boolean,
+        recordFailure: (String) -> Unit = {}) {
         val importance = runCatching {
             ActivityManager.RunningAppProcessInfo().also(ActivityManager::getMyMemoryState).importance
         }.getOrNull()
@@ -89,7 +95,7 @@ internal class WifiJoinDiagnostics(
         scanCache("before_request")
         if (Build.VERSION.SDK_INT >= 34 && wifi != null) {
             try {
-                removeListener = listenForFailure(wifi, specifier, isCurrent)
+                removeListener = listenForFailure(wifi, specifier, isCurrent, recordFailure)
                 log("framework_failure_listener=registered")
             } catch (e: RuntimeException) {
                 log("framework_failure_listener=unavailable error=${e.javaClass.simpleName}")
@@ -98,9 +104,11 @@ internal class WifiJoinDiagnostics(
     }
 
     @RequiresApi(34)
-    private fun listenForFailure(wifi: WifiManager, specifier: WifiNetworkSpecifier, isCurrent: () -> Boolean): () -> Unit {
+    private fun listenForFailure(wifi: WifiManager, specifier: WifiNetworkSpecifier, isCurrent: () -> Boolean,
+        recordFailure: (String) -> Unit): () -> Unit {
         val listener = WifiManager.LocalOnlyConnectionFailureListener { failed, code ->
             if (isCurrent() && failed == specifier) {
+                recordFailure(failureReason(code))
                 failureCode = code
                 log("framework_failure=${failureReason(code)} code=$code")
                 scanCache("framework_failure")

@@ -23,6 +23,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -73,7 +74,7 @@ class HomeScrollTest {
                         HomeScreen(
                             startup = StartupReadiness(source = if (readiness.value) "system_carlife" else null),
                             onRefreshSetup = {}, snapshot = SessionSnapshot(shizukuReady = true),
-                            onStart = {}, onStop = {}, onToggleAutoConnect = {},
+                            onStart = {}, onStop = {}, onToggleAutoConnect = {}, onMakeDiscoverable = null,
                             onRequestDegradedPermission = {},
                             permissions = PermissionSummary(true, true, false, true, true, true, true,
                                 optionalDismissed = true, autostart = true, notificationAccess = true),
@@ -103,7 +104,11 @@ class HomeScrollTest {
         range.value() to range.maxValue()
     }
 
-    private fun verifyScrolling(expectOverflow: Boolean, columns: Int = 1) {
+    private fun text(@androidx.annotation.StringRes id: Int) =
+        InstrumentationRegistry.getInstrumentation().targetContext.getString(id)
+
+    private fun verifyScrolling(expectOverflow: Boolean, columns: Int = 1,
+        footer: Int = io.github.hypercar.R.string.phone_show_first_time_connection_steps) {
         val before = ranges()
         Log.i("HomeScrollTest", "before=$before")
         assertEquals(columns, before.size)
@@ -128,12 +133,13 @@ class HomeScrollTest {
         if (expectOverflow) assertTrue(after.any { it.first > 0 })
         else {
             after.forEach { assertEquals(0f, it.first, 0f) }
-            val title = compose.onNodeWithText("手动连接").fetchSemanticsNode().boundsInRoot
+            val title = compose.onNodeWithText(text(io.github.hypercar.R.string.phone_manual_connection)).fetchSemanticsNode().boundsInRoot
             compose.onAllNodes(scrollable)[0].performTouchInput { swipeDown() }
             compose.waitForIdle()
-            assertEquals(title, compose.onNodeWithText("手动连接").fetchSemanticsNode().boundsInRoot)
+            assertEquals(title, compose.onNodeWithText(text(io.github.hypercar.R.string.phone_manual_connection)).fetchSemanticsNode().boundsInRoot)
         }
-        val last = compose.onNodeWithText("换车机 / 新增品牌？看「车机档案」说明 →")
+        // Upstream 656+: the collapsed guide ends in a toggle; expanded content ends in the profile link.
+        val last = compose.onNodeWithText(text(footer))
         last.performScrollTo().assertIsDisplayed()
         val bounds = last.fetchSemanticsNode().boundsInRoot
         assertTrue("末尾入口必须完整可见", compose.onAllNodes(scrollable).fetchSemanticsNodes().any {
@@ -145,6 +151,13 @@ class HomeScrollTest {
     // unchanged 0.3.3 baseline also overflows by 2px on the 1080x2220 / 440dpi emulator.
     // Keep exact zero-range assertions; do not hide real overflow behind a tolerance.
     @Test fun fittingPortraitDoesNotMove() { home(412, 960); verifyScrolling(false) }
+    @Test fun expandedGuideStillReachesItsFinalProfileLink() {
+        home(360, 640)
+        compose.onNodeWithText(text(io.github.hypercar.R.string.phone_show_first_time_connection_steps))
+            .performScrollTo().performClick()
+        compose.waitForIdle()
+        verifyScrolling(true, footer = io.github.hypercar.R.string.phone_guide_open_profiles)
+    }
     @Test fun growingAndShrinkingContentUpdatesScrollRange() {
         val scale = home(412, 960)
         verifyScrolling(false)

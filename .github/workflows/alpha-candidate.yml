@@ -1,0 +1,17 @@
+name: 发布已审查的 Alpha 候选
+
+# Push is an explicit release request, never a scheduled/main/alpha synchronization.
+on:
+  push:
+    branches: ['alpha-candidate/**']
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'StrivingRabbit/colorplay-next' &&
+      contains(github.event.head_commit.message, '[alpha-release]')
+    uses: ./.github/workflows/alpha-upstream.yml
+    secrets: inherit

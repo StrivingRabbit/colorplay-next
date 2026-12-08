@@ -1,5 +1,6 @@
 package io.github.hypercar.bluetooth
 
+import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHeadset
@@ -9,8 +10,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -73,6 +76,27 @@ object BtProfiles {
 
     /** profile id → 已获取的代理（进程内复用；代理本身无会话状态）。 */
     private val proxies = HashMap<Int, BluetoothProfile>()
+
+    /** Call off the main thread. Missing permission, proxy or transition state is unknown. */
+    internal fun classicAudioState(context: Context, address: String): Pair<Boolean, Boolean>? {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED) return null
+        val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter ?: return null
+        val device = runCatching { adapter.getRemoteDevice(address.uppercase(Locale.US)) }.getOrNull() ?: return null
+        fun connected(profile: Int): Boolean? {
+            val service = proxy(context, profile) ?: return null
+            return when (runCatching {
+                if (adapter.isEnabled) service.getConnectionState(device) else null
+            }.getOrNull()) {
+                BluetoothProfile.STATE_CONNECTED -> true
+                BluetoothProfile.STATE_DISCONNECTED -> false
+                else -> null
+            }
+        }
+        val hfp = connected(BluetoothProfile.HEADSET) ?: return null
+        val a2dp = connected(BluetoothProfile.A2DP) ?: return null
+        return hfp to a2dp
+    }
 
     /** 该地址当前在线（已连接）的配置文件名称。 */
     fun connectedNames(
@@ -240,21 +264,170 @@ object BtProfiles {
         }
 }
 
-internal class CarScoRoute(private val address: String, private val onConnected: (Long) -> Unit = {}) {
-    data class Snapshot(val generation: Long = 0, val reportedConnected: Boolean = false)
+private fun Intent.aclTransport(device: BluetoothDevice): Int {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val transport = getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_AUTO)
+        if (transport != BluetoothDevice.TRANSPORT_AUTO) return transport
+    }
+    val deviceType = try {
+        device.type
+    } catch (_: SecurityException) {
+        return BluetoothDevice.TRANSPORT_AUTO
+    } catch (_: RuntimeException) {
+        return BluetoothDevice.TRANSPORT_AUTO
+    }
+    return when (deviceType) {
+        BluetoothDevice.DEVICE_TYPE_CLASSIC -> BluetoothDevice.TRANSPORT_BREDR
+        BluetoothDevice.DEVICE_TYPE_LE -> BluetoothDevice.TRANSPORT_LE
+        else -> BluetoothDevice.TRANSPORT_AUTO
+    }
+}
+
+internal class CarPbapReadings(private val address: String) {
+    class Snapshot(val reported: Boolean?)
+    data class Sample(val connected: Boolean, val current: () -> Boolean)
+
+    @Volatile private var reading = Snapshot(null)
+
+    fun snapshot() = reading
+
+    fun update(device: String, connected: Boolean?) {
+        if (address.equals(device, ignoreCase = true)) reading = Snapshot(connected)
+    }
+
+    fun sample(before: Snapshot, listedConnected: Boolean): Sample? {
+        if (reading !== before) return null
+        // Android also returns an empty matching-device list on an IPC failure.
+        val connected = if (before.reported == false) false else true.takeIf { listedConnected } ?: return null
+        return Sample(connected) { reading === before }
+    }
+}
+
+/** Observes the Android phonebook server for the current receiver. */
+internal class CarPbapStatus(context: Context, private val address: String) :
+    BluetoothProfile.ServiceListener, AutoCloseable {
+    private val app = context.applicationContext
+    private val adapter = app.getSystemService(BluetoothManager::class.java)?.adapter
+    private val lock = Any()
+    private val readings = CarPbapReadings(address)
+    private var profileProxy: BluetoothProfile? = null
+    private var available = false
+    private var closed = false
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (isInitialStickyBroadcast) return
+            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                val off = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) == BluetoothAdapter.STATE_OFF
+                synchronized(lock) { if (!closed) readings.update(address, false.takeIf { off }) }
+                return
+            }
+            val device = IntentCompat.getParcelableExtra(intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                ?: return
+            val peer = runCatching { device.address }.getOrNull() ?: return
+            val status = when (intent.action) {
+                PBAP_CONNECTION_STATE_CHANGED -> when (intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)) {
+                    BluetoothProfile.STATE_CONNECTED -> true
+                    BluetoothProfile.STATE_DISCONNECTED -> false
+                    else -> null
+                }
+                BluetoothDevice.ACTION_ACL_CONNECTED, BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
+                    val transport = intent.aclTransport(device)
+                    if (transport == BluetoothDevice.TRANSPORT_LE) return
+                    false.takeIf { transport == BluetoothDevice.TRANSPORT_BREDR &&
+                        intent.action == BluetoothDevice.ACTION_ACL_DISCONNECTED }
+                }
+                else -> return
+            }
+            synchronized(lock) { if (!closed) readings.update(peer, status) }
+        }
+    }
+    private val registered = runCatching {
+        val filter = IntentFilter(PBAP_CONNECTION_STATE_CHANGED).apply {
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+        }
+        ContextCompat.registerReceiver(app, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+    }.isSuccess
+
+    init {
+        runCatching { adapter?.getProfileProxy(app, this, PBAP_SERVER_PROFILE) }
+    }
+
+    fun invalidate() = synchronized(lock) { readings.update(address, null) }
+
+    fun connectionState(): CarPbapReadings.Sample? {
+        val (before, proxy) = synchronized(lock) {
+            if (closed || app.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) return null
+            readings.snapshot() to profileProxy?.takeIf { available }
+        }
+        val listedConnected = before.reported != false && proxy != null && runCatching {
+            adapter?.isEnabled == true && proxy.getDevicesMatchingConnectionStates(intArrayOf(BluetoothProfile.STATE_CONNECTED))
+                .any { address.equals(it.address, ignoreCase = true) }
+        }.getOrDefault(false)
+        return readings.sample(before, listedConnected)
+    }
+
+    override fun onServiceConnected(profile: Int, service: BluetoothProfile) {
+        if (profile != PBAP_SERVER_PROFILE) return
+        val release = synchronized(lock) {
+            if (closed) service else {
+                val previous = profileProxy
+                if (previous != null && previous !== service) readings.update(address, null)
+                profileProxy = service
+                available = true
+                previous?.takeUnless { it === service }
+            }
+        }
+        release?.let(::releaseProxy)
+    }
+
+    override fun onServiceDisconnected(profile: Int) {
+        if (profile == PBAP_SERVER_PROFILE) synchronized(lock) {
+            available = false
+            readings.update(address, null)
+        }
+    }
+
+    override fun close() {
+        val release = synchronized(lock) {
+            closed = true
+            available = false
+            readings.update(address, null)
+            profileProxy.also { profileProxy = null }
+        }
+        if (registered) runCatching { app.unregisterReceiver(receiver) }
+        release?.let(::releaseProxy)
+    }
+
+    private fun releaseProxy(proxy: BluetoothProfile) {
+        runCatching { adapter?.closeProfileProxy(PBAP_SERVER_PROFILE, proxy) }
+    }
+
+    private companion object {
+        // Android's BluetoothProfile.PBAP (PSE) constant is a system API.
+        const val PBAP_SERVER_PROFILE = 6
+        const val PBAP_CONNECTION_STATE_CHANGED = "android.bluetooth.pbap.profile.action.CONNECTION_STATE_CHANGED"
+    }
+}
+
+internal class CarScoRoute(private val address: String, private val onConnected: (Long) -> Unit = {},
+                          private val current: () -> Boolean = { true }) {
+    data class Snapshot(val generation: Long = 0, val reportedConnected: Boolean = false, val classicLinkDown: Boolean = false)
 
     private val state = AtomicReference(Snapshot())
     val generation: Long get() = state.get().generation
-    val reportedConnected: Boolean get() = state.get().reportedConnected
+    val reportedConnected: Boolean get() = current() && state.get().reportedConnected
     fun snapshot(): Snapshot = state.get()
 
     fun connected(device: String): Boolean {
-        if (!address.equals(device, ignoreCase = true)) return false
+        if (!current() || !address.equals(device, ignoreCase = true)) return false
         val previous = state.getAndUpdate {
             // Every broadcast supersedes a concurrent profile query, including repeat notifications.
-            if (it.reportedConnected) it.copy() else Snapshot(it.generation + 1, true)
+            if (it.classicLinkDown) it else if (it.reportedConnected) it.copy() else Snapshot(it.generation + 1, true)
         }
-        if (!previous.reportedConnected) onConnected(previous.generation + 1)
+        if (previous.classicLinkDown) return false
+        if (!previous.reportedConnected && current()) onConnected(previous.generation + 1)
         return true
     }
 
@@ -262,20 +435,27 @@ internal class CarScoRoute(private val address: String, private val onConnected:
         if (address.equals(device, ignoreCase = true)) state.updateAndGet { it.copy(reportedConnected = false) }
     }
 
+    fun classicLinkChanged(device: String, connected: Boolean) {
+        if (!current() || !address.equals(device, ignoreCase = true)) return
+        state.updateAndGet { it.copy(reportedConnected = connected && it.reportedConnected, classicLinkDown = !connected) }
+    }
+
     fun reconcileObservation(before: Snapshot, profileSco: Boolean?, selectedSco: Boolean?): Boolean? {
         // BluetoothHeadset returns false on some IPC failures. Only the actual route can prove release.
         val observed = if (profileSco == true) true else selectedSco
-        if (state.get() !== before) return null
+        if (!current() || state.get() !== before) return null
+        if (before.classicLinkDown) return false
         if (observed != null && before.reportedConnected != observed) {
             val next = if (observed) Snapshot(before.generation + 1, true)
                 else before.copy(reportedConnected = false)
             if (!state.compareAndSet(before, next)) return null
-            if (observed) onConnected(next.generation)
+            if (observed && current()) onConnected(next.generation)
         }
-        return observed
+        return observed.takeIf { current() }
     }
 
     fun mayStart(offeredAt: Long, scoConnected: () -> Boolean?): Boolean {
+        if (!current()) return false
         val initial = state.get()
         if (offeredAt != initial.generation || initial.reportedConnected) return false
         val observed = scoConnected()
@@ -285,7 +465,7 @@ internal class CarScoRoute(private val address: String, private val onConnected:
         }
         // Once this car had SCO, require a fresh release proof before reopening AirPlay.
         if (offeredAt != 0L && observed == null) return false
-        return state.get().let { it.generation == offeredAt && !it.reportedConnected }
+        return current() && state.get().let { it.generation == offeredAt && !it.reportedConnected }
     }
 
     companion object {
@@ -295,7 +475,8 @@ internal class CarScoRoute(private val address: String, private val onConnected:
 }
 
 /** Read-only HEADSET state for the car associated with the active projection. */
-internal class CarHfpAudio(context: Context, private val address: String, onScoConnected: (Long) -> Unit) :
+internal class CarHfpAudio(context: Context, private val address: String, private val current: () -> Boolean,
+                           onScoConnected: (Long) -> Unit) :
     BluetoothProfile.ServiceListener, AutoCloseable {
     private data class Headset(val proxy: BluetoothHeadset, val available: Boolean)
 
@@ -304,13 +485,14 @@ internal class CarHfpAudio(context: Context, private val address: String, onScoC
     private val audio = app.getSystemService(AudioManager::class.java)
     private val ready = CompletableDeferred<Unit>()
     private val changed = Channel<Unit>(Channel.CONFLATED)
-    private val route = CarScoRoute(address, onScoConnected)
+    private val route = CarScoRoute(address, onScoConnected, current)
     val routeGeneration: Long get() = route.generation
     private val lock = Any()
     private var headset: Headset? = null
     private var closed = false
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (isInitialStickyBroadcast || !current()) return
             if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED &&
                 intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) == BluetoothAdapter.STATE_OFF
             ) {
@@ -319,14 +501,23 @@ internal class CarHfpAudio(context: Context, private val address: String, onScoC
                 return
             }
             if (intent.action != BluetoothHeadset.ACTION_AUDIO_STATE_CHANGED &&
-                intent.action != BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED
+                intent.action != BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED &&
+                intent.action != BluetoothDevice.ACTION_ACL_CONNECTED &&
+                intent.action != BluetoothDevice.ACTION_ACL_DISCONNECTED
             ) return
             val device = IntentCompat.getParcelableExtra(intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
                 ?: return
             if (!address.equals(device.address, ignoreCase = true)) return
             val state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
-            if (intent.action == BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED) {
-                if (state == BluetoothProfile.STATE_DISCONNECTED) route.disconnected(device.address)
+            if (intent.action == BluetoothDevice.ACTION_ACL_CONNECTED || intent.action == BluetoothDevice.ACTION_ACL_DISCONNECTED) {
+                val transport = intent.aclTransport(device)
+                if (transport != BluetoothDevice.TRANSPORT_BREDR) return
+                route.classicLinkChanged(device.address, intent.action == BluetoothDevice.ACTION_ACL_CONNECTED)
+            } else if (intent.action == BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED) {
+                when (state) {
+                    BluetoothProfile.STATE_CONNECTED -> route.classicLinkChanged(device.address, true)
+                    BluetoothProfile.STATE_DISCONNECTED -> route.disconnected(device.address)
+                }
             } else {
                 when (state) {
                     BluetoothHeadset.STATE_AUDIO_CONNECTED -> route.connected(device.address)
@@ -339,6 +530,8 @@ internal class CarHfpAudio(context: Context, private val address: String, onScoC
     private val registered = runCatching {
         val filter = IntentFilter(BluetoothHeadset.ACTION_AUDIO_STATE_CHANGED).apply {
             addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
         }
         ContextCompat.registerReceiver(app, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
@@ -382,11 +575,12 @@ internal class CarHfpAudio(context: Context, private val address: String, onScoC
     /** Classic HFP control can be connected while SCO is still inactive. */
     fun readCallAudioState(): Boolean? {
         val observed = observeCallAudio()
+        if (!current()) return null
         return if (route.reportedConnected) true else observed
     }
 
     private fun observeCallAudio(): Boolean? {
-        val active = synchronized(lock) { if (closed) return null else headset }
+        val active = synchronized(lock) { if (closed || !current()) return null else headset }
         val before = route.snapshot()
         val profileSco = active?.takeIf { it.available }?.let { querySco(it.proxy) }
         val selectedSco = if (profileSco == true) null else selectedCallSco()

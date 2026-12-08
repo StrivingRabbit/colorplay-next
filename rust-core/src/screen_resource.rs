@@ -191,7 +191,7 @@ impl ScreenSession {
         Ok(())
     }
 
-    pub async fn reconcile_resource(&self, modes: &Arc<Mutex<Modes>>) -> Result<(), String> {
+    pub async fn reconcile_resource(&self, modes: &Arc<Mutex<Modes>>, audio_return: Option<u64>) -> Result<(), String> {
         // Event dispatch is already running before the initial global RECORD. It may update
         // arbitration, but no lifecycle SETUP can precede successful session activation.
         if !self.activated.load(Ordering::Acquire) { return Ok(()); }
@@ -209,6 +209,9 @@ impl ScreenSession {
             crate::emit_log(&format!("SCREEN-LIFECYCLE: modes feedback revision={revision} RTSP_status={} business_status={business:?}; receiver display unconfirmed", response.status()));
             if response.status() != 200 || business.is_some_and(|s| s != 0) {
                 return Err("画面资源声明未被接受".into());
+            }
+            if let Some(epoch) = audio_return.filter(|_| crate::audio_resource::response_accepted(response.status(), &response.body)) {
+                self.control.confirm_receiver_audio_return(modes, epoch);
             }
             if modes.lock().screen_grant_generation() != revision { continue; }
             let failed = self.params.pipeline.lock().video_stream == "FAILED";
@@ -322,21 +325,22 @@ pub(crate) mod tests {
                 wifi_mac_address:None,
                 car_ip:"127.0.0.1".into(),airplay_port:7000,device_id:"test".into(),device_name:"Test phone".into(),identity_path:"unused".into(),
                 receiver_id:None,receiver_model:None,receiver_previously_connected:true,enable_audio:true,audio_codec:String::new(),video_codec:String::new(),bmw_capabilities:true,microphone_probe:None,keep_alive_stats:false,request_receiver_stats:false,
+                call_audio_enabled: false, independent_navigation_audio: true,
                 head_unit_profile:if mbux { "mercedes_mbux" } else { "bmw_id85" }.into(),
                 bmw_box_bootstrap:!mbux,skip_bluetooth_handoff:false,m2pro_bluetooth_handoff:false,m2pro_can_learn:false,denso_outback_hint:false,mbux_screen_bootstrap:mbux,id9_screen_bootstrap:false,nbt_audio_first:false,mbux_media_compat:false,desktop_receiver:false,width:1920,height:720,touch_display:None,touch_rect:None,
                 encoder_size:Arc::new(Mutex::new((1920,720))),touch_size:Arc::new(Mutex::new((1920,720))),
                 carwith_display:None,carwith_media_rate:None,carwith_stretch:false,system_carlife_source:false,screen_resource_lifecycle:true,pipeline:pipeline.clone(),
             };
             let (commands,rx)=mpsc::channel(2);let (source,video_rx)=crate::video_queue::channel();
-            let pump=tokio::spawn(video_pump(Arc::new(Notify::new()),Arc::new(Mutex::new(PumpStat::default())),true,pipeline,rx,video_rx,None,30,None));
+            let pump=tokio::spawn(video_pump(Arc::new(Notify::new()),Arc::new(Mutex::new(PumpStat::default())),true,pipeline,rx,video_rx,None,30,None,None));
             let owned=Arc::new(AtomicBool::new(modes.screen_owned()));
-            let session=Arc::new(ScreenSession {control,shutdown:Arc::new(crate::shutdown::EngineShutdown::new()),wifi_iap_id:0,factory:Arc::new(Factory),params,shared:Some([9;32]),uuid:"screen-test".into(),transport_failures:tokio::sync::watch::channel(None).0,
+            let session=Arc::new(ScreenSession {control,shutdown:Arc::new(crate::shutdown::EngineShutdown::new()),wifi_iap_id:0,factory:Arc::new(Factory),params,shared:Some([9;32]),uuid:"screen-test".into(),transport_failures:tokio::sync::watch::channel(None).0,first_frame_written:None,
                 hevc_allowed:false,keep_stats:false,software_receiver:false,display:(1920,720),owned,commands,bootstrap_event:None,bootstrap_hids:Vec::new(),activated:AtomicBool::new(!mbux),resource_state:tokio::sync::Mutex::new(Default::default())});
             Self {session,modes:Arc::new(Mutex::new(modes)),car,video,source,pump}
         }
         fn reconcile(&self)->tokio::task::JoinHandle<Result<(),String>> {
             let session=self.session.clone();let modes=self.modes.clone();
-            tokio::spawn(async move {session.reconcile_resource(&modes).await})
+            tokio::spawn(async move {session.reconcile_resource(&modes, None).await})
         }
         fn update(&self,f:impl FnOnce(&mut Modes)) {
             let mut modes=self.modes.lock();f(&mut modes);
@@ -441,7 +445,7 @@ pub(crate) mod tests {
         let setup = tokio::spawn(async move {
             let mut tasks = Vec::new();
             let handoff = crate::airplay::start_mgu_handoff(&mut tasks, session.control.clone(),
-                "phone".into(), || true, Arc::new(Notify::new()));
+                "phone".into(), session.shutdown.clone(), |write| Some(write()));
             assert!(!crate::airplay::activate_screen_before_handoff(&session, &modes, Some(handoff), false).await.unwrap());
             tasks.pop().unwrap()
         });
@@ -1092,6 +1096,81 @@ pub(crate) mod tests {
         let setup=read(&mut f.car).await;let (mut peer,new_id)=f.setup_reply(&setup).await;
         task.await.unwrap().unwrap();assert_ne!(id,new_id);f.video_frame(&mut peer,new_id).await;
     }
+
+    #[tokio::test]
+    async fn m2pro_handoff_waits_for_a_current_main_frame_after_grant_or_socket_changes() {
+        for replace_socket in [false, true] {
+            let mut f = Fixture::new(Modes::initial()).await;
+            let (written, first_frame) = tokio::sync::watch::channel(None);
+            Arc::get_mut(&mut f.session).unwrap().first_frame_written = Some(crate::screen_session::MainFrameSignal {
+                modes: f.modes.clone(), written,
+            });
+            let task = f.reconcile();
+            f.modes_reply(1).await;
+            let setup = read(&mut f.car).await;
+            let (mut video, id) = f.setup_reply(&setup).await;
+            task.await.unwrap().unwrap();
+
+            let session = f.session.clone();
+            let control = &session.control;
+            let mut handoff = std::pin::pin!(crate::airplay::m2pro_handoff_after_screen(
+                &session, "test", first_frame, &|write| Some(write())));
+            let mut byte = [0];
+            tokio::select! {
+                biased;
+                _ = &mut handoff => panic!("handoff completed before any main frame"),
+                result = tokio::time::timeout(Duration::from_millis(40), f.car.read(&mut byte)) => {
+                    assert!(result.is_err(), "handoff wrote before any main frame");
+                }
+            }
+            let writer = control.hold_writer_for_test().await;
+            f.video_frame(&mut video, id).await;
+            // The handoff has observed the old frame but cannot write while RTSP is busy.
+            tokio::select! {
+                biased;
+                _ = &mut handoff => panic!("handoff completed while RTSP writer was held"),
+                _ = std::future::ready(()) => {}
+            }
+
+            if replace_socket {
+                let (released, paused) = tokio::sync::oneshot::channel();
+                session.commands.send(ScreenCommand::Pause(released)).await.unwrap();
+                paused.await.unwrap();
+                session.params.pipeline.lock().video_stream = "FAILED".into();
+            } else {
+                f.update(|m| { borrow(m, 100); m.request_ui(); });
+            }
+            drop(writer);
+            tokio::select! {
+                biased;
+                _ = &mut handoff => panic!("handoff stopped waiting for a valid frame"),
+                result = tokio::time::timeout(Duration::from_millis(40), f.car.read(&mut byte)) => {
+                    assert!(result.is_err(), "stale main frame triggered an RTSP write");
+                }
+            }
+
+            let task = f.reconcile();
+            f.modes_reply(1).await;
+            f.teardown_reply().await;
+            let setup = read(&mut f.car).await;
+            let (mut video, new_id) = f.setup_reply(&setup).await;
+            task.await.unwrap().unwrap();
+            assert_ne!(id, new_id);
+            f.video_frame(&mut video, new_id).await;
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(handoff, async {
+                    let request = read(&mut f.car).await;
+                    let command = bplist::parse(&request.body).unwrap();
+                    assert_eq!(command.get("type").and_then(Value::as_str), Some("disableBluetooth"));
+                    assert_eq!(command.get("params").unwrap().get("deviceID").and_then(Value::as_str), Some("test"));
+                    reply(&mut f.car, &request, 503, &[]).await;
+                    assert!(tokio::time::timeout(Duration::from_millis(40), f.car.read(&mut byte)).await.is_err());
+                });
+            }).await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn queued_install_rejects_old_grant_even_after_screen_is_returned() {
         let video=TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1106,7 +1185,7 @@ pub(crate) mod tests {
         }).await.unwrap();
         {let mut m=modes.lock();borrow(&mut m,100);m.request_ui();assert!(m.screen_owned());}
         let pipeline=Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
-        let pump=tokio::spawn(video_pump(Arc::new(Notify::new()),Arc::new(Mutex::new(PumpStat::default())),true,pipeline,rx,video_rx,None,30,None));
+        let pump=tokio::spawn(video_pump(Arc::new(Notify::new()),Arc::new(Mutex::new(PumpStat::default())),true,pipeline,rx,video_rx,None,30,None,None));
         assert!(!tokio::time::timeout(Duration::from_secs(1),accepted).await.unwrap().unwrap());
         let mut byte=[0];assert_eq!(peer.read(&mut byte).await.unwrap(),0);
         pump.abort();drop(source);

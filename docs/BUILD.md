@@ -1,6 +1,6 @@
 # 编译、安装与发布
 
-更新：2026-11-14。当前默认分支为 `main`，使用 Android 自绘车机 UI 与 CarPlay / AirPlay。
+当前默认分支为 `main`，使用 Android 自绘车机 UI 与 CarPlay / AirPlay。
 自绘模式需要 Shizuku，无需安装 CarLife、CarWith 或 PC hub；CarWith 模式需要系统已安装并启用 `com.miui.carlink`。
 
 ## 构建环境
@@ -70,7 +70,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
    尝试一次最多 30 秒经典可发现窗口。连接开始、停止或到期后清理；无 Shizuku 时跳过。
    详见 [会话控制](SESSION-CONTROL.md)与[验证记录](VALIDATION.md)。
 
-自绘模式连接后 HyperCar 自动创建首页；地图使用安装版高德或百度，音乐从 MediaSession 获取元数据与控制能力。CarWith 模式使用系统 CarWith 的画面与音频。
+自绘模式连接后 HyperCar 自动创建首页。地图使用手机已安装的高德地图、百度地图或 Google 地图，音乐通过 MediaSession 获取元数据与控制能力。CarWith 模式使用系统 CarWith 的画面与音频。
 无需再进入 CarLife 的“无线连接”入口。首页／全屏地图切换保留导航；“返回车机”保持 CarPlay 连接。
 
 ## 分辨率与帧率
@@ -108,9 +108,9 @@ H.264 level 由编码器按尺寸和帧率选择。详见 [推流检查记录](V
 
 ## 雅迪仪表投屏
 
-1. 在「设置 → 我的车机 → 车机档案 → 电动车」打开「雅迪仪表」，选择「使用雅迪仪表」。可选择「手动 IP」并填写仪表地址，或选择「P2P 扫描」，待仪表开启投屏 Wi-Fi Direct 后在主页扫描并选择设备。
-2. 在「雅迪仪表」选择 CarWith 或 CarLife+，再回主页点击「启动连接」。使用 CarLife+ 时，按主页提示打开手机车联的 CarLife+ 无线连接，再返回 HyperCar。
+1. 在「设置 → 我的车机 → 车机档案 → 电动车」打开「雅迪仪表」，选择「使用雅迪仪表」。可选择「手动 IP」（默认 `192.168.7.1`）、「P2P 扫描」或「AP 扫描」。AP 模式在主页扫描 `YD…ICM` 热点或选择已配对的蓝牙设备；P2P 模式待仪表开启投屏 Wi-Fi Direct 后在主页扫描并选择设备。P2P 与 AP 默认显示完整扫描结果，可在「雅迪仪表」设置中启用名称过滤，仅显示 `YD…ICM` 仪表。
+2. 在「设置 → 画面与声音 → 画面来源」选择自绘界面、CarWith 或 CarLife+，再回主页点击「启动连接」。自绘界面需要 Shizuku 授权；使用 CarLife+ 时，按主页提示打开手机车联的 CarLife+ 无线连接，再返回 HyperCar。
 3. 在主页的手机预览上点按或拖动。需要车辆蓝牙播放导航提示时，在 Android 蓝牙设置连接车辆并启用媒体音频，再到「雅迪仪表 → 媒体音频」选择设备并核对实际输出。
 4. 从主页或前台通知停止会话。日志标签 `YadeaTouch` 可核对手机侧的按下、抬手和取消，HyperCar 诊断页的 `YADEA` 记录仪表参数与来源实际尺寸。
 
-实机验收分别用 CarWith 和 CarLife+ 检查出画、点按与拖动、蓝牙音频、锁屏五分钟后的画面更新和解锁后的操作。两种连接方式都使用 TCP 8888 和 UDP 8889。
+实机验收分别用自绘界面、CarWith 和 CarLife+ 检查出画、点按与拖动、蓝牙音频、锁屏五分钟后的画面更新和解锁后的操作。三种连接方式都使用 TCP 8888 和 UDP 8889。

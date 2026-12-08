@@ -6,6 +6,48 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HeadUnitPickerTest {
+    @Test fun lincolnFollowsToyotaAndUsesReceiverInitiatedCarPlay() {
+        val profiles = HeadUnitProfiles.builtin
+        val groups = HeadUnitPicker.groups(profiles)
+        val motorcycle = groups.indexOfFirst { it.id == HeadUnitCategory.MOTORCYCLE.key }
+        assertEquals(listOf("brand:toyota", "brand:lincoln", "brand:honda"),
+            groups.subList(motorcycle - 3, motorcycle).map { it.id })
+        val lincoln = groups[motorcycle - 2].profiles.single()
+        assertEquals("lincoln_generic", lincoln.id)
+        assertEquals(listOf(lincoln), HeadUnitPicker.search(profiles, "Lincoln Nautilus SYNC4"))
+        assertEquals(listOf(lincoln), HeadUnitPicker.search(profiles, "林肯 航海家"))
+        assertFalse(lincoln.allowOutboundIap2)
+        assertFalse(lincoln.dropProfilesBeforeIap2)
+        assertFalse(lincoln.openEaSessions)
+        assertTrue(lincoln.requireAirplayActivation)
+        assertFalse(lincoln.requireFreshCtrlInvite)
+        assertTrue(lincoln.sendCarPlayAvailability)
+        assertTrue(lincoln.sendTransportIdentifier)
+        val toyota = groups[motorcycle - 3].profiles.single()
+        assertEquals(listOf(toyota), HeadUnitPicker.search(profiles, "丰田 威兰达 航盛"))
+        assertTrue(toyota.connectionPolicy().requireAirplayActivation)
+        val generic = HeadUnitProfiles.GENERIC
+        assertEquals(generic.connectionPolicy(), toyota.connectionPolicy().copy(id = generic.id, label = generic.label,
+            model = generic.model, notes = generic.notes, verified = generic.verified, listing = generic.listing,
+            requireAirplayActivation = generic.requireAirplayActivation, pairingHint = generic.pairingHint))
+    }
+
+    @Test fun hondaGenericKeepsItsBadgeAndTransportAndIsSearchableByTheReferenceModel() {
+        val profiles = HeadUnitProfiles.builtin
+        val honda = HeadUnitPicker.groups(profiles).single { it.id == "brand:honda" }.profiles.single()
+        assertEquals("honda_hft1", honda.id)
+        assertEquals("honda", honda.badgeKey)
+        assertEquals(listOf(honda), HeadUnitPicker.search(profiles, "本田通用"))
+        assertEquals(listOf(honda), HeadUnitPicker.search(profiles, "本田 HFT1"))
+        assertEquals(listOf(honda), HeadUnitPicker.search(profiles, "Honda Alpine 8A250-30A"))
+        assertFalse(honda.verified)
+        val generic = HeadUnitProfiles.GENERIC
+        assertEquals(generic.protocolProfileId, honda.protocolProfileId)
+        assertEquals(generic.connectionPolicy(), honda.connectionPolicy().copy(id = generic.id,
+            label = generic.label, model = generic.model, notes = generic.notes, verified = generic.verified,
+            listing = generic.listing, minVersionCode = generic.minVersionCode))
+    }
+
     @Test fun electricVehicleCategoryFollowsMotorcycleAndHasNoCarPlayProfiles() {
         val groups = HeadUnitPicker.groups(HeadUnitProfiles.builtin)
         val motorcycle = groups.indexOfFirst { it.id == HeadUnitCategory.MOTORCYCLE.key }

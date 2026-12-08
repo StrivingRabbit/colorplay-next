@@ -57,10 +57,17 @@ object Iap2Csm {
             (buffer.size < 5 || buffer[4] == (messageId ushr 8).toByte()) &&
             (buffer.size < HEADER_BYTES || buffer[5] == messageId.toByte())
 
-        fun offer(chunk: ByteArray): List<Frame> {
+        internal fun pendingMayBeEmpty(messageId: Int): Boolean = buffer.size < HEADER_BYTES &&
+            (buffer.size < 3 || buffer[2] == 0.toByte()) &&
+            (buffer.size < 4 || buffer[3] == HEADER_BYTES.toByte()) && pendingMayBe(messageId)
+
+        fun offer(chunk: ByteArray): List<Frame> = buildList {
+            offerWithOffsets(chunk) { frame, _ -> add(frame) }
+        }
+
+        internal fun offerWithOffsets(chunk: ByteArray, onFrame: (Frame, Long) -> Unit) {
             receivedBytes += chunk.size
             buffer += chunk
-            val frames = ArrayList<Frame>()
             while (true) {
                 val start = indexOfStart(buffer)
                 if (start < 0) {
@@ -77,10 +84,9 @@ object Iap2Csm {
                 }
                 if (buffer.size < length) break
                 val messageId = readU16(buffer, 4)
-                frames += Frame(messageId, buffer.copyOfRange(HEADER_BYTES, length))
+                onFrame(Frame(messageId, buffer.copyOfRange(HEADER_BYTES, length)), receivedBytes - buffer.size)
                 buffer = buffer.copyOfRange(length, buffer.size)
             }
-            return frames
         }
 
         private fun indexOfStart(bytes: ByteArray): Int {

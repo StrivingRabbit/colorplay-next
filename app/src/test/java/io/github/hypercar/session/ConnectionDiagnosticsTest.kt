@@ -6,6 +6,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ConnectionDiagnosticsTest {
+    @Test fun liveAclSurvivesManualAttemptsUntilThePeerDisconnectsOrBluetoothResets() {
+        val journal = ConnectionDiagnostics { 100L }
+        journal.recordLiveAcl("AA", true, 90L)
+        journal.recordLiveAcl("BB", true, 91L)
+        val manual = journal.begin("manual", "bmw_id6")
+        assertEquals("本轮尚未观察到车机 ACL 连入", journal.aclObservation(manual, "AA"))
+        assertEquals(true, journal.liveAclConnected("aa"))
+        journal.finish(manual, "stopped", "")
+        assertNull(journal.connectedAclPeer(journal.begin("manual", "bmw_id6")))
+        assertEquals(true, journal.liveAclConnected("AA"))
+
+        journal.recordLiveAcl("AA", false, 101L)
+        journal.recordLiveAcl("AA", true, 99L)
+        assertEquals(false, journal.liveAclConnected("AA"))
+        assertEquals(true, journal.liveAclConnected("BB"))
+
+        journal.clearLiveAcl()
+        assertNull(journal.liveAclConnected("AA"))
+        assertNull(journal.liveAclConnected("BB"))
+    }
+
     @Test fun hotspotSelectionCanUseAnAclArrivingDuringTheRoundOnlyWhileItIsUnambiguous() {
         val journal = ConnectionDiagnostics { 100L }
         val attempt = journal.begin("manual", "bmw_id85")
@@ -47,13 +68,13 @@ class ConnectionDiagnosticsTest {
         val attempt = journal.begin("manual", "bmw_id85")
         journal.recordAcl("AA", true, 1_010L)
         journal.recordAcl("BB", false, 1_020L)
+        assertEquals("AA", journal.connectedAclPeer(attempt))
         assertEquals("本轮最近观察到车机 ACL 连入", journal.aclObservation(attempt, "aa"))
         assertEquals("本轮最近观察到车机 ACL 断开", journal.aclObservation(attempt, "BB"))
         assertEquals("本轮尚未观察到车机 ACL 连入", journal.aclObservation(attempt, "CC"))
         assertEquals("本轮观察到多台车机的 ACL，当前对端尚未确认", journal.aclObservation(attempt))
-        val snapshot = journal.connectionSnapshot(attempt, null, "AA")!!
-        assertTrue(snapshot.contains("车机蓝牙 ACL 连上：+10 ms"))
-        assertTrue(snapshot.contains("车机蓝牙 ACL 断开：未记录"))
+        journal.finish(attempt, "done", "")
+        assertNull(journal.connectedAclPeer(attempt))
     }
 
     @Test fun profileDropIsRecordedWithoutEndingTheAttempt() {
@@ -62,9 +83,6 @@ class ConnectionDiagnosticsTest {
         journal.recordAcl("AA", true, 1_010L)
         assertEquals(attempt, journal.recordAcl("AA", false, 1_020L, profileDrop = true))
         assertEquals("本轮最近观察到车机 ACL 断开（应用主动降级）", journal.aclObservation(attempt, "AA"))
-        val snapshot = journal.connectionSnapshot(attempt, null, "AA")!!
-        assertTrue(snapshot.contains("进行中"))
-        assertTrue(snapshot.contains("车机蓝牙 ACL 断开：+20 ms（应用主动降级）"))
     }
 
     @Test fun videoRecoverySurvivesFeedbackRolloverAndRoutineEventsLimitPersistence() {
@@ -138,36 +156,6 @@ class ConnectionDiagnosticsTest {
         assertFalse(journal.report().last().contains("media_timeline"))
     }
 
-    @Test fun developerSnapshotKeepsLatestObservationsAndDoesNotBorrowFromOtherAttempts() {
-        var now = 100L
-        val journal = ConnectionDiagnostics { now }
-        val first = journal.begin("manual", "bmw_id85")
-        val mdns = ConnectionDiagnostics.Observation.MDNS_LOCAL_ANNOUNCEMENT
-        val marker = ConnectionDiagnostics.Observation.CARD_UNLOCKED
-        now = 110; assertTrue(journal.observe(first, mdns, "IPv4 port=12345"))
-        now = 120; assertTrue(journal.observe(first, marker))
-        now = 130; journal.observe(first, mdns, "IPv6 port=12345")
-        journal.mark(first, Stage.CTRL_REGISTERED, "12345")
-        journal.mark(first, Stage.CTRL_TCP_ACCEPTED)
-        journal.finish(first, "FAILED", "timeout")
-        assertFalse(journal.observe(first, marker))
-        val ended = journal.connectionSnapshot(first, null)!!
-        assertTrue(ended.contains("最近已结束"))
-        assertTrue(ended.contains("最近一段 ctrl 监听的注册端口：12345"))
-        assertTrue(ended.contains("已刷卡：+20 ms"))
-        assertTrue(ended.contains("+30 ms（IPv6 port=12345）"))
-        assertTrue(ended.contains("App 接收 ctrl TCP：+30 ms"))
-        assertTrue(ended.contains("收到有效 HTTP 邀请：未记录"))
-        assertFalse(ended.contains("IPv4"))
-        val next = journal.begin("retry", "bmw_id85")
-        assertFalse(journal.observe(first, mdns))
-        assertNull(journal.connectionSnapshot(first, null))
-        val live = journal.connectionSnapshot(next, 54321)!!
-        assertTrue(live.contains("当前 ctrl 端口：54321"))
-        assertTrue(live.contains("已刷卡：未记录"))
-        assertFalse(live.contains("12345"))
-    }
-
     @Test fun aclTriggerKeepsPreAttemptTimeAndDelayedForwardCannotOverwriteNewerEdge() {
         var now = 80L
         val journal = ConnectionDiagnostics { now }
@@ -175,15 +163,14 @@ class ConnectionDiagnosticsTest {
         assertNull(journal.recordAcl("AA", true, now))
         now = 100L
         val attempt = journal.begin("acl", "bmw_id85", aclWake = wake)
-        assertTrue(journal.connectionSnapshot(attempt, null)!!.contains("车机蓝牙 ACL 连上：-20 ms"))
+        assertEquals(wake.peer, journal.currentAclWakePeer(attempt))
         now = 140L
         journal.recordAcl("AA", false, now)
         now = 150L
         journal.recordAcl("AA", true, now)
         assertNull(journal.recordAcl("AA", true, wake.observedAt))
-        val snapshot = journal.connectionSnapshot(attempt, null)!!
-        assertTrue(snapshot.contains("车机蓝牙 ACL 断开：+40 ms"))
-        assertTrue(snapshot.contains("车机蓝牙 ACL 连上：+50 ms"))
+        assertNull(journal.currentAclWakePeer(attempt))
+        assertEquals("本轮最近观察到车机 ACL 连入", journal.aclObservation(attempt, "AA"))
     }
 
     @Test fun missedAclWakeCannotBeReplayedAfterAnotherAttemptStartsAndEnds() {
@@ -256,29 +243,6 @@ class ConnectionDiagnosticsTest {
         assertNull(journal.currentAclWakePeer(attempt))
     }
 
-    @Test fun newCtrlListenerDoesNotBorrowOldNetworkEvidence() {
-        var now = 100L
-        val journal = ConnectionDiagnostics { now }
-        val attempt = journal.begin("manual", "bmw_id85")
-        val mdns = ConnectionDiagnostics.Observation.MDNS_LOCAL_ANNOUNCEMENT
-        now = 110
-        journal.observe(attempt, ConnectionDiagnostics.Observation.CARD_UNLOCKED)
-        journal.observe(attempt, mdns, "IPv4 port=12345")
-        journal.mark(attempt, Stage.CTRL_REGISTERED, "12345")
-        journal.mark(attempt, Stage.CTRL_INVITED)
-        now = 130
-        journal.newCtrlEpoch(attempt)
-        journal.mark(attempt, Stage.CTRL_REGISTERED, "54321")
-        val switched = journal.connectionSnapshot(attempt, 54321)!!
-        assertFalse(switched.contains("12345"))
-        assertTrue(switched.contains("收到有效 HTTP 邀请：未记录"))
-        assertTrue(switched.contains("已刷卡：+10 ms"))
-        assertTrue(journal.report().single().contains("invite=true"))
-        now = 140
-        journal.mark(attempt, Stage.CTRL_INVITED)
-        assertTrue(journal.connectionSnapshot(attempt, 54321)!!.contains("收到有效 HTTP 邀请：+40 ms"))
-    }
-
     @Test fun lateTeardownEnrichesOnlyFinishedRowAndKeepsLastSampleWhenSocketAlreadyRetired() {
         val journal = ConnectionDiagnostics { 0L }
         val first = journal.begin("manual", "bmw_id85")
@@ -334,6 +298,109 @@ class ConnectionDiagnosticsTest {
         journal.engineStarted(second, 9, "AA", 90, 1500)
         journal.eventChannel(second, 8, 21, 200, "read_error", "")
         assertTrue(journal.report().last().contains("event_rtsp=unknown"))
+    }
+
+    @Test fun linkObservationsKeepFirstAndLatestEdgesOnTheOwningEngine() {
+        val journal = ConnectionDiagnostics { 0L }
+        val active = journal.begin("manual", "bmw_id85")
+        journal.engineStarted(active, 7, "AA", 100, 1_500, networkHandle = 31)
+        journal.eventChannel(active, 7, 20, 110, "open", "")
+        journal.rfcommAccepted(active, "AA", 140)
+        val radio = ConnectionDiagnostics.WifiRadioReading("baseline", null, 5_220, -69)
+
+        assertFalse(journal.ctrlInvitationReceived(active, 8, 31, 120, "wrong-engine"))
+        assertFalse(journal.ctrlInvitationReceived(active, 7, 31, 99, "too-early"))
+        val firstRadio = checkNotNull(journal.wifiRadio(active, 31, 130, radio))
+        assertTrue(journal.ctrlInvitationReceived(active, 7, 31, 145, "same-network"))
+        val samples = List(12) { i -> checkNotNull(journal.wifiRadio(active, 31, 146L + i, radio.copy(capabilities = "sample-$i"))) }
+        val lastRadio = samples.last()
+        assertNull(journal.wifiRadio(active, 31, 149, radio.copy(capabilities = "stale-callback")))
+        journal.eventChannel(active, 7, 20, 160, "peer_eof", "")
+        assertEquals(7L, journal.wifiLost(active, 31, 7, 161, "network-monitor"))
+        journal.finish(active, "STOPPED", "事件通道关闭", endedUptime = 162)
+        val next = journal.begin("retry", "bmw_id85")
+        journal.engineStarted(next, 8, "AA", 175, 1_600, networkHandle = 31)
+        assertFalse(journal.ctrlInvitationReceived(active, 7, 31, 180, "old-attempt"))
+
+        val timeline = "link_timeline=[130ms wifi_radio ${firstRadio.detail} | 145ms live_ctrl_invite same-network | " +
+            "157ms wifi_radio ${lastRadio.detail} | 161ms wifi_lost network-monitor]"
+        assertTrue(journal.report().first().contains(timeline))
+        assertTrue(journal.report().first().contains("event_close_ms=160"))
+        val saved = journal.mediaSummaries().values.single()
+        assertTrue(saved.contains(timeline))
+        assertTrue(saved.contains("rfcomm_reentry_ms=140"))
+        assertFalse(journal.report().last().contains("link_timeline="))
+    }
+
+    @Test fun wifiBaselineReceivedBeforeTheEngineIsSeededOnlyOnTheSameNetwork() {
+        val journal = ConnectionDiagnostics { 0L }
+        val attempt = journal.begin("manual", "bmw_id85")
+        val reading = ConnectionDiagnostics.WifiRadioReading("validated=false", "11:22:33:44:55:66", 5_220, -69)
+        assertNull(journal.wifiRadio(attempt, 31, 95, reading))
+        assertNull(journal.engineStarted(attempt, 7, "AA", 100, 1_500, networkHandle = 32))
+        val baseline = checkNotNull(journal.engineStarted(attempt, 8, "AA", 140, 1_540, networkHandle = 31))
+        assertEquals(8L, baseline.engine)
+        assertEquals(140L, baseline.at)
+        assertTrue(baseline.detail.contains("sample_uptime_ms=95"))
+        assertTrue(baseline.detail.contains("rssi_dbm=-69 frequency_mhz=5220"))
+        assertFalse(journal.report().last().contains(reading.bssid!!))
+        assertNull(journal.wifiRadio(attempt, 31, 150, reading))
+        val roam = checkNotNull(journal.wifiRadio(attempt, 31, 160, reading.copy(bssid = "11:22:33:44:55:77")))
+        assertTrue(roam.detail.contains("bssid_changed=true"))
+    }
+
+    @Test fun lateWifiLossEnrichesTheStoppedEngineWithinItsOwnNetworkAndAttempt() {
+        var now = 100L
+        val journal = ConnectionDiagnostics { now }
+        val attempt = journal.begin("manual", "bmw_id85")
+        journal.engineStarted(attempt, 7, "AA", 10, 1_500, networkHandle = 31)
+        journal.eventChannel(attempt, 7, 1, 20, "peer_eof", "")
+        now = 115
+        journal.finish(attempt, "STOPPED", "EOF")
+        now = 125
+        assertNull(journal.wifiLost(attempt, 32, 7, 26, "other network"))
+        assertNull(journal.wifiLost(attempt, 31, 8, 26, "other engine"))
+        assertEquals(7L, journal.wifiLost(attempt, 31, 0, 26, "source=session_monitor"))
+        assertTrue(journal.mediaSummaries().values.single().contains("26ms wifi_lost source=session_monitor"))
+        now = 5_000
+        assertNull(journal.wifiLost(attempt, 31, 0, 30, "too late"))
+        val next = journal.begin("retry", "bmw_id85")
+        journal.engineStarted(next, 8, "AA", 31, 1_800, networkHandle = 31)
+        assertNull(journal.wifiLost(attempt, 31, 0, 36, "previous attempt"))
+        assertFalse(journal.report().last().contains("wifi_lost"))
+    }
+
+    @Test fun liveCtrlHeadKeepsItsReceiptTimeEvenWhenTheEngineClosesBeforeItIsLogged() {
+        val journal = ConnectionDiagnostics { 100L }
+        val attempt = journal.begin("manual", "bmw_id85")
+        journal.engineStarted(attempt, 7, "AA", 10, 1_500, networkHandle = 31)
+        journal.eventChannel(attempt, 7, 1, 30, "peer_eof", "")
+        journal.finish(attempt, "STOPPED", "EOF", endedUptime = 31)
+        val next = journal.begin("retry", "bmw_id85", startedUptime = 40)
+        journal.engineStarted(next, 8, "AA", 41, 1_531, networkHandle = 31)
+
+        assertFalse(journal.ctrlInvitationReceived(attempt, 7, 32, 29, "other network"))
+        assertFalse(journal.ctrlInvitationReceived(attempt, 8, 31, 29, "other engine"))
+        assertFalse(journal.ctrlInvitationReceived(attempt, 7, 31, 31, "after EOF"))
+        assertTrue(journal.ctrlInvitationReceived(attempt, 7, 31, 29, "phase=head_received"))
+        assertTrue(journal.mediaSummaries().values.single().contains("29ms live_ctrl_invite phase=head_received"))
+        assertFalse(journal.report().last().contains("live_ctrl_invite"))
+    }
+
+    @Test fun wifiLossKeepsTheOnLostTimeInsteadOfTheLaterJournalWriteTime() {
+        var now = 101L
+        val journal = ConnectionDiagnostics { now }
+        val attempt = journal.begin("manual", "bmw_id85")
+        journal.engineStarted(attempt, 7, "AA", 10, 1_500, networkHandle = 31)
+        val receivedUptime = 19L
+        journal.eventChannel(attempt, 7, 1, 20, "peer_eof", "")
+        journal.finish(attempt, "STOPPED", "EOF")
+        assertEquals(7L, journal.wifiLost(attempt, 31, 7, 25, "source=session_monitor"))
+        now = 180
+        assertEquals(7L, journal.wifiLost(attempt, 31, 7, receivedUptime, "source=specifier"))
+        val row = journal.mediaSummaries().values.single()
+        assertTrue(row.contains("event_close_ms=20"))
+        assertTrue(row.contains("19ms wifi_lost source=specifier | 25ms wifi_lost source=session_monitor"))
     }
 
     @Test fun recordAcceptedButResourceDeclarationClosedIsNotStreaming() {

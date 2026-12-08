@@ -1,4 +1,5 @@
 //! Audio scheduling shared by the production pump and its stalled-worker regression.
+use crate::aux_setup::Kind;
 use std::{collections::VecDeque, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,41 +14,81 @@ pub(crate) struct DroppedFrames {
     pub media: u64,
     media_pre_setup: u64,
     media_post_setup: u64,
-    pub tts: u64,
-    pub voice: u64,
+    pub tts_overflow: u64,
+    pub voice_overflow: u64,
 }
 
 /// Arrival time of each batch of stereo frames produced by the resampler. Between
 /// media pushes the mixer can only consume the FIFO head or clear the entire queue.
 #[derive(Default)]
 pub(crate) struct MediaQueueTrace {
-    batches: VecDeque<(Instant, usize)>,
+    batches: VecDeque<MediaBatch>,
     frames: usize,
+    previous_input: Option<InputTime>,
+}
+
+#[derive(Clone, Copy)]
+struct InputTime { arrival: Instant, capture_nanos: Option<u64> }
+
+impl InputTime {
+    fn since(self, since_ns: u64) -> bool {
+        crate::timing::monotonic_at(self.arrival) >= since_ns
+            && self.capture_nanos.is_none_or(|capture| capture >= since_ns)
+    }
+}
+
+struct MediaBatch {
+    arrival: Instant,
+    capture_nanos: Option<u64>,
+    remaining: usize,
+    consumed: usize,
+    previous_input: Option<InputTime>,
 }
 
 impl MediaQueueTrace {
+    pub fn recent_frames(&mut self, queued: usize, now: Instant) -> usize {
+        self.remove_front(self.frames.saturating_sub(queued), None);
+        // A short FIFO after a long stall can contain both stale backlog and freshly queued PCM.
+        self.batches.iter().rev()
+            .take_while(|batch| now.saturating_duration_since(batch.arrival) < RECOVERY_DEADLINE)
+            .map(|batch| batch.remaining).sum()
+    }
+
     fn remove_front(&mut self, mut count: usize, setup: Option<Instant>) -> usize {
         let mut pre_setup = 0;
         while count > 0 {
-            let Some((arrival, remaining)) = self.batches.front_mut() else { break; };
-            let n = count.min(*remaining);
-            if setup.is_some_and(|at| *arrival < at) { pre_setup += n; }
+            let Some(batch) = self.batches.front_mut() else { break; };
+            let n = count.min(batch.remaining);
+            if setup.is_some_and(|at| batch.arrival < at) { pre_setup += n; }
             count -= n;
             self.frames -= n;
-            *remaining -= n;
-            if *remaining == 0 { self.batches.pop_front(); }
+            batch.remaining -= n;
+            batch.consumed += n;
+            if batch.remaining == 0 { self.batches.pop_front(); }
         }
         pre_setup
     }
 
+    #[cfg(test)]
     pub fn observe_push(&mut self, queued_before: usize, appended: usize, overflow: usize,
         arrival: Instant, setup: Option<Instant>, dropped: &mut DroppedFrames) {
+        self.observe_timed_push(queued_before, appended, overflow, arrival, None, setup, dropped);
+    }
+
+    pub fn observe_timed_push(&mut self, queued_before: usize, appended: usize, overflow: usize,
+        arrival: Instant, capture_nanos: Option<u64>, setup: Option<Instant>, dropped: &mut DroppedFrames) {
         // Mirror prior playback/clears without counting them as overflow or touching PCM.
         debug_assert!(self.frames >= queued_before);
         self.remove_front(self.frames - queued_before, None);
         if appended > 0 {
-            self.batches.push_back((arrival, appended));
+            self.batches.push_back(MediaBatch { arrival, capture_nanos, remaining: appended, consumed: 0,
+                previous_input: self.previous_input });
             self.frames += appended;
+        }
+        // Resampling can carry an endpoint from the preceding source batch.
+        // A push with no new output can still leave that endpoint buffered.
+        if appended > 0 || self.previous_input.is_none() {
+            self.previous_input = Some(InputTime { arrival, capture_nanos });
         }
         let old = self.remove_front(overflow, setup);
         dropped.media += overflow as u64;
@@ -55,6 +96,35 @@ impl MediaQueueTrace {
             dropped.media_pre_setup += old as u64;
             dropped.media_post_setup += (overflow - old) as u64;
         }
+    }
+
+    pub fn head_clock(&mut self, queued: usize, rate: u32) -> Option<(u64, Option<u64>)> {
+        self.remove_front(self.frames.saturating_sub(queued), None);
+        self.batches.front().map(|batch| {
+            let capture = batch.capture_nanos.map(|ns| ns + batch.consumed as u64 * 1_000_000_000 / u64::from(rate));
+            (crate::timing::monotonic_at(batch.arrival), capture)
+        })
+    }
+
+    /// Read the provenance of the next mixer batch without consuming scheduling data.
+    pub fn diagnostic_pcm_since(&self, queued: usize, mut frames: usize, since_ns: u64) -> bool {
+        if frames == 0 || frames > queued || queued > self.frames { return false; }
+        let mut skip = self.frames - queued;
+        for batch in &self.batches {
+            if skip >= batch.remaining {
+                skip -= batch.remaining;
+                continue;
+            }
+            if crate::timing::monotonic_at(batch.arrival) < since_ns
+                || batch.capture_nanos.is_some_and(|capture| capture < since_ns)
+                || batch.previous_input.is_some_and(|input| !input.since(since_ns)) {
+                return false;
+            }
+            frames = frames.saturating_sub(batch.remaining - skip);
+            if frames == 0 { return true; }
+            skip = 0;
+        }
+        false
     }
 }
 
@@ -65,9 +135,12 @@ pub(crate) struct PacingTrace {
     first_media_mono_ns: Option<u64>,
     startup: MissedTicks,
     playback: MissedTicks,
+    navigation_only: MissedTicks,
+    speech_without_media: MissedTicks,
     pub recovered: u64,
     pub expired_media: u64,
     pub expired_aac: u64,
+    pub aac_input_overflow: u64,
     pub costs: WindowCosts,
     pub dropped: DroppedFrames,
     previous: DroppedFrames,
@@ -168,7 +241,8 @@ impl PacingTrace {
     pub fn new() -> Self {
         Self { stream_id: None, rtsp: None, first_media_mono_ns: None,
             startup: MissedTicks::default(), playback: MissedTicks::default(),
-            recovered: 0, expired_media: 0, expired_aac: 0,
+            navigation_only: MissedTicks::default(), speech_without_media: MissedTicks::default(),
+            recovered: 0, expired_media: 0, expired_aac: 0, aac_input_overflow: 0,
             costs: WindowCosts::default(), dropped: Default::default(), previous: Default::default(),
             last_report: Instant::now(), window_start_ns: crate::timing::monotonic_nanos() }
     }
@@ -182,9 +256,12 @@ impl PacingTrace {
         self.first_media_mono_ns = None;
         self.startup = MissedTicks::default();
         self.playback = MissedTicks::default();
+        self.navigation_only = MissedTicks::default();
+        self.speech_without_media = MissedTicks::default();
         self.recovered = 0;
         self.expired_media = 0;
         self.expired_aac = 0;
+        self.aac_input_overflow = 0;
         self.costs = WindowCosts::default();
         self.dropped = DroppedFrames::default();
         self.previous = DroppedFrames::default();
@@ -197,8 +274,13 @@ impl PacingTrace {
         self.first_media_mono_ns.get_or_insert_with(crate::timing::monotonic_nanos);
     }
 
-    pub fn observe_tick(&mut self, missed: u64, skipped: u64, late: Duration) {
-        let counters = if self.first_media_mono_ns.is_some() { &mut self.playback } else { &mut self.startup };
+    pub fn observe_tick(&mut self, missed: u64, skipped: u64, late: Duration, aux_without_media: Option<Kind>) {
+        let counters = match aux_without_media {
+            Some(Kind::Navigation) => &mut self.navigation_only,
+            Some(Kind::Speech) => &mut self.speech_without_media,
+            None if self.first_media_mono_ns.is_some() => &mut self.playback,
+            None => &mut self.startup,
+        };
         counters.max_late_us = counters.max_late_us.max(late.as_micros());
         counters.recoveries += u64::from(missed > 0);
         counters.skipped = counters.skipped.saturating_add(skipped);
@@ -211,7 +293,8 @@ impl PacingTrace {
 
     fn final_sample(&mut self, now: u64) -> Option<String> {
         (self.stream_id.is_some() || self.startup.recoveries > 0 || self.playback.recoveries > 0
-            || self.dropped != DroppedFrames::default())
+            || self.navigation_only.recoveries > 0 || self.speech_without_media.recoveries > 0
+            || self.dropped != DroppedFrames::default() || self.expired_aac > 0 || self.aac_input_overflow > 0)
             .then(|| self.sample("retired", now))
     }
 
@@ -229,19 +312,25 @@ impl PacingTrace {
         let first_media = self.first_media_mono_ns.map_or_else(|| "NA".into(), |ns| ns.to_string());
         self.last_report = Instant::now();
         format!(concat!("AUDIO-PACING: {} monoNs={} windowStartMonoNs={} reason={} recoveries={} ",
-            "skipped_source_frames={} dropped_media_frames={} dropped_tts_frames={} dropped_voice_frames={} ",
-            "recovered_source_frames={} expired_media_frames={} expired_aac_frames={} ",
-            "max_late_us={} dropped_media_frames_delta={} dropped_tts_frames_delta={} dropped_voice_frames_delta={} ",
+            "skipped_source_frames={} dropped_media_frames={} tts_overflow_frames={} voice_overflow_frames={} ",
+            "recovered_source_frames={} expired_media_frames={} expired_aac_frames={} aac_queue_dropped_frames={} ",
+            "max_late_us={} dropped_media_frames_delta={} tts_overflow_frames_delta={} voice_overflow_frames_delta={} ",
             "media_pre_setup_delta={} media_post_setup_delta={} media_setup_unknown_delta={} ",
             "window_max_sync_us={} window_max_mix_us={} window_max_send_us={} ",
             "startup_silence_recoveries={} startup_silence_skipped_frames={} startup_max_late_us={} firstMediaMonoNs={} ",
+            "nav_only_recoveries={} nav_only_skipped_frames={} nav_only_max_late_us={} ",
+            "speech_without_media_recoveries={} speech_without_media_skipped_frames={} speech_without_media_max_late_us={} ",
             "clockAnchorMonoBootNs={} wake={} pcmDispatch={} pcmEnqueue={} mix={} aac={} udp={}"),
-            label, now, start, reason, self.playback.recoveries, self.playback.skipped, self.dropped.media, self.dropped.tts,
-            self.dropped.voice, self.recovered, self.expired_media, self.expired_aac, self.playback.max_late_us, media_delta,
-            self.dropped.tts - previous.tts, self.dropped.voice - previous.voice, pre, post, media_delta - pre - post,
+            label, now, start, reason, self.playback.recoveries, self.playback.skipped, self.dropped.media, self.dropped.tts_overflow,
+            self.dropped.voice_overflow, self.recovered, self.expired_media, self.expired_aac,
+            self.aac_input_overflow, self.playback.max_late_us, media_delta,
+            self.dropped.tts_overflow - previous.tts_overflow, self.dropped.voice_overflow - previous.voice_overflow,
+            pre, post, media_delta - pre - post,
             costs.sync_us, costs.mix_us, costs.send_us, self.startup.recoveries, self.startup.skipped,
-            self.startup.max_late_us, first_media, anchor,
-            costs.wake, costs.pcm_dispatch, costs.pcm_enqueue, costs.mix, costs.aac, costs.udp)
+            self.startup.max_late_us, first_media,
+            self.navigation_only.recoveries, self.navigation_only.skipped, self.navigation_only.max_late_us,
+            self.speech_without_media.recoveries, self.speech_without_media.skipped, self.speech_without_media.max_late_us,
+            anchor, costs.wake, costs.pcm_dispatch, costs.pcm_enqueue, costs.mix, costs.aac, costs.udp)
     }
 }
 
@@ -260,11 +349,35 @@ pub(crate) fn current_pcm_due(scheduled: Instant, missed_frames: u64, rate: u32)
 }
 
 pub(crate) const RECOVERY_DEADLINE: Duration = Duration::from_millis(60);
+pub(crate) const MAX_RECOVERY_BLOCKS: usize = 8;
 
-/// Preserve one missed block and the current block when both already exist.
-pub(crate) fn recoverable_source_frames(late: Duration, rate: u32, queued: usize) -> u64 {
+pub(crate) struct RecoveryPlan {
+    pub recovered: usize,
+    pub skipped: u64,
+    pub discard: usize,
+    pub first_due: Instant,
+}
+
+/// Right-align a short ready queue to the current slot instead of draining frames for slots
+/// that have no PCM. If part of a long stall has expired and the FIFO is short, only reuse
+/// its recently received suffix; do not relabel an old, incomplete backlog as live media.
+pub(crate) fn plan_recovery(scheduled: Instant, now: Instant, rate: u32, queued: usize,
+                            recent: usize) -> RecoveryPlan {
+    let spf = crate::audio_out::SAMPLES_PER_PACKET;
     let slot = period(rate);
-    if late >= slot && late < slot * 2 && queued >= 704 { 352 } else { 0 }
+    let late = now.saturating_duration_since(scheduled);
+    let missed = (late.as_nanos() / slot.as_nanos()).min(u64::MAX as u128 / spf as u128) as u64;
+    let current_due = current_pcm_due(scheduled, missed * spf as u64, rate);
+    let current_age = now.saturating_duration_since(current_due);
+    let eligible = (RECOVERY_DEADLINE.saturating_sub(current_age).as_nanos().saturating_sub(1)
+        / slot.as_nanos()).min(missed as u128).min(MAX_RECOVERY_BLOCKS as u128) as usize;
+
+    let complete = (queued / spf) as u64 > missed;
+    let available = if complete || missed == eligible as u64 { queued } else { recent.min(queued) };
+    let recovered = (available / spf).saturating_sub(1).min(eligible) * spf;
+    let skipped = missed * spf as u64 - recovered as u64;
+    let discard = if complete { skipped as usize } else { queued - available };
+    RecoveryPlan { recovered, skipped, discard, first_due: current_due - slot * (recovered / spf) as u32 }
 }
 
 pub(crate) fn interval(rate: u32) -> tokio::time::Interval {
@@ -285,38 +398,111 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nav_media_pcm_ignores_old_queue_head_capture_and_resampler_boundary() {
+        let mut fifo = MediaQueueTrace::default();
+        let mut drops = DroppedFrames::default();
+        let now = Instant::now();
+        let cutoff = crate::timing::monotonic_nanos().saturating_add(1_000_000_000);
+        let fresh = now + Duration::from_secs(2);
+        fifo.observe_timed_push(0, 32, 0, fresh, Some(cutoff - 1), None, &mut drops);
+        fifo.observe_timed_push(32, 32, 0, fresh, Some(cutoff + 10), None, &mut drops);
+        fifo.observe_timed_push(64, 32, 0, fresh, Some(cutoff + 20), None, &mut drops);
+        assert!(!fifo.diagnostic_pcm_since(96, 32, cutoff));
+        assert!(!fifo.diagnostic_pcm_since(64, 32, cutoff));
+        assert!(fifo.diagnostic_pcm_since(32, 32, cutoff));
+        assert_eq!(fifo.frames, 96);
+    }
+
+    #[test]
+    fn queue_head_capture_advances_when_playback_or_recovery_removes_samples() {
+        let mut fifo = MediaQueueTrace::default();
+        let mut drops = DroppedFrames::default();
+        let arrival = Instant::now();
+        fifo.observe_timed_push(0, 96, 0, arrival, Some(9_000_000), None, &mut drops);
+        assert_eq!(fifo.head_clock(48, 48_000).unwrap().1, Some(10_000_000));
+        fifo.observe_timed_push(48, 48, 48, arrival, None, None, &mut drops);
+        assert_eq!(fifo.head_clock(48, 48_000).unwrap().1, None);
+        assert_eq!(drops.media, 48);
+    }
+
+    #[test]
     fn startup_silence_is_counted_separately_and_resets_on_stream_replacement() {
         let mut trace = PacingTrace::new();
         trace.select_stream(Some(7), Some(8));
-        trace.observe_tick(352, 352, Duration::from_millis(11));
+        trace.observe_tick(352, 352, Duration::from_millis(11), None);
         let startup = trace.sample("periodic", 20_000);
         assert!(startup.contains("reason=periodic recoveries=0 skipped_source_frames=0 "));
         assert!(startup.contains("startup_silence_recoveries=1 startup_silence_skipped_frames=352 startup_max_late_us=11000"));
         assert!(startup.contains(" max_late_us=0 "));
 
         trace.note_media_queued();
-        trace.observe_tick(352, 0, Duration::from_millis(8));
-        trace.observe_tick(704, 704, Duration::from_millis(18));
+        trace.observe_tick(352, 0, Duration::from_millis(8), None);
+        trace.observe_tick(704, 704, Duration::from_millis(18), None);
         let retired = trace.select_stream(Some(7), Some(9)).unwrap();
         assert!(retired.contains("reason=retired recoveries=2 skipped_source_frames=704 "));
         assert!(retired.contains("startup_silence_recoveries=1 startup_silence_skipped_frames=352"));
         assert!(retired.contains(" max_late_us=18000 "));
 
-        trace.observe_tick(352, 352, Duration::from_millis(9));
+        trace.observe_tick(352, 352, Duration::from_millis(9), None);
         let replacement = trace.sample("periodic", 40_000);
         assert!(replacement.contains("reason=periodic recoveries=0 skipped_source_frames=0 "));
         assert!(replacement.contains("startup_silence_recoveries=1 startup_silence_skipped_frames=352 startup_max_late_us=9000"));
     }
 
     #[test]
-    fn short_recovery_requires_one_missed_slot_and_two_ready_blocks() {
+    fn mixed_auxiliary_slots_have_separate_diagnostics_even_after_media_started() {
+        let mut trace = PacingTrace::new();
+        trace.select_stream(Some(7), Some(8));
+        trace.observe_tick(352, 352, Duration::from_millis(10), Some(Kind::Navigation));
+        trace.observe_tick(352, 352, Duration::from_millis(12), Some(Kind::Speech));
+        trace.note_media_queued();
+        trace.observe_tick(704, 704, Duration::from_millis(19), Some(Kind::Navigation));
+        trace.dropped.tts_overflow = 8;
+        trace.dropped.voice_overflow = 6;
+        trace.expired_aac = 1024;
+        trace.aac_input_overflow = 352;
+        let line = trace.sample("periodic", 20_000);
+        assert!(line.contains("reason=periodic recoveries=0 skipped_source_frames=0 "));
+        assert!(line.contains("startup_silence_recoveries=0 startup_silence_skipped_frames=0 "));
+        assert!(line.contains("nav_only_recoveries=2 nav_only_skipped_frames=1056 nav_only_max_late_us=19000 "));
+        assert!(line.contains("speech_without_media_recoveries=1 speech_without_media_skipped_frames=352 "));
+        assert!(line.contains("tts_overflow_frames=8 voice_overflow_frames=6 "));
+        assert!(line.contains("tts_overflow_frames_delta=8 voice_overflow_frames_delta=6 "));
+        assert!(line.contains("expired_aac_frames=1024 aac_queue_dropped_frames=352 "));
+        let retired = trace.select_stream(Some(7), Some(9)).unwrap();
+        assert!(retired.contains("tts_overflow_frames_delta=0 voice_overflow_frames_delta=0 "));
+        let replacement = trace.sample("periodic", 40_000);
+        assert!(replacement.contains("nav_only_recoveries=0 nav_only_skipped_frames=0 "));
+        assert!(replacement.contains("speech_without_media_recoveries=0 speech_without_media_skipped_frames=0 "));
+        assert!(replacement.contains("tts_overflow_frames=0 voice_overflow_frames=0 "));
+        assert!(replacement.contains("expired_aac_frames=0 aac_queue_dropped_frames=0 "));
+    }
+
+    #[test]
+    fn catch_up_keeps_the_original_slots_and_the_current_block() {
         let rate = 48_000;
         let slot = period(rate);
-        assert_eq!(recoverable_source_frames(slot, rate, 704), 352);
-        assert_eq!(recoverable_source_frames(slot * 2 - Duration::from_nanos(1), rate, 704), 352);
-        for (late, queued) in [(slot - Duration::from_nanos(1), 704), (slot, 703), (slot * 2, 704), (slot * 5, 4096)] {
-            assert_eq!(recoverable_source_frames(late, rate, queued), 0);
-        }
+        let spf = crate::audio_out::SAMPLES_PER_PACKET;
+        let now = Instant::now();
+        let stalled = |late, queued, fresh| plan_recovery(now - late, now, rate, queued, fresh);
+        let plan = stalled(slot * 5, 6 * spf, 0);
+        assert_eq!((plan.recovered, plan.skipped, plan.discard), (5 * spf, 0, 0));
+        assert_eq!(plan.first_due, now - slot * 5);
+        let plan = stalled(slot * 3, 2 * spf, 0);
+        assert_eq!((plan.recovered, plan.skipped, plan.discard), (spf, 2 * spf as u64, 0));
+        assert_eq!(plan.first_due, now - slot);
+        let plan = stalled(slot * 3, spf / 2, 0);
+        assert_eq!((plan.recovered, plan.skipped, plan.discard), (0, 3 * spf as u64, 0));
+
+        let plan = stalled(RECOVERY_DEADLINE, 9 * spf, 0);
+        assert_eq!((plan.recovered, plan.skipped, plan.discard), (7 * spf, spf as u64, spf));
+        assert!(plan.first_due + RECOVERY_DEADLINE > now);
+        let plan = stalled(slot * 16, 6 * spf, 0);
+        assert_eq!((plan.recovered, plan.skipped, plan.discard), (0, 16 * spf as u64, 6 * spf));
+        let plan = stalled(slot * 16, 6 * spf, 2 * spf);
+        assert_eq!((plan.recovered, plan.skipped, plan.discard), (spf, 15 * spf as u64, 4 * spf));
+        let plan = stalled(slot * 16, 16 * spf + 100, 1);
+        assert_eq!((plan.recovered, plan.skipped, plan.discard), (0, 16 * spf as u64, 16 * spf + 99));
     }
 
     #[test]
@@ -440,7 +626,7 @@ mod tests {
         let rebuilt = Some(42);
         trace.dropped.media = 700;
         assert!(trace.select_stream(rtsp, first).unwrap().contains("RTSP#unknown streamConnectionID=unknown"));
-        trace.dropped = DroppedFrames { media: 100, tts: 20, voice: 3, ..DroppedFrames::default() };
+        trace.dropped = DroppedFrames { media: 100, tts_overflow: 20, voice_overflow: 3, ..DroppedFrames::default() };
         trace.last_report -= Duration::from_secs(5);
         let first_window = trace.periodic().unwrap();
         assert!(first_window.contains("dropped_media_frames_delta=100 "));
@@ -449,12 +635,12 @@ mod tests {
         let tail = trace.select_stream(rtsp, rebuilt).unwrap();
         assert!(tail.contains("RTSP#12 streamConnectionID=41 monoNs=") && tail.contains("reason=retired"));
         assert!(tail.contains("dropped_media_frames=107 ") && tail.contains("dropped_media_frames_delta=7 "));
-        assert!(tail.contains("dropped_tts_frames_delta=0 dropped_voice_frames_delta=0"));
+        assert!(tail.contains("tts_overflow_frames_delta=0 voice_overflow_frames_delta=0"));
         trace.dropped.media += 11;
         let next = trace.select_stream(rtsp, None).unwrap();
         assert!(next.contains("RTSP#12 streamConnectionID=42 monoNs="));
         assert!(next.contains("dropped_media_frames=11 ") && next.contains("dropped_media_frames_delta=11 "));
-        assert!(next.contains("dropped_tts_frames=0 dropped_voice_frames=0"));
+        assert!(next.contains("tts_overflow_frames=0 voice_overflow_frames=0"));
         trace.dropped.media = 1;
         let gap = trace.select_stream(rtsp, first).unwrap();
         assert!(gap.contains("RTSP#12 streamConnectionID=unknown ") && gap.contains("dropped_media_frames_delta=1 "));

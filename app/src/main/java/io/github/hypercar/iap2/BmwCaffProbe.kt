@@ -1,5 +1,7 @@
 package io.github.hypercar.iap2
 
+import io.github.hypercar.headunit.HeadUnitProfiles
+
 /** One opportunity per connection attempt, even when the ordinary profiles reconnect. */
 internal class BmwCaffProbe(val attempt: Long) {
     companion object {
@@ -7,13 +9,16 @@ internal class BmwCaffProbe(val attempt: Long) {
         const val CTRL_GRACE_MS = 15_000L
 
         fun target(profile: String, explicit: String?, hint: String?, bonded: Set<String>, knownBmw: Set<String>): String? {
-            if (profile != "bmw_id85") return null
+            if (profile != HeadUnitProfiles.BMW_ID85.id && profile != HeadUnitProfiles.BMW_ID6.id) return null
             if (!explicit.isNullOrBlank()) return bonded.firstOrNull { it.equals(explicit, true) }
+            if (profile == HeadUnitProfiles.BMW_ID6.id) return null
             val eligible = bonded.intersect(knownBmw)
             return eligible.firstOrNull { it.equals(hint, true) } ?: eligible.singleOrNull()
         }
     }
     private var peer: String? = null
+    private var lastConnectedPeer: String? = null
+    private var ctrlReadySince: Long? = null
     private var connectedSince = 0L
     @Volatile var attempted = false
         private set
@@ -26,21 +31,32 @@ internal class BmwCaffProbe(val attempt: Long) {
 
     enum class Decision { WAIT, ENTER_CTRL_GRACE, DIAL }
 
-    /** A healthy local listener is not an invite: prefer inbound on brief profile windows,
-     * but never starve the one UUID-based dial when the same peer stays online. */
-    @Synchronized fun poll(connectedPeer: String?, now: Long, ctrlReady: Boolean, manual: Boolean = false): Decision {
+    /** The caller proves ctrlReady belongs to this attempt's target and current network.
+     * Give that listener time even while classic is offline, then retain a fresh inbound
+     * window before one dial. An actual invite/inbound cancels the probe separately. */
+    @Synchronized fun poll(connectedPeer: String?, now: Long, ctrlReady: Boolean): Decision {
         if (finished || attempted) return Decision.WAIT
         if (peer != connectedPeer) {
+            if (connectedPeer != null) {
+                if (lastConnectedPeer != null && lastConnectedPeer != connectedPeer) ctrlReadySince = null
+                lastConnectedPeer = connectedPeer
+            }
             peer = connectedPeer
             connectedSince = now
             ordinarySince = now
             ctrlReadyLast = false
         }
+        if (!ctrlReady) ctrlReadySince = null
+        else if (ctrlReadySince == null) ctrlReadySince = now
         if (connectedPeer == null) return Decision.WAIT
         val enteringCtrl = ctrlReady && !ctrlReadyLast
         if (!ctrlReady && ctrlReadyLast) ordinarySince = now
         ctrlReadyLast = ctrlReady
-        if (!manual && now - connectedSince < CTRL_GRACE_MS && (ctrlReady || now - ordinarySince < NORMAL_GRACE_MS)) {
+        val windowOnline = now - connectedSince
+        val ctrlGraceExpired = ctrlReadySince?.let { now - it >= CTRL_GRACE_MS } == true
+        if (windowOnline < NORMAL_GRACE_MS ||
+                (windowOnline < CTRL_GRACE_MS && !ctrlGraceExpired &&
+                    (ctrlReady || now - ordinarySince < NORMAL_GRACE_MS))) {
             return if (enteringCtrl) Decision.ENTER_CTRL_GRACE else Decision.WAIT
         }
         attempted = true

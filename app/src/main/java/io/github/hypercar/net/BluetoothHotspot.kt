@@ -5,11 +5,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** Hotspot advertised by the current Bluetooth peer in 0x5703 or the wireless group of 0x4301. */
 @ConsistentCopyVisibility
-data class BluetoothHotspot private constructor(val peer: String, val ssid: String) {
+data class BluetoothHotspot private constructor(val peer: String, val ssid: String, val bssid: String?) {
     companion object {
-        fun fromPeer(peer: String?, ssid: String?): BluetoothHotspot? {
+        fun fromPeer(peer: String?, ssid: String?, bssid: String? = null): BluetoothHotspot? {
             if (peer.isNullOrBlank() || ssid.isNullOrBlank()) return null
-            return BluetoothHotspot(peer, ssid)
+            return BluetoothHotspot(peer, ssid, CarWifiApMemory.normalize(bssid))
         }
 
         internal suspend fun <N> awaitReadyAssociation(
@@ -40,6 +40,20 @@ data class BluetoothHotspot private constructor(val peer: String, val ssid: Stri
             (selectedPeer.isNullOrBlank() || peer.equals(selectedPeer, true))
 
     data class Association<N>(val associated: Boolean, val network: N?)
+
+    internal fun <N : Any> canBindVerifiedNetwork(
+        network: N, wifi: Collection<N>, visibleSsid: String?, observedNetwork: N?, ownsRequest: Boolean,
+    ): Boolean = network in wifi && (visibleSsid == null || visibleSsid == ssid) &&
+        (ownsRequest || bssid != null && observedNetwork == network &&
+            (visibleSsid == ssid || wifi.singleOrNull() == network))
+
+    internal fun <N> associationFromCallback(wifi: Map<N, String?>, network: N, observedSsid: String?): Association<N> {
+        val current = wifi.entries.singleOrNull()
+        return if (observedSsid == ssid && current != null && current.key == network &&
+            (current.value == null || current.value == ssid))
+            Association(true, network)
+        else Association(false, null)
+    }
 
     fun <N> association(wifi: Map<N, String?>, connectedStationSsid: String?, joiningStationSsid: String? = null): Association<N> {
         val exact = wifi.filterValues { it == ssid }
