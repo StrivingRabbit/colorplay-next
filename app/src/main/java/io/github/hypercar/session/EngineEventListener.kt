@@ -15,7 +15,14 @@ internal class EngineEventListener(
             target.onState(state, detail) // Read-only endpoint diagnostics carry their own token and offer.
             return
         }
-        if (!gate.deliver(owner) { target.onState(state, detail) } && ignoredStates.incrementAndGet() <= 8)
+        val delivered = gate.deliver(owner) {
+            when (state) {
+                // Screen activation milestones can repeat when a connected receiver grants the screen again.
+                "negotiating", "failed", "ended", "error", "stopping" -> gate.setProjection(owner, false)
+            }
+            target.onState(state, detail)
+        }
+        if (!delivered && ignoredStates.incrementAndGet() <= 8)
             target.onLog("CORE-CALLBACK: 忽略旧引擎状态 owner=$owner current=${gate.current()} state=$state")
     }
     override fun onLog(line: String) = target.onLog(line) // Keep old cleanup diagnostics.
@@ -29,7 +36,13 @@ internal class EngineEventListener(
         deliver { target.onStats(fps, frames, kbps, audioPlaying, ducking) }
     override fun onNightMode(night: Boolean) = deliver { target.onNightMode(night) }
     override fun onReceiverUi(kind: String, payload: String) = deliver { target.onReceiverUi(kind, payload) }
-    override fun onMediaKey(usage: Int) = deliver { target.onMediaKey(usage) }
+    override fun onMediaKey(usage: Int) {
+        prepareMediaKeyInput(usage).run()
+    }
+    override fun prepareMediaKeyInput(usage: Int): Runnable {
+        val action = target.prepareMediaKey(usage)
+        return Runnable { deliver(action) }
+    }
     // Native holds its modes lock. The target orders this event with pause/retirement on the
     // separate audio lock and rechecks owner there; never wait for general callback delivery here.
     override fun onReceiverAudioTake(taken: Boolean) {
@@ -54,7 +67,17 @@ internal class EngineEventListener(
     }
     override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) =
         deliver { target.onIap2Start(id, deviceId, deviceName, profileId) }
-    override fun onIap2Bytes(id: Long, bytes: ByteArray) = deliver { target.onIap2Bytes(id, bytes) }
+    override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
+        receivedAtMillis: Long, eventChannel: Boolean): Boolean {
+        var accepted = false
+        deliver { accepted = target.onIap2Ingress(id, ticket, bytes, writtenSynAck, receivedAtMillis, eventChannel) }
+        return accepted
+    }
+    override fun acquireHudIap2Write(id: Long, generation: Long, ticket: Long): Long =
+        if (gate.isCurrent(owner)) target.acquireHudIap2Write(id, generation, ticket) else 0L
+
+    override fun canStartIap2Write(id: Long, generation: Long, ticket: Long): Boolean =
+        gate.isCurrent(owner) && target.canStartIap2Write(id, generation, ticket)
     override fun onIap2ScreenSetupAccepted(id: Long) = deliver { target.onIap2ScreenSetupAccepted(id) }
     // Stop is already scoped by the Wi-Fi iAP2 ID. Retire the old worker even while waiting.
     override fun onIap2Stop(id: Long) = target.onIap2Stop(id)

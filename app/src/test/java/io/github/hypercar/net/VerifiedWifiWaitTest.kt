@@ -10,6 +10,68 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class VerifiedWifiWaitTest {
+    @Test fun verifiedSystemNetworkEndsCallbackWaitEarly() = runTest {
+        val now = { testScheduler.currentTime }
+        val result = VerifiedWifiWait.awaitCallback(60_000, now, { true }, poll = {
+            delay(it)
+            false
+        }, useVerifiedSystemNetwork = { now() >= 4_000 })
+        assertEquals(VerifiedWifiWait.CallbackWait.SYSTEM_NETWORK, result)
+        assertEquals(4_000L, now())
+    }
+
+    @Test fun changedCredentialsWinOverSystemNetworkProbe() = runTest {
+        val now = { testScheduler.currentTime }
+        var current = true
+        val result = VerifiedWifiWait.awaitCallback(60_000, now, { current }, poll = {
+            delay(it)
+            false
+        }, useVerifiedSystemNetwork = { current = false; true })
+        assertEquals(VerifiedWifiWait.CallbackWait.SUPERSEDED, result)
+    }
+
+    @Test fun deliveredCallbackWinsOverSystemProbe() = runTest {
+        val now = { testScheduler.currentTime }
+        val result = VerifiedWifiWait.awaitCallback(60_000, now, { true }, poll = { true },
+            useVerifiedSystemNetwork = { error("callback already delivered") })
+        assertEquals(VerifiedWifiWait.CallbackWait.SIGNAL, result)
+    }
+
+    @Test fun uncertainCheckpointAcceptsLateDeliveryWithinTheSameBudget() = runTest {
+        val now = { testScheduler.currentTime }
+        val result = VerifiedWifiWait.awaitCallback(5_000, now, { true }, poll = {
+            delay(it)
+            now() >= 4_400
+        }, hintCheckMillis = 4_000, keepHint = { false }, lateDeliveryGraceMs = { 600 })
+        assertEquals(VerifiedWifiWait.CallbackWait.SIGNAL, result)
+        assertEquals(4_400L, now())
+    }
+
+    @Test fun lateDeliveryGraceCannotExtendTheJoinDeadline() = runTest {
+        val now = { testScheduler.currentTime }
+        val result = VerifiedWifiWait.awaitCallback(4_200, now, { true }, poll = {
+            delay(it)
+            false
+        }, hintCheckMillis = 4_000, keepHint = { false }, lateDeliveryGraceMs = { 650 })
+        assertEquals(VerifiedWifiWait.CallbackWait.HINT_EXPIRED, result)
+        assertEquals(4_200L, now())
+    }
+
+    @Test fun deliveryRacingThePendingDetachKeepsTheOriginalAddressBudget() = runTest {
+        val state = WifiRequestAssociation<Any, String>()
+        val owner = Any()
+        assertTrue(state.register(owner))
+        val result = VerifiedWifiWait.afterHint(6_000, { testScheduler.currentTime }, { true },
+            associated = { state.network() != null }, detachPending = {
+                assertTrue(state.available(owner, "same network"))
+                state.cancelPending(owner) != null
+            }) {
+            state.network()?.takeIf { testScheduler.currentTime >= 3_400 }
+        }
+        assertEquals("same network", result)
+        assertEquals(3_400L, testScheduler.currentTime)
+    }
+
     @Test fun associatedWifiCanWaitForLateAddressesWithinTheOriginalRequestDeadline() = runTest {
         val budget = VerifiedWifiWait.addressBudget(30_000, associated = true)
         val result = VerifiedWifiWait.await(budget, { testScheduler.currentTime }, { true }) {
@@ -21,6 +83,21 @@ class VerifiedWifiWaitTest {
         assertEquals(2_500L, VerifiedWifiWait.addressBudget(2_500, associated = true))
         assertEquals(3_000L, VerifiedWifiWait.addressBudget(30_000, associated = false))
         assertEquals(0L, VerifiedWifiWait.addressBudget(-1, associated = true))
+    }
+
+    @Test fun retainedAssociationUsesTheOriginalDeadlineAfterHandoff() = runTest {
+        val now = { testScheduler.currentTime }
+        testScheduler.advanceTimeBy(8_000)
+        assertEquals("ready", VerifiedWifiWait.awaitRetained(12_000, now, { true }) { "ready" })
+        assertEquals(8_000L, now())
+        assertEquals("late", VerifiedWifiWait.awaitRetained(12_000, now, { true }) {
+            "late".takeIf { now() >= 11_400 }
+        })
+        assertEquals(11_400L, now())
+        assertNull(VerifiedWifiWait.awaitRetained(12_000, now, { true }) {
+            "too late".takeIf { now() >= 12_200 }
+        })
+        assertEquals(12_000L, now())
     }
 
     @Test fun sameSsidPasswordChangeStopsAnOutstandingRequestBeforeItsSystemTimeout() = runTest {

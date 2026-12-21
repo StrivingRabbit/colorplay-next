@@ -3,14 +3,20 @@ package io.github.hypercar.carui
 import android.content.Context
 import android.os.SystemClock
 import android.view.MotionEvent
+import io.github.hypercar.R
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.spike.IMapCardTouchAdmission
 import io.github.hypercar.spike.SpikeCaster
 import io.github.hypercar.spike.SpikeShell
-import kotlinx.coroutines.CoroutineScope
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -32,12 +38,34 @@ object MapController {
     @Volatile private var imeDiagnostics: MapImeDiagnostics? = null
     private var mapDisplayId = -1
     internal val fullscreenDisplayId: Int get() = if (mapActive) mapDisplayId else -1
-    @Volatile private var fullscreenRequested = false
-    internal val fullscreenInputActive get() = mapActive && fullscreenRequested
+    internal val lastFullscreenFrameAtMs: Long? get() = mapOverlay?.lastFrameAtMs
+    private class PageRequest(val fullscreen: Boolean) {
+        var wasShown = false // Written under transitions.
+    }
+    private val pageRequest = AtomicReference(PageRequest(false))
+    private val fullscreenRequested get() = pageRequest.get().fullscreen
+    internal enum class LockState { NORMAL, LOCKED, RECOVERING, RETRY }
+    private val lockState = MutableStateFlow(LockState.NORMAL)
+    internal val mapLockState = lockState.asStateFlow()
+    internal val mapPausedForLock get() = lockState.value != LockState.NORMAL
+    private val retries = AtomicLong()
+    internal val mapUnlockRetryRequest get() = retries.get()
+    private var nextLockRestoreAt = 0L
+    @Volatile internal var switchingVideoSource = false
+        private set
+    @Volatile private var resettingFullscreenLayout = false
+    internal val fullscreenInputActive get() = mapActive && fullscreenRequested && !mapPausedForLock &&
+        !switchingVideoSource && !resettingFullscreenLayout
 
     private val touchPage = CarTouchPage()
     val mapActive: Boolean get() = touchPage.snapshot().map
     internal fun touchPageStamp() = touchPage.snapshot()
+    internal fun invalidateHomeLayoutTouch() = touchPage.invalidateHomeLayout()
+    internal val screenCycle get() = touchPage.snapshot().screenCycle
+    internal fun advanceScreenCycle(): Long = touchPage.advanceScreenCycle()
+
+    internal fun recoveryTarget(): MapRecoveryTarget? =
+        MapPreview.visibleRecoveryCard()?.let { MapRecoveryTarget(pageRequest.get(), it) }
 
     private var downX = 0
     private var downY = 0
@@ -47,6 +75,8 @@ object MapController {
     private var moved = false
     private var exitGesture = false
     private var suppressedGesture = false
+    private var pressedCall: MapCallPopup? = null
+    private var pressedCallAction: CarCallAction? = null
     private var wakingControl = false
     private var pressedOverlay: MapHomeOverlay? = null
     private var pressedControl: MapControl? = null
@@ -59,7 +89,8 @@ object MapController {
     private var injectedDownAt: Long? = null
     private var injectedDisplay = -1
     private var injectedCancel: CarTouchFrame? = null
-    private var injectedPage: CarTouchPage.Stamp? = null
+    private var injectedAdmission: IMapCardTouchAdmission? = null
+    private var touchAdmission: IMapCardTouchAdmission? = null
 
     suspend fun init(context: Context, home: SpikeCaster) = transitions.withLock {
         appContext = context.applicationContext
@@ -72,92 +103,230 @@ object MapController {
 
     /** 引擎重连后重新上报编码尺寸（触摸目标），否则坐标按旧画布缩放。 */
     fun refreshVideoSize() {
-        if (mapActive) runCatching { io.github.hypercar.core.RustCoreBridge.nativeSetVideoSize(W, H) }
+        if (mapActive && !CarUiCaster.isYadeaSource)
+            runCatching { io.github.hypercar.core.RustCoreBridge.nativeSetVideoSize(W, H) }
     }
 
-    fun requestEnter() {
+    fun requestEnter() = requestEnter(touchPage.snapshot())
+
+    internal fun requestEnter(expectedPage: CarTouchPage.Stamp) {
         val expectedHome = homeCaster ?: return
-        fullscreenRequested = true
+        if (mapPausedForLock || touchPage.snapshot() != expectedPage) return
+        val request = PageRequest(true)
+        if (pageRequest.updateAndGet { if (it.fullscreen) it else request } !== request) return
         scope.launch {
             transitions.withLock {
-                if (fullscreenRequested && !mapActive && homeCaster === expectedHome)
-                    HyperCarRepo.log("CARUI-MAP: ${enter()}")
+                fun current() = pageRequest.get() === request && !mapPausedForLock &&
+                    touchPage.snapshot() == expectedPage && homeCaster === expectedHome
+                if (current() && !mapActive) {
+                    HyperCarRepo.log("CARUI-MAP: ${enter(::current)}")
+                }
+                if (mapActive) request.wasShown = true
+                else pageRequest.compareAndSet(request, PageRequest(false))
             }
         }
     }
 
     fun requestExit() {
         val expectedHome = homeCaster ?: return
-        fullscreenRequested = false
+        val request = PageRequest(false)
+        pageRequest.set(request)
+        finishExitRequest(expectedHome, request)
+    }
+
+    private fun finishExitRequest(expectedHome: SpikeCaster, request: PageRequest) {
         scope.launch {
             transitions.withLock {
-                if (!fullscreenRequested && mapActive && homeCaster === expectedHome)
+                if (pageRequest.get() === request && mapActive && homeCaster === expectedHome)
                     HyperCarRepo.log("CARUI-MAP: ${exit()}")
             }
         }
     }
 
-    private suspend fun enter(): String {
+    internal fun cancelPendingFullscreen(): Boolean {
+        val expectedHome = homeCaster ?: return false
+        val pending = pageRequest.get()
+        if (!pending.fullscreen || (mapActive && !mapPausedForLock)) return false
+        val exit = PageRequest(false)
+        if (!pageRequest.compareAndSet(pending, exit)) return false
+        finishExitRequest(expectedHome, exit)
+        return true
+    }
+
+    internal fun requestMapUnlockRetry() {
+        if (lockState.compareAndSet(LockState.RETRY, LockState.RECOVERING)) retries.incrementAndGet()
+    }
+
+    internal fun updateMapPhoneLock(locked: Boolean, screenCycleChanged: Boolean) {
+        if (locked) {
+            if (!lockState.compareAndSet(LockState.RECOVERING, LockState.LOCKED)) {
+                lockState.compareAndSet(LockState.RETRY, LockState.LOCKED)
+            }
+        } else if (!lockState.compareAndSet(LockState.LOCKED, LockState.RECOVERING) && screenCycleChanged) {
+            lockState.compareAndSet(LockState.RETRY, LockState.RECOVERING)
+        }
+    }
+
+    internal suspend fun recoverMapAfterUnlock(action: MapUnlockRecovery.Action, current: () -> Boolean): Boolean =
+        transitions.withLock {
+            if (!current() || !mapPausedForLock || mapActive || homeCaster == null) return@withLock false
+            if (action == MapUnlockRecovery.Action.OFFER_RETRY) {
+                lockState.value = LockState.RETRY
+                HyperCarRepo.log("CARUI-MAP: 解锁后自动恢复未出帧，保留首页并允许重试")
+            } else {
+                lockState.value = LockState.RECOVERING
+                val result = try {
+                    MapPreview.recoverCardAfterUnlock(action, current)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    HyperCarRepo.log("CARUI-MAP: 地图恢复操作失败 ${error.message}")
+                    false
+                }
+                HyperCarRepo.log("CARUI-MAP: 解锁后恢复地图 action=$action result=$result")
+            }
+            current()
+        }
+
+    internal suspend fun updateLockFallback(blocked: Boolean, current: () -> Boolean, evidenceCurrent: () -> Boolean,
+                                            locked: () -> Boolean, unlocked: () -> Boolean,
+                                            expectedRecovery: MapRecoveryTarget?) =
+        transitions.withLock {
+            if (!current() || !evidenceCurrent() || homeCaster == null || mapPausedForLock == blocked) return@withLock
+            if (blocked) {
+                if (!locked()) return@withLock
+                lockState.value = LockState.LOCKED
+                MapPreview.pauseInstrumentMapForLock(true)
+                nextLockRestoreAt = 0L
+                CarUiCaster.cancelHomeLayoutTouches()
+                CarUiCaster.cancelRetiredHomeTouches()
+                cancelRetiredFullscreenTouch()
+                if (mapActive) try {
+                    exit()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    HyperCarRepo.log("CARUI-MAP: 锁屏切换地图卡片失败 ${error.message}")
+                }
+                HyperCarRepo.log("CARUI-MAP: 锁屏时暂停地图显示和触摸")
+                return@withLock
+            }
+            val now = SystemClock.uptimeMillis()
+            if (!unlocked() || expectedRecovery == null || recoveryTarget() != expectedRecovery ||
+                now < nextLockRestoreAt) return@withLock
+            nextLockRestoreAt = now + 2_000
+            val request = pageRequest.get()
+            fun mayRestoreFullscreen() = current() && unlocked() && pageRequest.get() === request &&
+                CarReceiverUi.state.value.let { !it.limits.blockMapApp && it.route == null }
+            if (request.wasShown && !mapActive && mayRestoreFullscreen()) {
+                HyperCarRepo.log("CARUI-MAP: 解锁后恢复全屏 ${enter { mayRestoreFullscreen() && recoveryTarget() == expectedRecovery }}")
+                if (!mapActive && mayRestoreFullscreen()) pageRequest.compareAndSet(request, PageRequest(false))
+            }
+            if (!current()) return@withLock
+            if (mapActive && !mayRestoreFullscreen()) exit()
+            if (!unlocked()) return@withLock
+            if (!mapActive && !MapPreview.restoreCardAfterUnlock {
+                    current() && unlocked() && recoveryTarget() == expectedRecovery
+                }) return@withLock
+            if (!current() || !unlocked() || (!mapActive && recoveryTarget() != expectedRecovery)) return@withLock
+            CarUiCaster.cancelHomeLayoutTouches()
+            lockState.value = LockState.NORMAL
+            MapPreview.pauseInstrumentMapForLock(false)
+            HyperCarRepo.log("CARUI-MAP: 解锁后地图窗口和帧已恢复")
+        }
+
+    private suspend fun enter(current: () -> Boolean): String {
         if (mapActive) return "already active"
         val ctx = appContext ?: return "未初始化"
         val home = homeCaster ?: return "home caster 不在"
-        val provider = MapApps.selected(ctx) ?: return "请在手机安装高德地图或百度地图"
+        val provider = MapApps.selected(ctx) ?: return ctx.getString(R.string.car_map_install)
 
-        val c = SpikeCaster(width = W, height = H, fps = CarUiCaster.plan.fps, bitrate = CarUiCaster.plan.bitrate, tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited)
+        val c = SpikeCaster(width = W, height = H, fps = CarUiCaster.plan.fps, bitrate = CarUiCaster.plan.bitrate, tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited,
+            independentOutput = if (CarUiCaster.isYadeaSource) CarUiCaster::offerYadeaVideo else null,
+            encoderMode = home.encoderMode)
         mapCaster = c
         c.setPushing(false)
+        switchingVideoSource = true
         try {
             c.startEncoder()
             val surface = c.encoderSurface ?: error("地图编码器没有 InputSurface")
-            val overlay = MapHomeOverlay(c, surface, W, H) { error ->
+            val overlay = MapHomeOverlay(ctx, c, surface, W, H) { error ->
                 HyperCarRepo.log("CARUI-MAP: 地图画面合成失败 ${error.message}")
                 scope.launch { transitions.withLock { if (mapCaster === c && mapActive) exit() } }
             }
             mapOverlay = overlay
-            val id = MapPreview.showFullscreen(overlay.inputSurface, W, H)
+            val id = MapPreview.showFullscreen(overlay.inputSurface, W, H, canStart = current)
             mapDisplayId = id
-            delay(350)
-            home.setPushing(false)
-            home.setSuspended(true)
-            c.setPushing(true)
-            c.requestSyncFrame()
             pressedControl = null
             wakingControl = false
             pressedOverlay = null
             overlay.attach(MapPreview.supportsLayoutReset(id))
+            val ready = awaitProjectionFirstFrame(current,
+                drawn = { overlay.lastFrameAtMs != null },
+                encoded = { c.encodedFrameCount > 0 })
+            if (!current()) {
+                cleanupFailed("全屏切换已被新的页面请求或锁屏状态取代")
+                return "继续显示首页"
+            }
+            if (!ready) {
+                cleanupFailed("未等到全屏地图的编码首帧")
+                return "继续显示地图卡片"
+            }
             if (provider == MapProvider.AMAP) imeDiagnostics = MapImeDiagnostics(id)
+            home.setPushing(false)
+            home.setSuspended(true)
+            CarUiCaster.yadeaVideoPageChanged()
+            c.setPushing(true)
+            c.requestSyncFrame()
             touchPage.showMap(true)
-            return "ok display=$id（保留${provider.label}任务）"
+            CarUiCaster.cancelRetiredHomeTouches()
+            return "ok display=$id（保留${ctx.getString(provider.labelRes)}任务）"
+        } catch (cancelled: CancellationException) {
+            // The owning lifecycle releases the surfaces if the session was cancelled mid-restore.
+            throw cancelled
         } catch (e: Exception) {
             cleanupFailed("全屏切换失败: ${e.message}")
             return "切换失败: ${e.message}"
+        } finally {
+            switchingVideoSource = false
         }
     }
 
     private suspend fun exit(): String {
         if (!mapActive) return "not active"
-        stopImeDiagnostics()
-        // Attach the card surface before releasing the encoder surface, without restarting the app.
-        touchPage.showMap(false)
-        finishFullscreenTouch()
-        MapPreview.resumePreview()
+        switchingVideoSource = true
+        try {
+            stopImeDiagnostics()
+            finishFullscreenTouch()
+            // Resume the home stream before the map surface is moved or its layout command can block.
+            resumeHomeVideo()
+            touchPage.showMap(false)
+            CarUiCaster.cancelRetiredHomeTouches()
+            try {
+                MapPreview.resumePreview()
+            } finally {
+                mapOverlay?.close()
+                mapOverlay = null
+                runCatching { mapCaster?.stop() }
+                mapCaster = null
+            }
+        } finally {
+            switchingVideoSource = false
+        }
+        return "ok（导航继续显示在首页卡片）"
+    }
+
+    private fun resumeHomeVideo() {
         mapDisplayId = -1
         mapCaster?.setPushing(false)
+        if (mapActive) CarUiCaster.yadeaVideoPageChanged()
         homeCaster?.setSuspended(false)
         homeCaster?.setPushing(true)
         homeCaster?.requestSyncFrame()
         // 回首页后触摸目标必须切回 D1 画布；否则地图尺寸残留会让音乐卡点不中。
-        runCatching {
-            io.github.hypercar.core.RustCoreBridge.nativeSetVideoSize(
-                CarUiCaster.plan.width,
-                CarUiCaster.plan.height,
-            )
+        if (!CarUiCaster.isYadeaSource) runCatching {
+            io.github.hypercar.core.RustCoreBridge.nativeSetVideoSize(CarUiCaster.plan.width, CarUiCaster.plan.height)
         }
-        mapOverlay?.close()
-        mapOverlay = null
-        runCatching { mapCaster?.stop() }
-        mapCaster = null
-        return "ok（导航继续显示在首页卡片）"
     }
 
     private suspend fun cleanupFailed(reason: String) {
@@ -165,33 +334,38 @@ object MapController {
         HyperCarRepo.log("CARUI-MAP: $reason")
         touchPage.showMap(false)
         finishFullscreenTouch()
-        MapPreview.resumePreview()
-        mapDisplayId = -1
-        mapOverlay?.close()
-        mapOverlay = null
-        runCatching { mapCaster?.stop() }
-        mapCaster = null
-        homeCaster?.setSuspended(false)
-        homeCaster?.setPushing(true)
+        resumeHomeVideo()
+        try {
+            MapPreview.resumePreview()
+        } finally {
+            mapOverlay?.close()
+            mapOverlay = null
+            runCatching { mapCaster?.stop() }
+            mapCaster = null
+        }
     }
 
     fun requestKeyFrame() {
         mapCaster?.requestSyncFrame()
     }
 
+    internal fun clearReceiverFocus() { mapOverlay?.clearFocus() }
+
     internal fun transferFocus(request: ReceiverFocus): Boolean = mapOverlay?.giveFocus(request) == true
 
     internal fun cancelMapGesture() {
-        MapPreview.cancelCardGesture()
-        cancelFullscreenTouch()
+        CarUiCaster.cancelRetiredHomeTouches()
+        cancelRetiredFullscreenTouch()
     }
 
-    internal fun cancelFullscreenTouch(page: CarTouchPage.Stamp? = null) = touchExecutor.execute {
-        if (page == null || injectedPage == page) cancelInjectedTouch()
+    internal fun cancelRetiredFullscreenTouch() = touchExecutor.execute {
+        if (injectedAdmission?.isCurrent() == false) cancelInjectedTouch()
     }
 
     private fun cancelInjectedTouch() {
-        injectedDownAt?.let { inject(injectedDisplay, MotionEvent.ACTION_CANCEL, 0, 0, it, injectedCancel) }
+        val downTime = injectedDownAt ?: return
+        val admission = injectedAdmission ?: return
+        inject(injectedDisplay, MotionEvent.ACTION_CANCEL, 0, 0, downTime, injectedCancel, admission)
     }
 
     private suspend fun finishFullscreenTouch() {
@@ -204,19 +378,46 @@ object MapController {
 
     internal fun overlayKey(key: CarConsoleKey): Boolean {
         val caster = mapCaster ?: return false
-        return mapOverlay?.key(key) { control -> requestControl(caster, control) } == true
+        val overlay = mapOverlay ?: return false
+        val page = touchPage.snapshot()
+        return overlay.callKey(key) { call, action ->
+            dispatchCall(overlay, page, call, action) { true }
+        } || overlay.key(key) { control -> requestControl(caster, control, page) }
     }
 
-    private fun requestControl(caster: SpikeCaster, action: MapControl) {
+    private fun dispatchCall(
+        overlay: MapHomeOverlay, page: CarTouchPage.Stamp, call: CarCallPopup, action: CarCallAction,
+        grantCurrent: () -> Boolean,
+    ) {
+        val context = appContext ?: return
+        call.dispatch(context, action) {
+            fullscreenInputActive && touchPage.snapshot() == page && mapOverlay === overlay &&
+                CarReceiverUi.state.value.screenOwned != false && grantCurrent()
+        }
+    }
+
+    private fun requestControl(caster: SpikeCaster, action: MapControl, page: CarTouchPage.Stamp) {
+        fun current() = fullscreenInputActive && mapCaster === caster && touchPage.snapshot() == page
+        if (action == MapControl.HOME) {
+            if (current()) requestExit()
+            return
+        }
         scope.launch {
             transitions.withLock {
-                if (!mapActive || mapCaster !== caster) return@withLock
-                if (action == MapControl.HOME) {
-                    HyperCarRepo.log("CARUI-MAP: ${exit()}")
-                } else {
-                    val result = MapPreview.resetFullscreenLayout(mapDisplayId)
-                    caster.requestSyncFrame()
+                if (!current()) return@withLock
+                val requested = pageRequest.get()
+                resettingFullscreenLayout = true
+                try {
+                    val resetPage = touchPage.invalidateFullscreenLayout(page) ?: return@withLock
+                    CarUiCaster.cancelRetiredHomeTouches()
+                    finishFullscreenTouch()
+                    fun sameOutput() = mapCaster === caster && pageRequest.get() === requested && mapActive && fullscreenRequested
+                    fun canStart() = sameOutput() && touchPage.snapshot() == resetPage && !mapPausedForLock
+                    val result = MapPreview.resetFullscreenLayout(mapDisplayId, ::canStart, ::sameOutput)
+                    if (canStart()) caster.requestSyncFrame()
                     HyperCarRepo.log("CARUI-MAP: 界面复位 display=$mapDisplayId canvas=${W}x$H $result")
+                } finally {
+                    resettingFullscreenLayout = false
                 }
             }
         }
@@ -227,7 +428,8 @@ object MapController {
      * 顶部下滑退出；右侧工具栏的手势由本层消费，避免同时点到地图。
      */
     internal fun onTouch(frame: CarTouchFrame, page: CarTouchPage.Stamp, grantCurrent: () -> Boolean): Boolean {
-        if (!page.map || touchPage.snapshot() != page) return false
+        if (!page.map || touchPage.snapshot() != page ||
+            (frame.masked != MotionEvent.ACTION_CANCEL && !fullscreenInputActive)) return false
         val caster = mapCaster ?: return true
         val dId = mapDisplayId
         if (dId <= 0) return true
@@ -235,13 +437,42 @@ object MapController {
         val x = frame.x
         val y = frame.y
         val masked = frame.masked
-        fun enqueue(injectEvent: () -> Unit) = touchExecutor.execute {
-            touchPage.dispatch(page) {
-                if (grantCurrent()) injectEvent()
-                else if (injectedPage == page) cancelInjectedTouch()
+        if (masked == MotionEvent.ACTION_DOWN) {
+            val request = pageRequest.get()
+            touchAdmission = object : IMapCardTouchAdmission.Stub() {
+                override fun isCurrent(): Boolean = fullscreenInputActive && touchPage.snapshot() == page &&
+                pageRequest.get() === request && !receiverBlocksMap() && grantCurrent()
             }
         }
-        if (masked == MotionEvent.ACTION_DOWN) suppressedGesture = false
+        val admission = touchAdmission ?: return true
+        fun enqueue(injectEvent: () -> Unit) = touchExecutor.execute {
+            touchPage.dispatch(page) {
+                if (admission.isCurrent()) injectEvent()
+                else if (injectedAdmission === admission) cancelInjectedTouch()
+            }
+        }
+        if (masked == MotionEvent.ACTION_DOWN) {
+            suppressedGesture = false
+            pressedCall = mapOverlay?.shownCall?.takeIf { it.contains(x, y) }
+            pressedCallAction = pressedCall?.actionAt(x, y)
+        }
+        pressedCall?.let { popup ->
+            when (masked) {
+                MotionEvent.ACTION_MOVE -> if (popup.actionAt(x, y) != pressedCallAction) pressedCallAction = null
+                MotionEvent.ACTION_POINTER_DOWN -> pressedCallAction = null
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val pressed = pressedCallAction
+                    pressedCall = null
+                    pressedCallAction = null
+                    val overlay = mapOverlay
+                    if (masked == MotionEvent.ACTION_UP && overlay != null && overlay.shownCall == popup &&
+                        pressed != null && popup.actionAt(x, y) == pressed) {
+                        dispatchCall(overlay, page, popup.call, pressed, grantCurrent)
+                    }
+                }
+            }
+            return true
+        }
         if (suppressedGesture) {
             if (masked == MotionEvent.ACTION_UP || masked == MotionEvent.ACTION_CANCEL) suppressedGesture = false
             return true
@@ -266,7 +497,7 @@ object MapController {
                 if (wakingControl || pressedControl != null) return true
                 if (!exitGesture) {
                     val dt = downAt
-                    enqueue { inject(dId, action, x, y, dt, frame, page) }
+                    enqueue { inject(dId, action, x, y, dt, frame, admission) }
                 }
             }
             2 -> {
@@ -291,7 +522,7 @@ object MapController {
                 if (now - lastMoveInjectAt >= 8L) {
                     lastMoveInjectAt = now
                     val dt = downAt
-                    enqueue { inject(dId, action, x, y, dt, frame, page) }
+                    enqueue { inject(dId, action, x, y, dt, frame, admission) }
                 }
             }
             MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
@@ -307,7 +538,7 @@ object MapController {
                     return true
                 }
                 val dt = downAt
-                enqueue { inject(dId, action, x, y, dt, frame, page) }
+                enqueue { inject(dId, action, x, y, dt, frame, admission) }
             }
             1 -> {
                 mapOverlay?.peek()
@@ -323,7 +554,7 @@ object MapController {
                     if (moved || kotlin.math.abs(x - downX) > 10 || kotlin.math.abs(y - downY) > 10) {
                         overlay?.move(x - downX, y - downY, save = true)
                     } else if (overlay?.input?.visible(caster, x, y) == control) {
-                        requestControl(caster, control)
+                        requestControl(caster, control, page)
                     }
                     return true
                 }
@@ -337,8 +568,8 @@ object MapController {
                     } else {
                         val dt = downAt
                         enqueue {
-                            inject(dId, 0, x, y, dt, page = page)
-                            inject(dId, 1, x, y, dt, page = page)
+                            inject(dId, 0, x, y, dt, admission = admission)
+                            inject(dId, 1, x, y, dt, admission = admission)
                             tapDiagnostics?.tap()
                         }
                     }
@@ -346,7 +577,7 @@ object MapController {
                 }
                 val dt = downAt
                 enqueue {
-                    inject(dId, action, x, y, dt, frame, page)
+                    inject(dId, action, x, y, dt, frame, admission)
                     tapDiagnostics?.tap()
                 }
             }
@@ -363,35 +594,39 @@ object MapController {
                 moved = false
                 val dt = downAt
                 touchExecutor.execute {
-                    if (injectedPage == page) inject(dId, action, x, y, dt, frame, page)
+                    if (injectedAdmission === admission) inject(dId, action, x, y, dt, frame, admission)
                 }
             }
         }
         return true
     }
 
+    private fun receiverBlocksMap(): Boolean =
+        !CarUiCaster.isYadeaSource && CarReceiverUi.state.value.limits.blockMapApp
+
     private fun inject(displayId: Int, action: Int, x: Int, y: Int, downTimeMs: Long,
-                       frame: CarTouchFrame? = null, page: CarTouchPage.Stamp? = null) {
+                       frame: CarTouchFrame? = null, admission: IMapCardTouchAdmission) {
         val masked = action and MotionEvent.ACTION_MASK
-        if (CarReceiverUi.state.value.limits.blockMapApp && masked != MotionEvent.ACTION_CANCEL) return
-        if (masked != MotionEvent.ACTION_DOWN && (injectedDisplay != displayId || injectedDownAt != downTimeMs)) return
-        val result = if (frame == null) {
-            SpikeShell.motion(displayId, action, x, y, downTimeMs)
-        } else {
-            val event = frame.obtain(downTimeMs, SystemClock.uptimeMillis())
-            try { SpikeShell.touchEvent(displayId, event) } finally { event.recycle() }
-        }
+        if ((receiverBlocksMap() || mapPausedForLock) && masked != MotionEvent.ACTION_CANCEL) return
+        if (masked == MotionEvent.ACTION_DOWN) {
+            if (!admission.isCurrent()) return
+            cancelInjectedTouch()
+        } else if (injectedAdmission !== admission || injectedDisplay != displayId || injectedDownAt != downTimeMs) return
+        val now = SystemClock.uptimeMillis()
+        val event = frame?.obtain(downTimeMs, now) ?: MotionEvent.obtain(downTimeMs, now, action, x.toFloat(), y.toFloat(), 0)
+        val result = try { SpikeShell.touchMapCard(displayId, event, admission) } finally { event.recycle() }
         if (masked == MotionEvent.ACTION_DOWN && result.startsWith("OK")) {
             injectedDisplay = displayId
             injectedDownAt = downTimeMs
-            injectedPage = page
-        } else if (masked == MotionEvent.ACTION_UP || masked == MotionEvent.ACTION_CANCEL) {
+            injectedAdmission = admission
+        } else if ((masked == MotionEvent.ACTION_UP && result.startsWith("OK")) || masked == MotionEvent.ACTION_CANCEL) {
             injectedDownAt = null
-            injectedPage = null
+            injectedAdmission = null
         }
         if (result.startsWith("OK")) injectedCancel = frame?.cancelAfter()
         if (injectedDownAt == null) injectedCancel = null
         if (!result.startsWith("OK")) {
+            if (masked != MotionEvent.ACTION_CANCEL && injectedAdmission === admission) cancelInjectedTouch()
             if (touchLogs++ < 12) {
                 HyperCarRepo.log("CARUI-MAP: motion($action $x,$y) display=$displayId 失败: $result")
             }
@@ -402,7 +637,7 @@ object MapController {
 
     /** Stop projection only; retain the map display, task, route and native camera. */
     suspend fun stop() = transitions.withLock {
-        fullscreenRequested = false
+        pageRequest.set(PageRequest(false))
         touchPage.showMap(false)
         finishFullscreenTouch()
         stopImeDiagnostics()
@@ -418,6 +653,9 @@ object MapController {
         homeCaster?.setPushing(false)
         appContext = null
         homeCaster = null
+        lockState.value = LockState.NORMAL
+        MapPreview.pauseInstrumentMapForLock(false)
+        nextLockRestoreAt = 0L
     }
 
     private fun stopImeDiagnostics() {

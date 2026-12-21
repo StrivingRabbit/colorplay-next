@@ -1,6 +1,9 @@
 ﻿@file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
 package io.github.hypercar.ui
 
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
@@ -66,18 +69,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.hypercar.R
 import io.github.hypercar.bluetooth.DISCOVERABLE_WINDOW_SECONDS
+import io.github.hypercar.bluetooth.ReconnectDiscoverability
 import io.github.hypercar.bluetooth.SystemDiscoverabilityPrompt
 import io.github.hypercar.bluetooth.SystemDiscoverabilityRequest
 import io.github.hypercar.core.LinkState
+import io.github.hypercar.headunit.HeadUnitProfiles
+import io.github.hypercar.headunit.displayText
 import io.github.hypercar.core.SessionSnapshot
 import io.github.hypercar.perm.AppPermissions
 import io.github.hypercar.perm.PermGroup
@@ -85,6 +92,8 @@ import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.StartupRequirements
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
+import io.github.hypercar.settings.ProjectionTarget
+import io.github.hypercar.yadea.YadeaProjectionService
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -110,6 +119,17 @@ import io.github.hypercar.ui.theme.TextSecondary
 
 /** 单 Activity：底部三 Tab（主页 / 设置 / 诊断），state-based 切换，无需 navigation-compose。 */
 class MainActivity : ComponentActivity() {
+    internal companion object {
+        const val ACTION_SHOW_PROJECTION = "io.github.hypercar.SHOW_PROJECTION"
+    }
+
+    private val projectionHomeRequest = mutableIntStateOf(0)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == ACTION_SHOW_PROJECTION) projectionHomeRequest.intValue++
+    }
+
     private enum class DiscoverabilityPhase { PERMISSION, READY, DIALOG }
     private class DiscoverabilityRequest(val stillWaiting: () -> Boolean, val state: SystemDiscoverabilityRequest) {
         var phase = DiscoverabilityPhase.PERMISSION
@@ -155,6 +175,7 @@ class MainActivity : ComponentActivity() {
         runCatching {
             discoverabilityLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
                 .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, DISCOVERABLE_WINDOW_SECONDS))
+            request.state.notePromptLaunched()
         }.onFailure {
             HyperCarRepo.log("BT-DISCOVERY: 系统可发现确认无法启动：${it.javaClass.simpleName}")
             finishDiscoverability(request, null)
@@ -170,7 +191,10 @@ class MainActivity : ComponentActivity() {
             if (checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED) {
                 launchDiscoverability(request)
             } else {
-                runCatching { advertisePermissionLauncher.launch(Manifest.permission.BLUETOOTH_ADVERTISE) }
+                runCatching {
+                    advertisePermissionLauncher.launch(Manifest.permission.BLUETOOTH_ADVERTISE)
+                    request.state.notePromptLaunched()
+                }
                     .onFailure { finishDiscoverability(request, null) }
             }
         }
@@ -187,6 +211,7 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent.action == ACTION_SHOW_PROJECTION && savedInstanceState == null) projectionHomeRequest.intValue++
         // ActivityResultRegistry restores the in-flight result with these same launchers.
         pendingDiscoverability = lastCustomNonConfigurationInstance as? DiscoverabilityRequest
         pendingDiscoverability?.takeIf { it.phase == DiscoverabilityPhase.READY }?.let(::launchDiscoverabilityWhenResumed)
@@ -217,25 +242,54 @@ class MainActivity : ComponentActivity() {
                         isAppearanceLightNavigationBars = !dark
                     }
                 }
-                MainContent(onStart = { HyperCarRepo.connect(applicationContext, systemPrompt) })
+                MainContent(
+                    projectionHomeRequest = projectionHomeRequest.intValue,
+                    onStart = { HyperCarRepo.connect(applicationContext, systemPrompt) },
+                    systemPrompt = systemPrompt,
+                )
             }
         }
     }
 }
 
-private enum class AppTab(val title: String, val icon: ImageVector) {
-    Home("主页", Icons.Rounded.Home),
-    Settings("设置", Icons.Rounded.Settings),
-    Diagnostics("诊断", Icons.Rounded.BugReport),
-    About("关于", Icons.Rounded.Info),
+private enum class AppTab(@androidx.annotation.StringRes val title: Int, val icon: ImageVector) {
+    Home(R.string.phone_home, Icons.Rounded.Home),
+    Settings(R.string.phone_settings, Icons.Rounded.Settings),
+    Diagnostics(R.string.phone_diagnostics, Icons.Rounded.BugReport),
+    About(R.string.phone_about, Icons.Rounded.Info),
 }
 
 @Composable
-private fun MainContent(onStart: () -> Unit) {
-    val snapshot by HyperCarRepo.snapshots.collectAsStateWithLifecycle()
-    val visibleConnectionAttempt = snapshot.connectionAttemptId
+private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemPrompt: SystemDiscoverabilityPrompt) {
     val context = LocalContext.current
+    LocalConfiguration.current // The activity handles locale changes without recreation.
+    val session by HyperCarRepo.snapshots.collectAsStateWithLifecycle()
+    val connected = session.link as? LinkState.Connected
+    val profileId = connected?.fallbackProfileId
+    val nameProfile = remember(profileId, SettingsRevision.value) {
+        if (profileId == null) null else HeadUnitProfiles.selection().let {
+            (it.profile ?: it.lockedProfile)?.takeIf { profile -> profile.id == profileId }
+        }
+    }
+    val snapshot = if (connected != null && nameProfile != null) {
+        session.copy(link = connected.copy(carName = nameProfile.displayText(context).label))
+    } else session
+    val discoveryOffer by ReconnectDiscoverability.bmwInvitationOffer.collectAsStateWithLifecycle()
+    val dashboardState by YadeaProjectionService.sessionState.collectAsStateWithLifecycle()
+    val yadea = when (val link = dashboardState.link) {
+        is LinkState.Connected -> dashboardState.copy(link = link.copy(carName = stringResource(R.string.status_yadea)))
+        else -> dashboardState
+    }
+    val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }
+    val showingYadea = target == ProjectionTarget.Yadea || yadea.active
+    val currentLink = if (showingYadea) yadea.link else snapshot.link
+    val projectionBusy = currentLink is LinkState.Connected || currentLink is LinkState.Negotiating ||
+        currentLink is LinkState.Stopping
+    val visibleConnectionAttempt = snapshot.connectionAttemptId
     var tabIndex by rememberSaveable { mutableIntStateOf(0) }
+    LaunchedEffect(projectionHomeRequest) {
+        if (projectionHomeRequest > 0) tabIndex = AppTab.Home.ordinal
+    }
     val tabs = AppTab.entries
     val current = tabs[tabIndex.coerceIn(tabs.indices)]
 
@@ -283,18 +337,17 @@ private fun MainContent(onStart: () -> Unit) {
         HyperCarRepo.onDegradedPermissionResult()
     }
 
-    // 首启自动申请一次必需权限（只一次）：HyperOS 对侧载应用默认拒绝通知等，
+    // 首启自动申请一次权限：HyperOS 对侧载应用默认拒绝通知等，
     // 不主动申请用户根本不知道要授权。必须等 Activity 真正 RESUMED 再弹，
     // 否则系统会直接丢弃请求。
     LaunchedEffect(resumedOnce) {
         if (!resumedOnce || AppPermissions.wasPrompted(context)) return@LaunchedEffect
         AppPermissions.markPrompted(context)
-        val all = AppPermissions.missingRequired(context)
-            .flatMap { AppPermissions.perms(it).toList() }
-            .distinct()
+        val all = AppPermissions.missingForPermissionSetup(context,
+            !showingYadea && SettingsStore.carSourceSelected && SettingsStore.carSource == "car_ui")
         if (all.isEmpty()) return@LaunchedEffect
         delay(300)
-        permissionLauncher.launch(all.toTypedArray())
+        permissionLauncher.launch(all)
     }
 
     fun requestGroup(group: PermGroup) {
@@ -302,12 +355,13 @@ private fun MainContent(onStart: () -> Unit) {
         if (perms.isNotEmpty()) permissionLauncher.launch(perms)
     }
 
-    // ---- 自动更新：启动时按 6 小时节流检查一次；有新版弹一次（可"稍后"）----
+    // ---- 自动更新：每次打开主界面检查一次；重组不重复请求，有新版可选择"稍后"。----
     val updateState by UpdateCenter.state.collectAsStateWithLifecycle()
     var updateDialogClosed by remember((updateState as? UpdateUiState.Available)?.info?.tag) { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        // SharedPreferences may still be loading from disk at cold start; never wait on main.
-        if (withContext(Dispatchers.IO) { UpdateCenter.shouldAutoCheck(context) }) UpdateCenter.check(context)
+        // Do not throttle new openings by the previous process's last-check timestamp.
+        // The effect survives recomposition; UpdateCenter rejects concurrent automatic checks.
+        UpdateCenter.checkOnOpen(context)
     }
     val newRelease = (updateState as? UpdateUiState.Available)?.info
     if (newRelease != null && !updateDialogClosed &&
@@ -318,14 +372,14 @@ private fun MainContent(onStart: () -> Unit) {
             containerColor = SurfaceInset,
             title = {
                 Text(
-                    text = "发现新版本 ${newRelease.version}",
+                    text = stringResource(R.string.phone_new_version_available, newRelease.version),
                     color = TextPrimary,
                 )
             },
             text = {
                 Text(
                     text = buildString {
-                        append("当前版本 ${UpdateCenter.currentVersion}。")
+                        append(stringResource(R.string.phone_installed_version, UpdateCenter.currentVersion))
                         if (newRelease.notes.isNotBlank()) {
                             append("\n\n")
                             append(newRelease.notes.take(600))
@@ -345,13 +399,13 @@ private fun MainContent(onStart: () -> Unit) {
                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                         )
                     }
-                }) { Text("去下载", color = ElectricCyan) }
+                }) { Text(stringResource(R.string.phone_download), color = ElectricCyan) }
             },
             dismissButton = {
                 TextButton(onClick = {
                     updateDialogClosed = true
                     UpdateCenter.dismiss(context, newRelease.tag)
-                }) { Text("稍后", color = TextSecondary) }
+                }) { Text(stringResource(R.string.phone_later), color = TextSecondary) }
             },
         )
     }
@@ -387,11 +441,15 @@ private fun MainContent(onStart: () -> Unit) {
                 label = "tab-crossfade",
             ) { tab ->
                 when (tab) {
-                    AppTab.Home -> HomeScreen(
+                    AppTab.Home -> if (showingYadea) {
+                        io.github.hypercar.ui.screens.YadeaHomeScreen(startup, yadea)
+                    } else HomeScreen(
                         startup = startup,
                         onRefreshSetup = { permVersion++ },
                         snapshot = snapshot,
                         onStart = onStart,
+                        onMakeDiscoverable = discoveryOffer?.takeIf { it.attempt == visibleConnectionAttempt }
+                            ?.let { offer -> { offer.choose(systemPrompt) } },
                         onStop = { HyperCarRepo.disconnect(visibleConnectionAttempt) },
                         onToggleAutoConnect = { HyperCarRepo.setAutoConnect(context, it) },
                         onRequestDegradedPermission = {
@@ -401,10 +459,8 @@ private fun MainContent(onStart: () -> Unit) {
                         locationServiceOn = locationServiceOn,
                         onRequestPermission = { requestGroup(it) },
                         onRequestAllPermissions = {
-                            val all = AppPermissions.missingRequired(context)
-                                .flatMap { AppPermissions.perms(it).toList() }
-                                .distinct()
-                            if (all.isNotEmpty()) permissionLauncher.launch(all.toTypedArray())
+                            val all = AppPermissions.missingForPermissionSetup(context, startup.source == "car_ui")
+                            if (all.isNotEmpty()) permissionLauncher.launch(all)
                         },
                         onOpenOverlay = { AppPermissions.openOverlaySettings(context) },
                         onBatteryOptimization = {
@@ -421,8 +477,8 @@ private fun MainContent(onStart: () -> Unit) {
                     AppTab.Settings -> SettingsScreen(
                             startup = startup,
                             onRefreshSetup = { permVersion++ },
-                            linkConnected = snapshot.link is io.github.hypercar.core.LinkState.Connected ||
-                                snapshot.link is io.github.hypercar.core.LinkState.Negotiating,)
+                            linkConnected = projectionBusy,
+                    )
 
                     AppTab.Diagnostics -> DiagnosticsScreen(
                         logs = snapshot.recentLogs,
@@ -442,7 +498,7 @@ private fun MainContent(onStart: () -> Unit) {
         CompositionLocalProvider(LocalLiquidBackdrop provides contentBackdrop) {
         io.github.hypercar.ui.components.GlassStatusStrip(snapshot.link, Modifier.align(Alignment.TopCenter))
         io.github.hypercar.ui.components.LiquidBottomTabs(
-            items = tabs.map { io.github.hypercar.ui.components.LiquidTabItem(it.title, it.icon) },
+            items = tabs.map { io.github.hypercar.ui.components.LiquidTabItem(stringResource(it.title), it.icon) },
             selectedIndex = tabIndex,
             onSelected = { tabIndex = it },
             backdrop = contentBackdrop,

@@ -1,4 +1,4 @@
-﻿//! AirPlay RTSP 控制通道（加密帧 + CSeq 异步派发）。
+//! AirPlay RTSP 控制通道（加密帧 + CSeq 异步派发）。
 //!
 //! 协议依据（docs/PROTOCOL-NOTES.md §9c/§9f 与 cardeck 实测）：
 //!  - 控制通道密文帧 = [2B LE 长度][密文][16B Poly1305 tag]，AAD = 前 2 字节，
@@ -11,6 +11,7 @@
 //!    不应答 → 车机塞 3 条就断通道（§9c「触摸无报文（三）」）。
 
 use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -21,6 +22,8 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::crypto::{chacha_open, chacha_seal, nonce64};
+
+mod idc23_trace;
 
 /// 1440 MTU - 2B AAD - 16B tag（catplay AIRPLAY_CIPHER_MTU_MAX 同口径）。
 pub const CIPHER_MAX_PAYLOAD: usize = 1422;
@@ -48,23 +51,35 @@ impl ControlCipher {
     }
 
     /// 明文 → 密文帧序列（按 1422B 分片，每片独立封帧）。
+    #[cfg(test)]
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Vec<u8> {
+        let (wire, counter) = self.preview_encrypt(plaintext);
+        self.commit_encrypt(counter);
+        wire
+    }
+
+    pub(crate) fn preview_encrypt(&self, plaintext: &[u8]) -> (Vec<u8>, u64) {
         let mut out = Vec::with_capacity(plaintext.len() + 32);
         let mut offset = 0usize;
+        let mut counter = self.write_counter;
         loop {
             let end = (offset + CIPHER_MAX_PAYLOAD).min(plaintext.len());
             let chunk = &plaintext[offset..end];
             let header = [(chunk.len() & 0xFF) as u8, ((chunk.len() >> 8) & 0xFF) as u8];
-            let sealed = chacha_seal(&self.write_key, &nonce64(self.write_counter), chunk, &header);
+            let sealed = chacha_seal(&self.write_key, &nonce64(counter), chunk, &header);
             out.extend_from_slice(&header);
             out.extend_from_slice(&sealed);
-            self.write_counter = self.write_counter.wrapping_add(1);
+            counter = counter.wrapping_add(1);
             if end >= plaintext.len() {
                 break;
             }
             offset = end;
         }
-        out
+        (out, counter)
+    }
+
+    pub(crate) fn commit_encrypt(&mut self, counter: u64) {
+        self.write_counter = counter;
     }
 
     /// 从 buffer 里解出所有完整密文帧的明文拼接；返回 (明文, 已消费字节数)。
@@ -92,6 +107,12 @@ impl ControlCipher {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReceiverAudioReturn {
+    pub epoch: u64,
+    pub requires_claim: bool,
+}
+
 /// 一条已解析的 RTSP 消息（请求或应答）。
 #[derive(Debug, Clone)]
 pub struct RtspMessage {
@@ -99,6 +120,8 @@ pub struct RtspMessage {
     pub received_at: std::time::Instant,
     /// Local screen grant observed when the event reader accepted a HID report.
     pub(crate) hid_screen_grant: Option<u64>,
+    /// Local recovery token, delivered only after the release response is written.
+    pub(crate) main_audio_return: Option<ReceiverAudioReturn>,
     /// 应答："RTSP/1.0 200 OK"；请求："POST /command RTSP/1.0"。
     pub first_line: String,
     pub headers: HashMap<String, String>,
@@ -140,6 +163,8 @@ impl RtspMessage {
 // Bounds apply to each message, not to a batch of pipelined messages.
 const MAX_RTSP_HEADER: usize = 64 * 1024;
 const MAX_RTSP_BODY: usize = 16 * 1024 * 1024;
+const INBOUND_ACK_QUEUE: usize = 64;
+const INBOUND_ACK_BACKLOG_WAIT: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 pub fn parse_rtsp_messages(buf: &mut Vec<u8>) -> Result<Vec<RtspMessage>, String> {
@@ -187,6 +212,7 @@ fn parse_rtsp_messages_with<T>(buf: &mut Vec<u8>, mut collect: impl FnMut(RtspMe
         let message = RtspMessage {
             received_at: std::time::Instant::now(),
             hid_screen_grant: None,
+            main_audio_return: None,
             first_line,
             headers,
             body,
@@ -211,7 +237,10 @@ fn find_head_separator(buf: &[u8]) -> Option<usize> {
 /// - 入向请求（车机发来的 POST /command 等）：及时应答，非法 `/command` 回 400、未知命令回 501，
 ///   `/command` 的 body 经 [RtspChannel::inbound] 交给上层分发。
 pub struct RtspChannel {
-    pub(crate) cluster_display: std::sync::OnceLock<crate::cluster_screen::Display>,
+    pub(crate) focus_transfer: std::sync::OnceLock<crate::receiver_ui::FocusSession>,
+    pub(crate) cluster_display: std::sync::OnceLock<Vec<crate::cluster_screen::Display>>,
+    pub(crate) navigation_confirmation: Mutex<Option<(u64, crate::modes::NavigationLease)>>,
+    unclaimed_hud: Mutex<UnclaimedHudNavigation>,
     trace_id: u64,
     event_trace: Option<Arc<EventTrace>>,
     session_end: Arc<SessionEnd>,
@@ -229,14 +258,27 @@ pub struct RtspChannel {
     pub(crate) buffered_ownership: crate::buffered_ownership::BufferedOwnership,
     pub(crate) audio_unborrow_generation: Arc<AtomicU64>,
     pub(crate) audio_unborrow_wake: tokio::sync::Notify,
+    main_audio_return_epoch: Mutex<Option<u64>>,
     pub(crate) buffered_cleanup_pending: AtomicBool,
     pub(crate) realtime_aac_cleanup_pending: AtomicBool,
+    pub(crate) realtime_pcm_cleanup_pending: AtomicBool,
+    pub(crate) main_media_latency_source: std::sync::OnceLock<u64>,
     pub(crate) buffered_commands: tokio::sync::Mutex<()>,
     session_uri: Arc<std::sync::OnceLock<crate::rtsp_uri::SessionUri>>,
     session_header: Arc<SessionHeader>,
     pub(crate) view_areas: SharedViewAreas,
     pub(crate) id9_trace: std::sync::OnceLock<String>,
+    idc23_trace: std::sync::OnceLock<Arc<idc23_trace::Queue>>,
     first_screen_cseq: std::sync::OnceLock<i32>,
+}
+
+const UNCLAIMED_HUD_GRANT: u64 = 1 << 62;
+
+#[derive(Default)]
+struct UnclaimedHudNavigation {
+    route: Option<u64>,
+    receiver_epoch: u64,
+    revision: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -250,16 +292,180 @@ enum SessionEndState {
     Ended(RtspEndCause),
 }
 
+#[derive(Clone, Copy, Default)]
+struct SessionEndStatus {
+    state: SessionEndState,
+    teardown_seen: bool,
+    pending_acks: usize,
+}
+
 // Each control connection and its event reader share the first end cause.
 // Session termination is owned by the Wi-Fi iAP2 generation's end gate.
 #[derive(Default)]
 struct SessionEnd {
+    iap_ingress: Arc<crate::wifi_iap2::Ingress>,
+    iap_post_replies: Mutex<VecDeque<IapPostReply>>,
+    trace_library: AtomicBool,
+    library_posts: Mutex<VecDeque<LibraryPost>>,
+    map_suggestion_replies: Mutex<VecDeque<(u64, i32)>>,
+    cluster_ingress: Arc<crate::cluster_screen::Ingress>,
+    native_navigation_pending: Mutex<NativeNavigationPending>,
+    modes: std::sync::OnceLock<Arc<Mutex<crate::modes::Modes>>>,
+    bmw_audio_diagnostics: std::sync::OnceLock<BmwAudioDiagnostics>,
     uri: Arc<std::sync::OnceLock<crate::rtsp_uri::SessionUri>>,
     session_header: Arc<SessionHeader>,
-    state: watch::Sender<SessionEndState>,
+    status: watch::Sender<SessionEndStatus>,
+}
+
+struct IapPostReply {
+    channel: u64,
+    cseq: i32,
+    link: u64,
+    generation: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LibraryPostTrace {
+    pub link: u64,
+    pub generation: u64,
+    pub message: u16,
+    pub seq: u8,
+}
+
+struct LibraryPost {
+    channel: u64,
+    cseq: i32,
+    trace: LibraryPostTrace,
+    written: bool,
+}
+
+impl LibraryPost {
+    fn log(&self, event: &str) {
+        let t = self.trace;
+        crate::emit_log(&format!("IAP2-LIBRARY: WIFI-IAP#{} generation={} RTSP#{} CSeq={} id=0x{:04x} seq={} {event}",
+            t.link, t.generation, self.channel, self.cseq, t.message, t.seq));
+    }
+}
+
+/// Register before writing so an immediate RTSP response can be matched. A write that
+/// never completes is removed on cancellation and cannot later be called a missing reply.
+struct LibraryPostWrite<'a> {
+    posts: &'a Mutex<VecDeque<LibraryPost>>,
+    channel: u64,
+    cseq: i32,
+    written: bool,
+}
+
+impl LibraryPostWrite<'_> {
+    fn finish(&mut self) {
+        self.written = true;
+        let mut posts = self.posts.lock();
+        if let Some(post) = posts.iter_mut().find(|p| p.channel == self.channel && p.cseq == self.cseq) {
+            post.written = true;
+        }
+    }
+}
+
+impl Drop for LibraryPostWrite<'_> {
+    fn drop(&mut self) {
+        if !self.written {
+            self.posts.lock().retain(|p| p.channel != self.channel || p.cseq != self.cseq);
+        }
+    }
+}
+
+struct BmwAudioDiagnostics {
+    control_id: u64,
+    lines: mpsc::Sender<String>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl BmwAudioDiagnostics {
+    fn start(control_id: u64) -> Self {
+        let (lines, mut pending) = mpsc::channel::<String>(32);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let overflow = dropped.clone();
+        crate::callback_context::spawn(async move {
+            while let Some(line) = pending.recv().await {
+                let missed = overflow.swap(0, Ordering::Relaxed);
+                if missed != 0 {
+                    crate::notify_log_listener(&format!("BMW-AUDIO-ROUTE: control=RTSP#{control_id} dropped={missed}"));
+                }
+                crate::notify_log_listener(&line);
+            }
+        });
+        Self { control_id, lines, dropped }
+    }
+
+    fn offer(&self, line: String) {
+        if self.lines.try_send(line).is_err() { self.dropped.fetch_add(1, Ordering::Relaxed); }
+    }
+}
+
+#[derive(Default)]
+struct NativeNavigationPending { updates: usize, takes: usize }
+
+struct NativeNavigationUpdate<'a> {
+    pending: &'a Mutex<NativeNavigationPending>,
+    takes: bool,
+}
+
+impl Drop for NativeNavigationUpdate<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.pending.lock();
+        pending.updates -= 1;
+        pending.takes -= usize::from(self.takes);
+    }
+}
+
+struct TeardownAck<'a> {
+    session_end: &'a SessionEnd,
+    written: bool,
+}
+
+impl Drop for TeardownAck<'_> {
+    fn drop(&mut self) {
+        self.session_end.status.send_modify(|status| {
+            status.pending_acks -= 1;
+            if status.state == SessionEndState::TeardownPending {
+                if self.written {
+                    status.state = SessionEndState::Ended(RtspEndCause::PeerTeardown);
+                } else if status.pending_acks == 0 {
+                    status.state = SessionEndState::Ended(RtspEndCause::PeerTeardownIncomplete);
+                }
+            }
+        });
+    }
 }
 
 impl SessionEnd {
+    fn mode_snapshot(&self, body: &[u8], reply: bool) -> Option<ModeSnapshot<'_>> {
+        let modes = self.modes.get()?;
+        let value = crate::bplist::parse(body).ok()?;
+        if !reply && value.get("type").and_then(crate::bplist::Value::as_str) != Some("modesChanged") { return None; }
+        let apps = value.get("params")?.get("appStates")?.as_array()?;
+        // An explicit turn-by-turn declaration has its own checked first write.
+        if !apps.iter().any(|app| matches!(app.get("appStateID").and_then(crate::bplist::Value::as_int), Some(1 | 2))) {
+            return None;
+        }
+        Some(ModeSnapshot { modes, native_pending: &self.native_navigation_pending, value })
+    }
+
+    fn register_native_navigation(&self, command: &crate::bplist::Value) -> Option<NativeNavigationUpdate<'_>> {
+        if command.get("type").and_then(crate::bplist::Value::as_str) != Some("changeModes") { return None; }
+        let apps = command.get("params")?.get("appStates")?.as_array()?;
+        if apps.len() > 8 { return None; }
+        let mut states = apps.iter().filter_map(|app| {
+            (app.get("appStateID")?.as_int()? == 3).then_some(app.get("state")?.as_bool()?)
+        });
+        let first = states.next()?;
+        let takes = first || states.any(|state| state);
+        let mut pending = self.native_navigation_pending.lock();
+        pending.updates += 1;
+        pending.takes += usize::from(takes);
+        Some(NativeNavigationUpdate { pending: &self.native_navigation_pending, takes })
+    }
+
     fn matches_teardown(&self, msg: &RtspMessage) -> bool {
         let Some(request) = msg.first_line.strip_prefix("TEARDOWN ") else { return false; };
         // A stream list (even an empty one) is distinct from our zero-body session TEARDOWN.
@@ -275,8 +481,13 @@ impl SessionEnd {
         true
     }
 
-    fn begin_teardown(&self) {
-        self.transition(SessionEndState::Live, SessionEndState::TeardownPending);
+    fn begin_teardown(&self) -> TeardownAck<'_> {
+        self.status.send_modify(|status| {
+            if status.state == SessionEndState::Live { status.state = SessionEndState::TeardownPending; }
+            status.teardown_seen = true;
+            status.pending_acks += 1;
+        });
+        TeardownAck { session_end: self, written: false }
     }
 
     fn record_end(&self, cause: RtspEndCause) {
@@ -288,19 +499,75 @@ impl SessionEnd {
     }
 
     fn transition(&self, previous: SessionEndState, next: SessionEndState) {
-        self.state.send_if_modified(|state| {
-            if *state != previous { return false; }
-            *state = next;
+        self.status.send_if_modified(|status| {
+            if status.state != previous { return false; }
+            status.state = next;
             true
         });
+    }
+}
+
+struct ModeSnapshot<'a> {
+    modes: &'a Mutex<crate::modes::Modes>,
+    native_pending: &'a Mutex<NativeNavigationPending>,
+    value: crate::bplist::Value,
+}
+
+impl ModeSnapshot<'_> {
+    fn encoded(&self, navigation: Option<i64>) -> Vec<u8> {
+        use crate::bplist::Value;
+        fn get_mut<'a>(value: &'a mut Value, key: &str) -> Option<&'a mut Value> {
+            let Value::Dict(fields) = value else { return None; };
+            fields.iter_mut().find(|(name, _)| name.as_str() == Some(key)).map(|(_, value)| value)
+        }
+        let mut value = self.value.clone();
+        if let Some(Value::Array(apps)) = get_mut(&mut value, "params").and_then(|params| get_mut(params, "appStates")) {
+            apps.retain_mut(|app| {
+                if app.get("appStateID").and_then(Value::as_int) != Some(3) { return true; }
+                if let (Some(navigation), Some(entity)) = (navigation, get_mut(app, "entity")) {
+                    *entity = Value::int(navigation);
+                    true
+                } else { false }
+            });
+        }
+        crate::bplist::encode(&value)
+    }
+
+    async fn write_prefix<T>(&self, writer: &OwnedWriteHalf, cipher: &SharedCipher,
+        encode: impl Fn(&[u8]) -> (Vec<u8>, T),
+    ) -> io::Result<(usize, Vec<u8>, Option<u64>, Vec<u8>, T)> {
+        loop {
+            writer.writable().await?;
+            let modes = self.modes.lock();
+            let native_pending = self.native_pending.lock();
+            let body = self.encoded(modes.wire_navigation(native_pending.updates != 0));
+            let (plaintext, metadata) = encode(&body);
+            let (wire, counter) = preview_wire(cipher, plaintext);
+            match writer.try_write(&wire) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(written) => return Ok((written, wire, counter, body, metadata)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+fn preview_wire(cipher: &SharedCipher, plaintext: Vec<u8>) -> (Vec<u8>, Option<u64>) {
+    match cipher.lock().as_ref() {
+        Some(cipher) => {
+            let (wire, counter) = cipher.preview_encrypt(&plaintext);
+            (wire, Some(counter))
+        }
+        None => (plaintext, None),
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum FeedbackFailure { Timeout, Rejected, EmptyServerError }
 
-#[derive(Clone, Copy, PartialEq)]
-enum RequestPurpose { Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure) }
+#[derive(Clone, Copy)]
+enum RequestPurpose<'a> { Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure), BluetoothHandoff, InstrumentSetup(&'a LateInstrumentSetup), Metrics, RealtimeFlush }
 
 impl RtspEndCause {
     fn detail(self) -> &'static str {
@@ -344,11 +611,12 @@ impl SessionHeader {
         if changed { state.id = Some(id.to_owned()); }
         drop(state);
 
+        let queue = pending.and_then(|reply| reply.idc23_queue.as_deref());
         if mbux {
-            crate::emit_log(&format!("MBUX-SESSION RTSP#{trace_id} CSeq={cseq} status={} RX Session={:?} retained={accepted}",
+            RtspChannel::request_log(queue, format!("MBUX-SESSION RTSP#{trace_id} CSeq={cseq} status={} RX Session={:?} retained={accepted}",
                 msg.status(), raw.chars().take(256).collect::<String>()));
         } else if changed {
-            crate::emit_log(&format!("RTSP-SESSION RTSP#{trace_id} CSeq={cseq} SETUP status={} carry=enabled", msg.status()));
+            RtspChannel::request_log(queue, format!("RTSP-SESSION RTSP#{trace_id} CSeq={cseq} SETUP status={} carry=enabled", msg.status()));
         }
     }
 }
@@ -371,8 +639,29 @@ impl std::fmt::Display for HudPostTrace {
 }
 type SharedViewAreas = Arc<std::sync::OnceLock<crate::display_layout::ViewAreas>>;
 
+// The caller may hold its authorization lock around the single nonblocking write attempt.
+pub(crate) type CheckedWrite<'a> = &'a (dyn Fn(&mut dyn FnMut() -> io::Result<usize>) -> Option<io::Result<usize>> + Sync);
+
+pub(crate) async fn checked_prefix(w: &OwnedWriteHalf, wire: &[u8], check: CheckedWrite<'_>) -> io::Result<Option<usize>> {
+    loop {
+        match check(&mut || w.try_write(wire)) {
+            None => return Ok(None),
+            Some(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+            Some(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                // Recheck authorization even if a stalled socket never becomes writable.
+                tokio::select! {
+                    readiness = w.writable() => readiness?,
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {},
+                }
+            }
+            Some(result) => return result.map(Some),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum RequestError {
+    Withdrawn,
     ReplyTimeout(String),
     Other(String),
 }
@@ -383,16 +672,29 @@ impl From<String> for RequestError {
 
 impl std::fmt::Display for RequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self { Self::ReplyTimeout(detail) | Self::Other(detail) => f.write_str(detail) }
+        match self {
+            Self::Withdrawn => f.write_str("RTSP request withdrawn before write"),
+            Self::ReplyTimeout(detail) | Self::Other(detail) => f.write_str(detail),
+        }
     }
 }
 
 // Removal is also required when a request future is cancelled by its caller. A partially
 // written encrypted transaction cannot be resumed: its cipher counter has already advanced.
-struct TransactionGuard<'a> { channel: &'a RtspChannel, cseq: i32, writing: bool }
+struct TransactionGuard<'a> {
+    channel: &'a RtspChannel, cseq: i32, writing: bool, retain_reply: bool, map_suggestion: bool, iap_post: bool,
+}
 impl Drop for TransactionGuard<'_> {
     fn drop(&mut self) {
-        self.channel.pending.lock().remove(&self.cseq);
+        if !self.retain_reply { self.channel.pending.lock().remove(&self.cseq); }
+        if self.map_suggestion && !self.retain_reply {
+            let key = (self.channel.trace_id, self.cseq);
+            self.channel.session_end.map_suggestion_replies.lock().retain(|entry| *entry != key);
+        }
+        if self.iap_post && !self.retain_reply {
+            self.channel.session_end.iap_post_replies.lock()
+                .retain(|post| post.channel != self.channel.trace_id || post.cseq != self.cseq);
+        }
         if self.writing {
             self.channel.record_close("local_write_cancelled");
             self.channel.close();
@@ -400,13 +702,145 @@ impl Drop for TransactionGuard<'_> {
     }
 }
 
+type ReplyReceiver = oneshot::Receiver<(RtspMessage, Option<Vec<u8>>)>;
+
+/// At most one per occupied instrument allocation. Dropping its owner removes
+/// the original CSeq before the display can be assigned to another stream.
+pub(crate) struct LateInstrumentSetup {
+    pending: PendingMap,
+    reply: Mutex<Option<(i32, ReplyReceiver)>>,
+}
+
+impl LateInstrumentSetup {
+    pub(crate) fn received(&self) -> bool {
+        self.reply.lock().as_mut().is_some_and(|(_, reply)| reply.try_recv().is_ok())
+    }
+}
+
+impl Drop for LateInstrumentSetup {
+    fn drop(&mut self) {
+        if let Some((cseq, _)) = self.reply.get_mut().take() { self.pending.lock().remove(&cseq); }
+    }
+}
+
 impl RtspChannel {
+    pub(crate) fn bind_modes(&self, modes: Arc<Mutex<crate::modes::Modes>>) {
+        let _ = self.session_end.modes.set(modes);
+    }
+    pub(crate) fn bound_modes(&self) -> Option<&Arc<Mutex<crate::modes::Modes>>> {
+        self.session_end.modes.get()
+    }
+    pub(crate) fn enable_bmw_audio_diagnostics(&self) {
+        self.session_end.bmw_audio_diagnostics.get_or_init(|| BmwAudioDiagnostics::start(self.trace_id));
+    }
+
+    pub(crate) fn bmw_audio_diagnostics_enabled(&self) -> bool {
+        self.session_end.bmw_audio_diagnostics.get().is_some()
+    }
+    pub(crate) fn confirmed_navigation(&self, route: u64) -> bool {
+        self.with_confirmed_navigation(route, || ()).is_some()
+    }
+    pub(crate) fn with_confirmed_navigation<T>(&self, route: u64, write: impl FnOnce() -> T) -> Option<T> {
+        self.with_navigation_grant(route, None, |_| write())
+    }
+    pub(crate) fn with_navigation_grant<T>(&self, route: u64, grant: Option<u64>, write: impl FnOnce(u64) -> T) -> Option<T> {
+        self.with_navigation_write(route, grant, false, write)
+    }
+    fn with_navigation_write<T>(&self, route: u64, grant: Option<u64>, allow_unclaimed_hud: bool,
+        write: impl FnOnce(u64) -> T) -> Option<T> {
+        if !self.session_is_live() { return None; }
+        // A HUD writer may hold the navigation source stamp while checking this lease.
+        let modes = self.session_end.modes.get()?.try_lock()?;
+        self.with_navigation_owner(&modes, route, grant, allow_unclaimed_hud, |token|
+            self.without_pending_native_navigation_take(|| self.while_session_live(|| write(token))).flatten()
+        ).flatten()
+    }
+
+    fn with_navigation_owner<T>(&self, modes: &crate::modes::Modes, route: u64, grant: Option<u64>,
+        allow_unclaimed_hud: bool, write: impl FnOnce(u64) -> T) -> Option<T> {
+        if allow_unclaimed_hud && grant.is_none_or(|id| id & UNCLAIMED_HUD_GRANT != 0) {
+            let state = self.unclaimed_hud.lock();
+            if state.route == Some(route) && state.receiver_epoch == modes.navigation_receiver_epoch() &&
+                modes.navigation_audio().is_some() {
+                let token = UNCLAIMED_HUD_GRANT | (state.revision & (UNCLAIMED_HUD_GRANT - 1));
+                if grant.is_some_and(|id| id != token) { return None; }
+                // Native navigation still has priority. This token does not confirm app-state ownership.
+                return Some(write(token));
+            }
+        }
+        let confirmed = self.navigation_confirmation.lock();
+        let (generation, lease) = confirmed.as_ref()?;
+        if *generation != route || !lease.valid(modes) || modes.wire_navigation(false) != Some(1) ||
+            grant.is_some_and(|id| id != lease.generation()) {
+            return None;
+        }
+        Some(write(lease.generation()))
+    }
+
+    pub(crate) fn with_instrument_navigation<T>(&self, modes: &crate::modes::Modes, route: Option<u64>,
+        write: impl FnOnce(bool) -> T) -> Option<T> {
+        match route {
+            Some(route) => {
+                // Keep the confirmation stable through the checked first write. HUD eligibility
+                // alone allows a suggestion, but does not count as a navigation mode reply.
+                let unclaimed = self.unclaimed_hud.lock();
+                let confirmation = self.navigation_confirmation.lock();
+                let confirmed = confirmation.as_ref().is_some_and(|(generation, lease)|
+                    *generation == route && lease.valid(modes) && modes.wire_navigation(false) == Some(1));
+                let can_use_unclaimed = unclaimed.route == Some(route)
+                    && unclaimed.receiver_epoch == modes.navigation_receiver_epoch() && modes.navigation_audio().is_some();
+                if !confirmed && !can_use_unclaimed { return None; }
+                self.without_pending_native_navigation(|| write(confirmed))
+            }
+            None if modes.wire_navigation(false) == Some(0) => self.without_pending_native_navigation(|| write(false)),
+            None => None,
+        }
+    }
+    pub(crate) fn set_unclaimed_hud_route(&self, route: Option<u64>, receiver_epoch: u64) {
+        let mut state = self.unclaimed_hud.lock();
+        if (state.route, state.receiver_epoch) != (route, receiver_epoch) {
+            state.route = route;
+            state.receiver_epoch = receiver_epoch;
+            state.revision = state.revision.wrapping_add(1);
+        }
+    }
+    pub(crate) fn with_hud_lane_grant<T>(&self, route: u64, grant: Option<u64>, write: impl FnOnce(u64) -> T) -> Option<T> {
+        self.with_navigation_write(route, grant, true, write)
+    }
+    pub(crate) fn carry_navigation_confirmation(&self, route: u64, modes: &crate::modes::Modes) -> bool {
+        let mut confirmed = self.navigation_confirmation.lock();
+        let Some((generation, lease)) = confirmed.as_mut() else { return false; };
+        if !lease.valid(modes) || modes.wire_navigation(false) != Some(1) { return false; }
+        self.without_pending_native_navigation_take(|| *generation = route).is_some()
+    }
     pub(crate) fn session_is_live(&self) -> bool {
-        !self.is_closed() && *self.session_end.state.borrow() == SessionEndState::Live
+        !self.is_closed() && self.session_end.status.borrow().state == SessionEndState::Live
+    }
+
+    pub(crate) fn while_session_live<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
+        let closed = self.closed.borrow();
+        let status = self.session_end.status.borrow();
+        (!*closed && status.state == SessionEndState::Live && !self.reader.is_finished()).then(run)
+    }
+
+    pub(crate) fn while_event_open<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
+        let trace = self.event_trace.as_ref()?;
+        let closed = trace.closed.lock();
+        (!*closed).then(run)
+    }
+
+    pub(crate) fn without_pending_native_navigation<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
+        let pending = self.session_end.native_navigation_pending.lock();
+        if pending.updates == 0 { Some(run()) } else { None }
+    }
+
+    pub(crate) fn without_pending_native_navigation_take<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
+        let pending = self.session_end.native_navigation_pending.lock();
+        if pending.takes == 0 { Some(run()) } else { None }
     }
 
     pub(crate) fn end_detail(&self, fallback: RtspEndCause) -> &'static str {
-        match *self.session_end.state.borrow() {
+        match self.session_end.status.borrow().state {
             SessionEndState::Ended(cause) => cause.detail(),
             _ => fallback.detail(),
         }
@@ -417,20 +851,20 @@ impl RtspChannel {
     }
 
     pub(crate) fn peer_teardown_pending(&self) -> bool {
-        *self.session_end.state.borrow() == SessionEndState::TeardownPending
+        let status = self.session_end.status.borrow();
+        status.state == SessionEndState::TeardownPending || status.pending_acks != 0
     }
 
     pub(crate) async fn wait_for_peer_teardown(&self) -> RtspEndCause {
-        let mut end = self.session_end.state.subscribe();
-        let is_teardown = |state: &SessionEndState| matches!(state,
-            SessionEndState::Ended(RtspEndCause::PeerTeardown | RtspEndCause::PeerTeardownIncomplete));
-        let _ = end.wait_for(|state| *state == SessionEndState::TeardownPending || is_teardown(state)).await;
-        // The reader normally completes the ACK within one second. Bound the
-        // wait even if the reader was cancelled or never reached that write.
-        if tokio::time::timeout(Duration::from_secs(2), end.wait_for(is_teardown)).await.is_err() {
+        let mut end = self.session_end.status.subscribe();
+        let _ = end.wait_for(|status| status.teardown_seen).await;
+        // Both sockets can have a valid request even after the first end cause is known.
+        let finished = |status: &SessionEndStatus| status.pending_acks == 0 &&
+            status.state != SessionEndState::TeardownPending;
+        if tokio::time::timeout(Duration::from_secs(2), end.wait_for(finished)).await.is_err() {
             self.session_end.finish_teardown(RtspEndCause::PeerTeardownIncomplete);
         }
-        let state = *end.borrow();
+        let state = end.borrow().state;
         match state {
             SessionEndState::Ended(cause) => cause,
             _ => RtspEndCause::PeerTeardownIncomplete,
@@ -443,11 +877,34 @@ impl RtspChannel {
         }
     }
 
+    pub(crate) async fn wait_for_session_end(&self) {
+        let mut status = self.session_end.status.subscribe();
+        tokio::select! {
+            _ = self.wait_for_control_close() => (),
+            _ = status.wait_for(|status| status.state != SessionEndState::Live) => (),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn spawn_event(&self, read: OwnedReadHalf, write: OwnedWriteHalf,
         reply: Option<CommandReply>, observer: EventObserver,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<RtspMessage>) {
-        Self::spawn_with_reply(read, write, None, reply, self.view_areas.clone(),
+        self.spawn_event_with_cipher(read, write, None, reply, observer)
+    }
+
+    pub(crate) fn spawn_event_with_cipher(&self, read: OwnedReadHalf, write: OwnedWriteHalf,
+        cipher: Option<ControlCipher>, reply: Option<CommandReply>, observer: EventObserver,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<RtspMessage>) {
+        Self::spawn_with_reply(read, write, cipher, reply, self.view_areas.clone(),
             Some((observer, self.session_end.clone())))
+    }
+
+    pub(crate) fn iap_ingress(&self) -> Arc<crate::wifi_iap2::Ingress> {
+        self.session_end.iap_ingress.clone()
+    }
+
+    pub(crate) fn cluster_ingress(&self) -> Arc<crate::cluster_screen::Ingress> {
+        self.session_end.cluster_ingress.clone()
     }
 
     pub async fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
@@ -484,7 +941,7 @@ impl RtspChannel {
             }));
         let event_trace = event.map(|(observe, _)| {
             observe(trace_id, "open");
-            Arc::new(EventTrace { id: trace_id, observe, closed: AtomicBool::new(false) })
+            Arc::new(EventTrace { id: trace_id, observe, closed: Mutex::new(false) })
         });
 
         let closed = watch::Sender::new(false);
@@ -524,14 +981,21 @@ impl RtspChannel {
             buffered_ownership: Default::default(),
             audio_unborrow_generation: Default::default(),
             audio_unborrow_wake: Default::default(),
+            main_audio_return_epoch: Default::default(),
             buffered_cleanup_pending: AtomicBool::new(false),
             realtime_aac_cleanup_pending: AtomicBool::new(false),
+            realtime_pcm_cleanup_pending: AtomicBool::new(false),
+            main_media_latency_source: std::sync::OnceLock::new(),
             buffered_commands: Default::default(),
             session_uri,
             session_header,
             view_areas,
+            focus_transfer: Default::default(),
             cluster_display: Default::default(),
+            navigation_confirmation: Default::default(),
+            unclaimed_hud: Default::default(),
             id9_trace: std::sync::OnceLock::new(),
+            idc23_trace: Default::default(),
             first_screen_cseq: std::sync::OnceLock::new(),
         });
         (this, inbound)
@@ -544,6 +1008,30 @@ impl RtspChannel {
     }
 
     pub fn trace_id(&self) -> u64 { self.trace_id }
+
+    // The producer holds the modes lock through the matching ownership publish.
+    // Readers validate the epoch under that same lock before creating a rebuild grant.
+    pub(crate) fn note_main_audio_return(&self, media_epoch: u64) -> u64 {
+        *self.main_audio_return_epoch.lock() = Some(media_epoch);
+        self.audio_unborrow_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    pub(crate) fn confirm_receiver_audio_return(&self, modes: &Mutex<crate::modes::Modes>, epoch: u64) {
+        let modes = modes.lock();
+        if !self.session_is_live() || !modes.audio_can_send() || modes.call_audio_epochs().1 != epoch
+            || *self.main_audio_return_epoch.lock() == Some(epoch) {
+            return;
+        }
+        let generation = self.note_main_audio_return(epoch);
+        crate::emit_log(&format!("AUDIO-RESUME: RTSP#{} return={generation} event=main_audio_returned monoNs={}",
+            self.trace_id, crate::timing::monotonic_nanos()));
+        self.audio_unborrow_wake.notify_one();
+    }
+
+    pub(crate) fn main_audio_return_is_current(&self, generation: u64, media_epoch: u64) -> bool {
+        self.audio_unborrow_generation.load(Ordering::Acquire) == generation
+            && self.main_audio_return_epoch.lock().is_none_or(|expected| expected == media_epoch)
+    }
     pub(crate) fn enable_mbux_session_header(&self) {
         self.session_header.mbux.store(true, Ordering::Relaxed);
     }
@@ -566,6 +1054,15 @@ impl RtspChannel {
         *c
     }
 
+    #[cfg(test)]
+    pub(crate) async fn hold_writer_for_test(&self) -> impl Drop + '_ { self.write.lock().await }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_reply_for_test(&self, cseq: i32) -> bool { self.pending.lock().contains_key(&cseq) }
+
+    #[cfg(test)]
+    pub(crate) fn last_cseq_for_test(&self) -> i32 { *self.cseq.lock() }
+
     /// 发起一次 RTSP 事务；[extra_headers] 为 (名, 值) 追加头。
     pub async fn request(
         &self,
@@ -585,43 +1082,185 @@ impl RtspChannel {
     ) -> Result<RtspMessage, String> {
         let purpose = if method == "SETUP" && path == "/setup" { RequestPurpose::SessionSetup } else { RequestPurpose::Ordinary };
         let path=self.session_uri.get().map(|uri|uri.resolve(method,path)).unwrap_or(path);
-        self.request_resolved(method, path, body, content_type, extra_headers, timeout, written, purpose).await
+        self.request_resolved(method, path, body, content_type, extra_headers, timeout, written, purpose, None).await
             .map_err(|error| error.to_string())
     }
 
     pub(crate) async fn request_feedback(&self, previous_failure: Option<FeedbackFailure>) -> Result<RtspMessage, RequestError> {
         let purpose = previous_failure.map_or(RequestPurpose::Ordinary, RequestPurpose::FeedbackRetry);
         self.request_resolved("POST", "/feedback", &[], "application/octet-stream", &[],
-            Duration::from_secs(3), None, purpose).await
+            Duration::from_secs(3), None, purpose, None).await
+    }
+
+    pub(crate) async fn request_metrics(&self) -> Result<RtspMessage, RequestError> {
+        self.request_resolved("POST", "/metrics", &[], "", &[], Duration::from_secs(2),
+            None, RequestPurpose::Metrics, None).await
+    }
+
+    pub(crate) async fn flush_realtime_audio(&self, cut: crate::realtime_flush::Cut,
+        check: CheckedWrite<'_>) -> Result<RtspMessage, RequestError> {
+        let path = self.session_uri.get().map_or("/", |uri| uri.as_str());
+        let headers = [("RTP-Info", format!("seq={};rtptime={}", cut.seq, cut.ts))];
+        self.request_resolved("FLUSH", path, &[], "", &headers, Duration::from_millis(250),
+            None, RequestPurpose::RealtimeFlush, Some(check)).await
+    }
+
+    pub(crate) async fn bluetooth_handoff(&self, body: &[u8], written: Option<oneshot::Sender<()>>,
+        check: Option<CheckedWrite<'_>>) -> Result<RtspMessage, RequestError> {
+        let path = self.session_uri.get().map_or_else(|| "/command".into(), |uri| uri.resolve("POST", "/command"));
+        self.request_resolved("POST", path, body, "application/x-apple-binary-plist", &[], Duration::from_secs(3),
+            written, RequestPurpose::BluetoothHandoff, check).await
     }
 
     pub(crate) async fn screen_setup(&self, body: &[u8]) -> Result<RtspMessage, String> {
         let path = self.session_uri.get().map_or("/", |uri| uri.as_str());
         self.request_resolved("SETUP", path, body, "application/x-apple-binary-plist", &[],
-            Duration::from_secs(8), None, RequestPurpose::Ordinary).await.map_err(|error| error.to_string())
+            Duration::from_secs(8), None, RequestPurpose::Ordinary, None).await.map_err(|error| error.to_string())
+    }
+
+    pub(crate) const SCREEN_SETUP_TIMEOUT: Duration = Duration::from_secs(8);
+    const INSTRUMENT_LATE_REPLY_GRACE: Duration = Duration::from_secs(1);
+
+    pub(crate) fn instrument_setup_reply(&self) -> LateInstrumentSetup {
+        LateInstrumentSetup { pending: self.pending.clone(), reply: Mutex::new(None) }
+    }
+
+    pub(crate) async fn screen_setup_while(&self, body: &[u8], check: CheckedWrite<'_>,
+        late: Option<&LateInstrumentSetup>) -> Result<Option<RtspMessage>, RequestError> {
+        let path = self.session_uri.get().map_or("/", |uri| uri.as_str());
+        let purpose = late.map_or(RequestPurpose::Ordinary, RequestPurpose::InstrumentSetup);
+        match self.request_resolved("SETUP", path, body, "application/x-apple-binary-plist", &[],
+            Self::SCREEN_SETUP_TIMEOUT, None, purpose, Some(check)).await {
+            Err(RequestError::Withdrawn) => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    pub(crate) async fn screen_teardown_while(&self, body: &[u8], check: CheckedWrite<'_>) -> Result<Option<RtspMessage>, RequestError> {
+        let path = self.session_uri.get().map_or("/", |uri| uri.resolve("TEARDOWN", "/"));
+        match self.request_resolved("TEARDOWN", path, body, "application/x-apple-binary-plist", &[],
+            Duration::from_secs(3), None, RequestPurpose::Ordinary, Some(check)).await {
+            Err(RequestError::Withdrawn) => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    pub(crate) async fn request_plist_while(&self, method: &str, path: &str, body: &[u8],
+        timeout: Duration, check: Option<CheckedWrite<'_>>) -> Result<RtspMessage, RequestError> {
+        self.request_resolved(method, path, body, "application/x-apple-binary-plist", &[],
+            timeout, None, RequestPurpose::Ordinary, check).await
+    }
+
+    pub(crate) async fn checked_command_with_write_signal(&self, body: &[u8], timeout: Duration,
+        check: CheckedWrite<'_>, written: oneshot::Sender<()>) -> Result<RtspMessage, RequestError> {
+        let path = self.session_uri.get().map_or_else(|| "/command".into(), |uri| uri.resolve("POST", "/command"));
+        self.request_resolved("POST", path, body, "application/x-apple-binary-plist", &[],
+            timeout, Some(written), RequestPurpose::Ordinary, Some(check)).await
+    }
+
+    pub(crate) async fn command_while(&self, body: &[u8], timeout: Duration, check: CheckedWrite<'_>,
+        cancel: impl std::future::Future<Output = ()>) -> Result<RtspMessage, RequestError> {
+        self.command_while_with_write_signal(body, timeout, check, cancel, None).await
+    }
+
+    pub(crate) async fn command_while_with_write_signal(&self, body: &[u8], timeout: Duration, check: CheckedWrite<'_>,
+        cancel: impl std::future::Future<Output = ()>, written_signal: Option<oneshot::Sender<()>>) -> Result<RtspMessage, RequestError> {
+        self.request_plist_until("POST", "/command", body, timeout, check, cancel, written_signal).await.0
+    }
+
+    /// Cancel a pending reply without truncating a request that has already started writing.
+    pub(crate) async fn request_plist_until(&self, method: &str, path: &str, body: &[u8], timeout: Duration,
+        check: CheckedWrite<'_>, cancel: impl std::future::Future<Output = ()>,
+        written_signal: Option<oneshot::Sender<()>>) -> (Result<RtspMessage, RequestError>, bool) {
+        let started = AtomicBool::new(false);
+        let track_first_write = |write: &mut dyn FnMut() -> io::Result<usize>| check(&mut || {
+            let result = write();
+            if result.as_ref().is_ok_and(|&count| count > 0) { started.store(true, Ordering::Relaxed); }
+            result
+        });
+        let (written, mut write_finished) = oneshot::channel();
+        let request = self.request_resolved(method, path, body, "application/x-apple-binary-plist", &[],
+            timeout, Some(written), RequestPurpose::Ordinary, Some(&track_first_write));
+        tokio::pin!(request, cancel);
+        let result = tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                if started.load(Ordering::Relaxed) {
+                    // Preserve a frame whose first byte was written, then cancel its ACK wait.
+                    tokio::select! {
+                        biased;
+                        _ = &mut write_finished => (),
+                        _ = &mut request => (),
+                    }
+                }
+                Err(RequestError::Withdrawn)
+            }
+            result = &mut request => result,
+            Ok(()) = &mut write_finished, if written_signal.is_some() => {
+                if let Some(written) = written_signal { let _ = written.send(()); }
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel => Err(RequestError::Withdrawn),
+                    result = &mut request => result,
+                }
+            }
+        };
+        (result, started.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn enable_idc23_trace(&self) {
+        self.idc23_trace.get_or_init(|| Arc::new(idc23_trace::Queue::start(self.trace_id)));
+    }
+
+    pub(crate) fn log_idc23(&self, line: String) {
+        Self::request_log(self.idc23_trace.get().map(Arc::as_ref), line);
+    }
+
+    fn request_log(queue: Option<&idc23_trace::Queue>, line: String) {
+        if let Some(queue) = queue { queue.detail(line); }
+        else { crate::emit_log(&line); }
     }
 
     async fn request_resolved(&self, method: &str, path: &str, body: &[u8], content_type: &str,
         extra_headers: &[(&str, String)], timeout: Duration, written: Option<oneshot::Sender<()>>,
-        purpose: RequestPurpose) -> Result<RtspMessage, RequestError> {
+        purpose: RequestPurpose<'_>, check: Option<CheckedWrite<'_>>) -> Result<RtspMessage, RequestError> {
         let feedback = path == "/feedback";
+        let stage = self.idc23_trace.get().and_then(|queue| {
+            let kind = if feedback { Some("feedback") }
+                else { crate::resource_trace::trace_kind(method, path, body).filter(|kind| matches!(*kind, "AUDIO_SETUP" | "MEDIA_SETUP")) };
+            kind.map(|kind| (queue, kind))
+        });
+        let queue = stage.map(|(queue, _)| queue);
+        let feedback_log = |event: &str, detail: String| {
+            let at = crate::timing::monotonic_nanos() / 1_000_000;
+            if let Some(queue) = queue { queue.detail(format!("MEDIA-TIMELINE: {at} {event} {detail}")); }
+            else { crate::emit_media_trace(at, event, &detail); }
+        };
         if self.is_closed() {
             if feedback {
-                crate::emit_media_trace(crate::timing::monotonic_nanos() / 1_000_000,
-                    "feedback_error", &format!("RTSP#{} CSeq=NA control_closed_before_queue", self.trace_id));
+                feedback_log("feedback_error", format!("RTSP#{} CSeq=NA control_closed_before_queue", self.trace_id));
             }
             return Err(RequestError::Other("控制通道已关闭".into()));
         }
         let deadline = tokio::time::Instant::now() + timeout;
         let cseq = self.next_cseq();
+        let idc23_trace = stage.and_then(|(queue, kind)| idc23_trace::Request::start(queue.clone(), self.trace_id, cseq, kind, timeout));
         if feedback {
-            crate::emit_media_trace(crate::timing::monotonic_nanos() / 1_000_000, "feedback_queued",
-                &format!("RTSP#{} CSeq={cseq} afterRejection={} afterTimeout={}", self.trace_id,
+            feedback_log("feedback_queued",
+                format!("RTSP#{} CSeq={cseq} afterRejection={} afterTimeout={}", self.trace_id,
                     matches!(purpose, RequestPurpose::FeedbackRetry(FeedbackFailure::Rejected | FeedbackFailure::EmptyServerError)),
-                    purpose == RequestPurpose::FeedbackRetry(FeedbackFailure::Timeout)));
+                    matches!(purpose, RequestPurpose::FeedbackRetry(FeedbackFailure::Timeout))));
         }
         let result = self.request_transaction(method, path, body, content_type, extra_headers,
-            timeout, written, purpose, deadline, cseq).await;
+            timeout, written, purpose, deadline, cseq, check, queue, idc23_trace.as_ref().map(|trace| &trace.0)).await;
+        if let (Some(trace), Err(error)) = (&idc23_trace, &result) {
+            let outcome = match error {
+                RequestError::ReplyTimeout(_) => "reply_timeout",
+                RequestError::Withdrawn => "withdrawn",
+                _ => "request_failed",
+            };
+            trace.0.finish(outcome, crate::timing::monotonic_nanos());
+        }
         if feedback {
             let (event, detail) = match &result {
                 Ok(reply) if reply.status() == 200 => ("feedback_ok", "status=200".to_owned()),
@@ -629,21 +1268,23 @@ impl RtspChannel {
                 Err(RequestError::ReplyTimeout(detail)) => ("feedback_timeout", detail.clone()),
                 Err(error) => ("feedback_error", error.to_string()),
             };
-            crate::emit_media_trace(crate::timing::monotonic_nanos() / 1_000_000, event,
-                &format!("RTSP#{} CSeq={cseq} {detail}", self.trace_id));
+            feedback_log(event, format!("RTSP#{} CSeq={cseq} {detail}", self.trace_id));
         }
         result
     }
 
     async fn request_transaction(&self, method: &str, path: &str, body: &[u8], content_type: &str,
         extra_headers: &[(&str, String)], timeout: Duration, written: Option<oneshot::Sender<()>>,
-        purpose: RequestPurpose, deadline: tokio::time::Instant, cseq: i32) -> Result<RtspMessage, RequestError> {
+        purpose: RequestPurpose<'_>, deadline: tokio::time::Instant, cseq: i32,
+        check: Option<CheckedWrite<'_>>, queue: Option<&Arc<idc23_trace::Queue>>,
+        idc23_trace: Option<&Arc<idc23_trace::Request>>) -> Result<RtspMessage, RequestError> {
+        let log = |line| Self::request_log(queue.map(Arc::as_ref), line);
         let started = std::time::Instant::now();
         let trace = path != "/feedback";
         let kind = crate::resource_trace::trace_kind(method, path, body);
         let id9_kind = self.id9_trace.get().and_then(|session| {
             let stage = match kind {
-                _ if purpose == RequestPurpose::SessionSetup => "SESSION_SETUP",
+                _ if matches!(purpose, RequestPurpose::SessionSetup) => "SESSION_SETUP",
                 Some("RESOURCE") => "RESOURCE",
                 Some("SCREEN_SETUP") if *self.first_screen_cseq.get_or_init(|| cseq) == cseq => "FIRST_SCREEN_SETUP",
                 _ => return None,
@@ -653,92 +1294,172 @@ impl RtspChannel {
         let diagnostic_kind = id9_kind.as_deref().or(kind);
         if trace {
             let encrypted = self.cipher.lock().is_some();
-            crate::emit_log(&format!("RTSP#{} TXQ CSeq={cseq} {method} {path} body={}B encrypted={} timeout={}ms", self.trace_id, body.len(), encrypted, timeout.as_millis()));
+            log(format!("RTSP#{} TXQ CSeq={cseq} {method} {path} body={}B encrypted={} timeout={}ms", self.trace_id, body.len(), encrypted, timeout.as_millis()));
         }
         let (tx, rx) = oneshot::channel();
-        let mut transaction = TransactionGuard { channel: self, cseq, writing: false };
+        let mut transaction = TransactionGuard {
+            channel: self, cseq, writing: false, retain_reply: false, map_suggestion: false, iap_post: false,
+        };
 
         // Snapshot after taking the writer so queued requests can use the latest SETUP reply.
-        let mut w = tokio::time::timeout_at(deadline, self.write.lock()).await
-            .map_err(|_| format!("RTSP 等待写锁超时 CSeq={cseq} {method} {path}"))?;
+        let optional_write = matches!(purpose, RequestPurpose::Metrics | RequestPurpose::RealtimeFlush);
+        let mut w = if optional_write {
+            self.write.try_lock().map_err(|_| RequestError::Withdrawn)?
+        } else {
+            tokio::time::timeout_at(deadline, self.write.lock()).await
+                .map_err(|_| format!("RTSP 等待写锁超时 CSeq={cseq} {method} {path}"))?
+        };
         if self.is_closed() { return Err(RequestError::Other("控制通道已关闭".into())); }
         let session_header = if extra_headers.iter().any(|(key,_)| key.eq_ignore_ascii_case("session")) {
             String::new()
         } else { self.session_header_line() };
         let content_header = if content_type.is_empty() { String::new() }
             else { format!("Content-Type: {content_type}\r\n") };
-        let head = format!(
-            "{method} {path} RTSP/1.0\r\n\
-             CSeq: {cseq}\r\n\
-             User-Agent: AirPlay/770.8.1\r\n\
-             {content_header}Content-Length: {}\r\n\
-             {session_header}{extra}\r\n",
-            body.len(),
-            extra = extra_headers
+        let extra = extra_headers
                 .iter()
                 .map(|(k, v)| format!("{k}: {v}\r\n"))
-                .collect::<String>(),
-        );
-        let mut plaintext = Vec::with_capacity(head.len() + body.len());
-        plaintext.extend_from_slice(head.as_bytes());
-        plaintext.extend_from_slice(body);
-        if let Some(kind) = &id9_kind {
-            crate::resource_trace::log_head(&format!("{kind} RTSP#{} CSeq={cseq} TX_HEAD_TEXT", self.trace_id), head.as_bytes());
-        }
-        if let Some(kind) = diagnostic_kind {
-            for line in crate::resource_trace::outbound(kind, self.trace_id, cseq, &plaintext, body) {
-                crate::emit_log(&line);
+                .collect::<String>();
+        let encode = |body: &[u8]| {
+            let head = format!(
+                "{method} {path} RTSP/1.0\r\n\
+                 CSeq: {cseq}\r\n\
+                 User-Agent: AirPlay/770.8.1\r\n\
+                 {content_header}Content-Length: {}\r\n\
+                 {session_header}{extra}\r\n", body.len(),
+            );
+            let mut plaintext = Vec::with_capacity(head.len() + body.len());
+            plaintext.extend_from_slice(head.as_bytes());
+            plaintext.extend_from_slice(body);
+            (plaintext, head)
+        };
+        let log_packet = |head: &str, plaintext: &[u8], body: &[u8]| {
+            if let Some(kind) = &id9_kind {
+                crate::resource_trace::log_head(&format!("{kind} RTSP#{} CSeq={cseq} TX_HEAD_TEXT", self.trace_id), head.as_bytes());
             }
-        }
+            if let Some(kind) = diagnostic_kind {
+                for line in crate::resource_trace::outbound(kind, self.trace_id, cseq, plaintext, body) {
+                    log(line);
+                }
+            }
+        };
+        let snapshot = (kind == Some("RESOURCE") && check.is_none()).then(|| self.session_end.mode_snapshot(body, false)).flatten();
+        let mut plaintext_bytes = 0;
+        let mut written_snapshot = None;
+        let mut idc23_written_ms = None;
+        let mut handoff_written_ms = None;
 
         {
-            self.pending.lock().insert(cseq, PendingReply { tx, trace_head: id9_kind.is_some(), is_setup: method == "SETUP" });
-            transaction.writing = true;
+            self.pending.lock().insert(cseq, PendingReply { tx, trace_head: id9_kind.is_some(), is_setup: method == "SETUP", idc23_trace: idc23_trace.cloned(), idc23_queue: queue.cloned() });
             // 心跳与 RECORD 可并发等待应答；加密 nonce 的分配顺序必须等于上线路序。
-            let wire = {
-                let mut guard = self.cipher.lock();
-                match guard.as_mut() {
-                    Some(cipher) => cipher.encrypt(&plaintext),
-                    None => plaintext,
-                }
-            };
             let written = tokio::time::timeout_at(deadline, async {
-                w.write_all(&wire).await?;
-                w.flush().await
+                let (offset, wire, counter) = if let Some(snapshot) = snapshot {
+                    let (offset, wire, counter, body, head) = snapshot.write_prefix(&w, &self.cipher, encode).await?;
+                    plaintext_bytes = head.len() + body.len();
+                    written_snapshot = Some((body, head));
+                    (offset, wire, counter)
+                } else {
+                    let (plaintext, head) = encode(body);
+                    plaintext_bytes = plaintext.len();
+                    log_packet(&head, &plaintext, body);
+                    let (wire, counter) = preview_wire(&self.cipher, plaintext);
+                    let offset = if optional_write {
+                        // Optional requests yield before their first byte on a busy socket.
+                        if self.peer_teardown_pending() { return Ok(false); }
+                        let mut write = || w.try_write(&wire);
+                        let attempt = match check { Some(check) => check(&mut write), None => Some(write()) };
+                        match attempt {
+                            None | Some(Ok(0)) => return Ok(false),
+                            Some(Ok(count)) => count,
+                            Some(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                            Some(Err(error)) => return Err(error),
+                        }
+                    } else if let Some(check) = check {
+                        let Some(offset) = checked_prefix(&w, &wire, check).await? else { return Ok(false); };
+                        offset
+                    } else { 0 };
+                    (offset, wire, counter)
+                };
+                transaction.writing = true;
+                if let Some(counter) = counter {
+                    if let Some(cipher) = self.cipher.lock().as_mut() { cipher.commit_encrypt(counter); }
+                }
+                w.write_all(&wire[offset..]).await?;
+                w.flush().await?;
+                idc23_written_ms = idc23_trace.map(|_| crate::timing::monotonic_nanos() / 1_000_000);
+                if matches!(purpose, RequestPurpose::BluetoothHandoff) {
+                    handoff_written_ms = Some(crate::timing::monotonic_nanos() / 1_000_000);
+                }
+                Ok::<_, io::Error>(true)
             }).await.map_err(|_| {
-                self.record_close("write_timeout");
+                if transaction.writing { self.record_close("write_timeout"); }
                 format!("RTSP 发送超时 CSeq={cseq} {method} {path}")
             })?;
-            if let Err(error) = written {
-                if self.event_trace.is_some() { self.record_close(&io_close_reason("write_error", &error)); }
-                let detail = format!("RTSP#{} CSeq={cseq} {method} {path} 写失败: {error}", self.trace_id);
-                crate::emit_log(&detail);
-                return Err(detail.into());
+            match written {
+                Ok(true) => transaction.writing = false,
+                Ok(false) => return Err(RequestError::Withdrawn),
+                Err(error) => {
+                    if self.event_trace.is_some() { self.record_close(&io_close_reason("write_error", &error)); }
+                    let detail = format!("RTSP#{} CSeq={cseq} {method} {path} 写失败: {error}", self.trace_id);
+                    log(detail.clone());
+                    return Err(detail.into());
+                }
             }
-            transaction.writing = false;
         }
         drop(w);
+        if let (Some(trace), Some(written_ms)) = (idc23_trace, idc23_written_ms) {
+            trace.detail(&format!("written mono_ms={written_ms}"));
+        }
+        let mgu_handoff = written.is_some();
         if let Some(written) = written { let _ = written.send(()); }
+        if let Some(mono_ms) = handoff_written_ms {
+            let path = if mgu_handoff { "mgu" } else { "generic" };
+            crate::emit_hid_log(&format!("HFP-NATIVE: disable_bluetooth_written mono_ms={mono_ms} rtsp={} cseq={cseq} path={path}", self.trace_id));
+        }
+        if let Some((body, head)) = written_snapshot {
+            let mut plaintext = Vec::with_capacity(plaintext_bytes);
+            plaintext.extend_from_slice(head.as_bytes());
+            plaintext.extend_from_slice(&body);
+            log_packet(&head, &plaintext, &body);
+        }
 
         if matches!(kind, Some("AUDIO_SETUP" | "MEDIA_SETUP")) {
             for line in crate::resource_trace::media_setup_written_latency(self.trace_id, cseq, body) {
-                crate::emit_log(&line);
+                log(line);
             }
         }
         if let Some(kind) = diagnostic_kind {
-            crate::emit_log(&format!("{kind} RTSP#{} CSeq={cseq} TX_WRITTEN bytes={} elapsed={}ms; socket write is not receiver acceptance",
-                self.trace_id, head.len() + body.len(), started.elapsed().as_millis()));
+            log(format!("{kind} RTSP#{} CSeq={cseq} TX_WRITTEN bytes={} elapsed={}ms; socket write is not receiver acceptance",
+                self.trace_id, plaintext_bytes, started.elapsed().as_millis()));
         }
-        let result = match tokio::time::timeout_at(deadline, rx).await {
+        let mut rx = rx;
+        let reply = match (tokio::time::timeout_at(deadline, &mut rx).await, purpose) {
+            (Err(_), RequestPurpose::InstrumentSetup(late)) => {
+                // Keep the original CSeq briefly. After the grace period the screen
+                // worker owns recovery and must retire this allocation before reuse.
+                log(format!("CLUSTER: RTSP#{} CSeq={cseq} SETUP reply late", self.trace_id));
+                let reply = tokio::select! {
+                    biased;
+                    reply = tokio::time::timeout_at(deadline + Self::INSTRUMENT_LATE_REPLY_GRACE, &mut rx) => reply,
+                    _ = self.wait_for_session_end() => return Err(RequestError::Other("instrument SETUP session ended".into())),
+                };
+                if reply.is_err() {
+                    *late.reply.lock() = Some((cseq, rx));
+                    transaction.retain_reply = true;
+                }
+                reply
+            }
+            (reply, _) => reply,
+        };
+        let result = match reply {
             Ok(Ok((msg, raw_head))) => {
                 if self.session_header.mbux.load(Ordering::Relaxed) && trace && !msg.headers.contains_key("session") {
-                    crate::emit_log(&format!("MBUX-SESSION RTSP#{} CSeq={cseq} {method} {path} status={} RX Session=absent TX Session={:?}",
+                    log(format!("MBUX-SESSION RTSP#{} CSeq={cseq} {method} {path} status={} RX Session=absent TX Session={:?}",
                         self.trace_id, msg.status(), session_header.trim_end().strip_prefix("Session: ")));
                 }
                 if let (Some(kind), Some(head)) = (&id9_kind, raw_head) {
                     let prefix = format!("{kind} RTSP#{} CSeq={cseq} RX_HEAD", self.trace_id);
                     crate::resource_trace::log_head(&format!("{prefix}_TEXT"), &head);
-                    for line in crate::resource_trace::bytes_lines(&prefix, &head) { crate::emit_log(&line); }
+                    for line in crate::resource_trace::bytes_lines(&prefix, &head) { log(line); }
                 }
                 Ok(msg)
             }
@@ -762,20 +1483,20 @@ impl RtspChannel {
                     Ok(message) => format!("status={}", message.status()),
                     Err(error) => format!("error={:?}", error.to_string()),
                 };
-                crate::emit_log(&format!("{trace} RTSP#{} CSeq={cseq} {method} {path} {outcome}", self.trace_id));
+                log(format!("{trace} RTSP#{} CSeq={cseq} {method} {path} {outcome}", self.trace_id));
             }
         }
         match &result {
-            Ok(message) if trace || message.status() != 200 => crate::emit_log(&format!("RTSP#{} RX CSeq={cseq} status={} body={}B elapsed={}ms", self.trace_id, message.status(), message.body.len(), started.elapsed().as_millis())),
-            Err(error) => crate::emit_log(&format!("RTSP#{} ERROR CSeq={cseq} elapsed={}ms {error}", self.trace_id, started.elapsed().as_millis())),
+            Ok(message) if trace || message.status() != 200 => log(format!("RTSP#{} RX CSeq={cseq} status={} body={}B elapsed={}ms", self.trace_id, message.status(), message.body.len(), started.elapsed().as_millis())),
+            Err(error) => log(format!("RTSP#{} ERROR CSeq={cseq} elapsed={}ms {error}", self.trace_id, started.elapsed().as_millis())),
             _ => {}
         }
         if let Some(kind) = diagnostic_kind {
             match &result {
                 Ok(message) => for line in crate::resource_trace::response(kind, self.trace_id, cseq, message) {
-                    crate::emit_log(&line);
+                    log(line);
                 },
-                Err(error) => crate::emit_log(&format!("{kind} RTSP#{} CSeq={cseq} RX_NONE rtsp_status=unavailable business_status=unavailable error={:?}; no rejection code received", self.trace_id, error.to_string())),
+                Err(error) => log(format!("{kind} RTSP#{} CSeq={cseq} RX_NONE rtsp_status=unavailable business_status=unavailable error={:?}; no rejection code received", self.trace_id, error.to_string())),
             }
         }
         result
@@ -794,27 +1515,74 @@ impl RtspChannel {
     pub(crate) async fn post_traced(
         &self, path: &str, body: &[u8], content_type: &str, hud: Option<HudPostTrace>,
     ) -> Result<i32, String> {
-        self.post_traced_if(path, body, content_type, hud, || true).await
+        self.post_guarded(path, body, content_type, hud, None).await
             .map(|cseq| cseq.expect("unconditional RTSP write"))
     }
 
-    pub(crate) async fn post_traced_if(
+    pub(crate) async fn post_guarded(
         &self, path: &str, body: &[u8], content_type: &str, hud: Option<HudPostTrace>,
-        should_write: impl FnOnce() -> bool,
+        start: Option<&crate::wifi_iap2::WriteStart>,
     ) -> Result<Option<i32>, String> {
+        self.post_with_first_write(path, body, content_type, hud, start, None, None).await
+    }
+
+    pub(crate) async fn post_library_guarded(&self, body: &[u8], start: &crate::wifi_iap2::WriteStart,
+        library: LibraryPostTrace) -> Result<Option<i32>, String> {
+        self.post_with_first_write("/command", body, "application/x-apple-binary-plist", None,
+            Some(start), None, Some(library)).await
+    }
+
+    pub(crate) async fn post_map_suggestion(&self, body: &[u8], check: CheckedWrite<'_>) -> Result<Option<i32>, String> {
+        self.post_with_first_write("/command", body, "application/x-apple-binary-plist", None, None, Some(check), None).await
+    }
+
+    async fn post_with_first_write(&self, path: &str, body: &[u8], content_type: &str, hud: Option<HudPostTrace>,
+        start: Option<&crate::wifi_iap2::WriteStart>, suggestion_check: Option<CheckedWrite<'_>>,
+        library: Option<LibraryPostTrace>) -> Result<Option<i32>, String> {
         if self.is_closed() { return Err("控制通道已关闭".into()); }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let cseq = self.next_cseq();
-        let mut transaction = TransactionGuard { channel: self, cseq, writing: false };
-        let mut w = tokio::time::timeout_at(deadline, self.write.lock()).await
-            .map_err(|_| "事件通道等待写锁超时".to_string())?;
+        let mut transaction = TransactionGuard {
+            channel: self, cseq, writing: false, retain_reply: false, map_suggestion: suggestion_check.is_some(),
+            iap_post: start.is_some(),
+        };
+        let lock = tokio::time::timeout_at(deadline, self.write.lock());
+        let mut w = if let Some(start) = start {
+            tokio::select! {
+                biased;
+                _ = start.cancelled() => return Ok(None),
+                result = lock => result,
+            }
+        } else { lock.await }.map_err(|_| "事件通道等待写锁超时".to_string())?;
         if self.is_closed() { return Err("控制通道已关闭".into()); }
-        if !should_write() { return Ok(None); }
+        let mut library_write = library.map(|trace| {
+            self.session_end.trace_library.store(true, Ordering::Release);
+            let posts = &self.session_end.library_posts;
+            let evicted = {
+                let mut pending = posts.lock();
+                let evicted = (pending.len() >= 64).then(|| pending.pop_front()).flatten();
+                pending.push_back(LibraryPost { channel: self.trace_id, cseq, trace, written: false });
+                evicted
+            };
+            if let Some(post) = evicted { post.log("result=tracking_limit"); }
+            LibraryPostWrite { posts, channel: self.trace_id, cseq, written: false }
+        });
         // Register before writing so a reply racing flush still has its CSeq metadata.
+        if let Some(start) = start {
+            let (link, generation) = start.identity();
+            let mut replies = self.session_end.iap_post_replies.lock();
+            if replies.len() >= 256 { replies.pop_front(); }
+            replies.push_back(IapPostReply { channel: self.trace_id, cseq, link, generation });
+        }
         if let Some(hud) = hud {
             let mut replies = self.hud_replies.lock();
             if replies.len() >= 256 { replies.pop_front(); }
             replies.push_back((cseq, hud));
+        }
+        if suggestion_check.is_some() {
+            let mut replies = self.session_end.map_suggestion_replies.lock();
+            if replies.len() >= 8 { replies.pop_front(); }
+            replies.push_back((self.trace_id, cseq));
         }
         if self.session_header.mbux.load(Ordering::Relaxed) {
             let mut state = self.session_header.state.lock();
@@ -832,26 +1600,60 @@ impl RtspChannel {
         let mut plaintext = Vec::with_capacity(head.len() + body.len());
         plaintext.extend_from_slice(head.as_bytes());
         plaintext.extend_from_slice(body);
-        transaction.writing = true;
-        let wire = {
-            let mut guard = self.cipher.lock();
-            match guard.as_mut() {
-                Some(cipher) => cipher.encrypt(&plaintext),
-                None => plaintext,
+        let (wire, counter) = {
+            let guard = self.cipher.lock();
+            match guard.as_ref() {
+                Some(cipher) => {
+                    let (wire, counter) = cipher.preview_encrypt(&plaintext);
+                    (wire, Some(counter))
+                }
+                None => (plaintext, None),
             }
         };
-        tokio::time::timeout_at(deadline, async {
-            w.write_all(&wire).await?;
-            w.flush().await
+        let written = tokio::time::timeout_at(deadline, async {
+            let offset = if let Some(start) = start {
+                match start.prefix(wire.len(), || w.writable(), || w.try_write(&wire), Some(self)).await? {
+                    Some(count) => count,
+                    None => return Ok(false),
+                }
+            } else if let Some(check) = suggestion_check {
+                let Some(count) = checked_prefix(&w, &wire, check).await? else { return Ok(false); };
+                count
+            } else { 0 };
+            transaction.writing = true;
+            if let Some(counter) = counter {
+                if let Some(cipher) = self.cipher.lock().as_mut() { cipher.commit_encrypt(counter); }
+            }
+            if let Some(start) = start.filter(|start| start.tracks_write()) {
+                start.finish_tracked(wire.len(), offset, || w.writable(), |at| w.try_write(&wire[at..])).await?;
+            } else {
+                w.write_all(&wire[offset..]).await?;
+            }
+            w.flush().await?;
+            Ok::<_, std::io::Error>(true)
         }).await.map_err(|_| { self.record_close("write_timeout"); "事件通道发送超时".to_string() })?
             .map_err(|e| {
                 if self.event_trace.is_some() { self.record_close(&io_close_reason("write_error", &e)); }
                 format!("事件通道写失败: {e}")
             })?;
         transaction.writing = false;
+        if !written {
+            if hud.is_some() { self.hud_replies.lock().retain(|(id, _)| *id != cseq); }
+            if self.session_header.mbux.load(Ordering::Relaxed) {
+                self.session_header.state.lock().async_cseqs.retain(|id| *id != cseq);
+            }
+            return Ok(None);
+        }
         if let Some(hud) = hud {
             crate::emit_log(&format!("HUD {hud} RTSP#{} CSeq={cseq} written", self.trace_id));
         }
+        if let Some(writer) = &mut library_write {
+            writer.finish();
+            drop(w);
+            let trace = library.expect("registered library trace");
+            LibraryPost { channel: self.trace_id, cseq, trace, written: true }.log("written");
+        }
+        transaction.retain_reply = transaction.map_suggestion || transaction.iap_post;
         Ok(Some(cseq))
     }
 
@@ -864,6 +1666,26 @@ impl RtspChannel {
         self.closed.send_replace(true);
         self.reader.abort();
         self.pending.lock().clear();
+        self.session_end.map_suggestion_replies.lock().retain(|(channel, _)| *channel != self.trace_id);
+        self.session_end.iap_post_replies.lock().retain(|post| post.channel != self.trace_id);
+        self.finish_library_posts("local_close");
+    }
+
+    fn finish_library_posts(&self, cause: &str) {
+        if !self.session_end.trace_library.load(Ordering::Acquire) { return; }
+        let completed = {
+            let mut posts = self.session_end.library_posts.lock();
+            let mut completed = Vec::new();
+            posts.retain(|post| {
+                if post.channel != self.trace_id { return true; }
+                if post.written {
+                    completed.push(LibraryPost { channel: post.channel, cseq: post.cseq, trace: post.trace, written: true });
+                }
+                false
+            });
+            completed
+        };
+        for post in completed { post.log(&format!("result=no_rtsp_reply_at_cleanup close={cause}")); }
     }
 
     pub fn is_closed(&self) -> bool { *self.closed.borrow() || self.reader.is_finished() }
@@ -878,6 +1700,9 @@ impl Drop for RtspChannel {
     fn drop(&mut self) {
         self.record_close("local_drop");
         self.reader.abort();
+        self.session_end.map_suggestion_replies.lock().retain(|(channel, _)| *channel != self.trace_id);
+        self.session_end.iap_post_replies.lock().retain(|post| post.channel != self.trace_id);
+        self.finish_library_posts("local_drop");
     }
 }
 
@@ -886,11 +1711,12 @@ pub type EventObserver = Arc<dyn Fn(u64, &str) + Send + Sync>;
 struct EventTrace {
     id: u64,
     observe: EventObserver,
-    closed: AtomicBool,
+    closed: Mutex<bool>,
 }
 impl EventTrace {
     fn close(&self, cause: &str) {
-        if !self.closed.swap(true, Ordering::AcqRel) { (self.observe)(self.id, cause); }
+        let first_close = !std::mem::replace(&mut *self.closed.lock(), true);
+        if first_close { (self.observe)(self.id, cause); }
     }
 }
 
@@ -904,11 +1730,50 @@ struct PendingReply {
     tx: oneshot::Sender<(RtspMessage, Option<Vec<u8>>)>,
     trace_head: bool,
     is_setup: bool,
+    idc23_trace: Option<Arc<idc23_trace::Request>>,
+    idc23_queue: Option<Arc<idc23_trace::Queue>>,
 }
 type PendingMap = Arc<Mutex<HashMap<i32, PendingReply>>>;
 
+/// CSeq belongs to a single reader. Older sequences stay retired when they leave the window.
+#[derive(Default)]
+struct InstrumentSelectionSequences {
+    latest: Option<i32>,
+    seen: u64,
+}
+
+impl InstrumentSelectionSequences {
+    fn record(&mut self, cseq: i32) -> bool {
+        let Some(latest) = self.latest else {
+            self.latest = Some(cseq);
+            self.seen = 1;
+            return true;
+        };
+        let delta = i64::from(cseq) - i64::from(latest);
+        if delta > 0 {
+            self.latest = Some(cseq);
+            self.seen = self.seen.checked_shl(delta as u32).unwrap_or(0) | 1;
+            return true;
+        }
+        let Some(bit) = 1_u64.checked_shl((-delta) as u32) else { return false; };
+        let first = self.seen & bit == 0;
+        self.seen |= bit;
+        first
+    }
+}
+
+struct InboundRequest<'a> {
+    message: RtspMessage,
+    ui_type: Option<&'static str>,
+    native_navigation: Option<NativeNavigationUpdate<'a>>,
+    audio_mode: Option<(u64, crate::resource_trace::AudioModeRequest)>,
+    _budget: tokio::sync::OwnedSemaphorePermit,
+}
+
+type InboundTeardown<'a> = (RtspMessage, TeardownAck<'a>);
+
 async fn reader_loop(
-    mut read: OwnedReadHalf,
+    read: OwnedReadHalf,
     write: SharedWrite,
     cipher: SharedCipher,
     pending: PendingMap,
@@ -921,17 +1786,73 @@ async fn reader_loop(
     event_trace: Option<Arc<EventTrace>>,
     session_end: Arc<SessionEnd>,
 ) {
+    let (requests, queued) = mpsc::channel(INBOUND_ACK_QUEUE);
+    let (teardowns, queued_teardowns) = mpsc::channel(4);
+    let (retired, retired_rx) = watch::channel(false);
+    let receive = read_messages(read, &cipher, &pending, &hud_replies, trace_id, &session_header,
+        event_trace.as_deref(), &session_end, requests, teardowns, &retired);
+    let dispatch = dispatch_requests(queued, queued_teardowns, &write, &cipher, &inbound_tx, trace_id,
+        reply.as_ref(), &view_areas, retired_rx, &session_end);
+    tokio::pin!(receive, dispatch);
+    tokio::select! {
+        biased;
+        teardown_queued = &mut receive => {
+            retired.send_replace(true);
+            pending.lock().clear();
+            if teardown_queued {
+                // This socket still owes its replies even if the other socket ended the session.
+                let _ = tokio::time::timeout(Duration::from_secs(2), &mut dispatch).await;
+            }
+        }
+        _ = &mut dispatch => (),
+    }
+    if event_trace.is_some() { session_end.record_end(RtspEndCause::EventClosed); }
+    pending.lock().clear();
+}
+
+async fn read_messages<'a>(
+    mut read: OwnedReadHalf,
+    cipher: &SharedCipher,
+    pending: &PendingMap,
+    hud_replies: &HudReplies,
+    trace_id: u64,
+    session_header: &SessionHeader,
+    event_trace: Option<&EventTrace>,
+    session_end: &'a SessionEnd,
+    requests: mpsc::Sender<InboundRequest<'a>>,
+    teardowns: mpsc::Sender<InboundTeardown<'a>>,
+    retired: &watch::Sender<bool>,
+) -> bool {
     let mut raw: Vec<u8> = Vec::with_capacity(8192);
     let mut plain: Vec<u8> = Vec::with_capacity(8192);
     let mut chunk = [0u8; 4096];
     let mut unsolicited_responses = 0u64;
-    let mut inbound_requests = 0u64;
-    let mut rejected_requests = 0u64;
-    let mut accepted_trace = 0u64;
-    let mut rejected_trace = 0u64;
+    let mut teardown_queued = false;
+    let mut instrument_selections = InstrumentSelectionSequences::default();
+    let request_budget = Arc::new(tokio::sync::Semaphore::new(2 * (MAX_RTSP_BODY + MAX_RTSP_HEADER + 4)));
+    // Bound read-ahead while keeping socket EOF, responses and TEARDOWN independent of ordinary ACKs.
+    let mut deferred = VecDeque::new();
+    let mut backlog_deadline = None;
     loop {
-        let n = match read.read(&mut chunk).await {
+        let read_result = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(backlog_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                if backlog_deadline.is_some() => {
+                if let Some(trace) = event_trace { trace.close("inbound_ack_backlog"); }
+                crate::emit_log(&format!("RTSP#{trace_id}: inbound ACK queue did not advance; closing reader"));
+                break;
+            }
+            permit = requests.reserve(), if !deferred.is_empty() => {
+                let Ok(permit) = permit else { break; };
+                permit.send(deferred.pop_front().unwrap());
+                backlog_deadline = (!deferred.is_empty()).then(|| tokio::time::Instant::now() + INBOUND_ACK_BACKLOG_WAIT);
+                continue;
+            }
+            result = read.read(&mut chunk) => result,
+        };
+        let n = match read_result {
             Ok(0) => {
+                retired.send_replace(true);
                 if let Some(trace) = &event_trace {
                     // Capture read order before diagnostics or queued event dispatch can yield.
                     session_end.record_end(RtspEndCause::EventClosed);
@@ -947,6 +1868,7 @@ async fn reader_loop(
                 break;
             }
         };
+        let received_ns = crate::timing::monotonic_nanos();
         raw.extend_from_slice(&chunk[..n]);
 
         // 1) 若通道已加密，把所有完整密文帧解到 plain
@@ -977,10 +1899,23 @@ async fn reader_loop(
 
         // 2) 切出完整 RTSP 消息并派发
         let messages = match parse_rtsp_messages_with(stream, |message, head| {
-            let teardown = session_end.matches_teardown(&message);
-            let capture = message.is_response() && message.cseq().is_some_and(|cseq|
-                pending.lock().get(&cseq).is_some_and(|p| p.trace_head));
-            (message, capture.then(|| head.to_vec()), teardown)
+            let capture = message.is_response() && message.cseq().is_some_and(|cseq| {
+                let pending = pending.lock();
+                pending.get(&cseq).is_some_and(|request| {
+                    if let Some(trace) = &request.idc23_trace {
+                        trace.finish(&format!("reply status={}", message.status()), received_ns);
+                    }
+                    request.trace_head
+                })
+            });
+            let mut request = message.first_line.split_whitespace();
+            let command = (request.next() == Some("POST") && request.next() == Some("/command"))
+                .then(|| crate::bplist::parse(&message.body).ok()).flatten();
+            // Event changeModes applies in dispatch order. Fence cross-socket claims now,
+            // including while a previous event response is waiting for the writer.
+            let native_navigation = event_trace.and(command.as_ref())
+                .and_then(|body| session_end.register_native_navigation(body));
+            (message, capture.then(|| head.to_vec()), head.len(), command, native_navigation)
         }) {
             Ok(messages) => messages,
             Err(error) => {
@@ -989,29 +1924,56 @@ async fn reader_loop(
                 break;
             }
         };
-        // Publish the pending end only for a batch we can dispatch. Before waking
-        // any response waiter, pause media recovery until TEARDOWN is acknowledged.
-        if messages.iter().any(|(_, _, teardown)| *teardown) {
-            session_end.begin_teardown();
-        }
-        for (mut msg, raw_head, teardown) in messages {
+        // Learn the Session header in wire order. Wake transaction waiters after registering the
+        // whole batch so a following TEARDOWN or selection can fence their next write.
+        let mut responses = Vec::new();
+        for (msg, raw_head, head_len, command, native_navigation) in messages {
             if msg.is_response() {
                 if let Some(c) = msg.cseq() {
                     let reply = pending.lock().remove(&c);
                     session_header.observe_response(&msg, c, reply.as_ref(), trace_id);
                     if let Some(reply) = reply {
-                        let _ = reply.tx.send((msg, raw_head));
+                        responses.push((reply, msg, raw_head));
                     } else {
                         // iAP output intentionally does not await RTSP replies; still expose rejection.
                         unsolicited_responses += 1;
-                        let business_status = crate::bplist::parse(&msg.body).ok()
-                            .and_then(|v| v.get("status").and_then(crate::bplist::Value::as_int));
+                        let body = crate::bplist::parse(&msg.body).ok();
+                        let business_status = body.as_ref().and_then(|v| v.get("status").and_then(crate::bplist::Value::as_int));
+                        if msg.status() >= 200 {
+                            let post = {
+                                let mut posts = session_end.iap_post_replies.lock();
+                                posts.iter().position(|post| post.channel == trace_id && post.cseq == c)
+                                    .and_then(|index| posts.remove(index))
+                            };
+                            if let Some(post) = post {
+                                if (msg.status() >= 300 || business_status.is_some_and(|value| value != 0))
+                                    && crate::wifi_iap2::reject_command(post.link, post.generation) {
+                                    crate::emit_log(&format!("WIFI-IAP#{}: current command rejected generation={} RTSP#{trace_id} CSeq={c} status={} business_status={business_status:?}",
+                                        post.link, post.generation, msg.status()));
+                                }
+                            }
+                        }
                         let hud = {
                             let mut replies = hud_replies.lock();
                             replies.iter().position(|(seq, _)| *seq == c)
                                 .and_then(|index| replies.remove(index)).map(|(_, trace)| trace)
                         };
-                        if let Some(hud) = hud {
+                        let library = if session_end.trace_library.load(Ordering::Acquire) {
+                            let mut posts = session_end.library_posts.lock();
+                            posts.iter().position(|p| p.channel == trace_id && p.cseq == c)
+                                .and_then(|i| posts.remove(i))
+                        } else { None };
+                        let map_suggestion = {
+                            let mut replies = session_end.map_suggestion_replies.lock();
+                            replies.iter().position(|entry| *entry == (trace_id, c))
+                                .and_then(|index| replies.remove(index)).is_some()
+                        };
+                        if map_suggestion {
+                            let empty_plist = body.as_ref().and_then(crate::bplist::Value::as_dict).is_some_and(|dict| dict.is_empty());
+                            crate::emit_log(&format!("CLUSTER: suggestUI response RTSP#{trace_id} CSeq={c} status={} business_status={business_status:?} empty_plist={empty_plist} body={}B; selection separate", msg.status(), msg.body.len()));
+                        } else if let Some(post) = library {
+                            post.log(&format!("result=rtsp_reply status={} business_status={business_status:?}; link ACK separate", msg.status()));
+                        } else if let Some(hud) = hud {
                             crate::emit_log(&format!("HUD {hud} RTSP#{trace_id} CSeq={c} response status={} business_status={business_status:?} body={}B",
                                 msg.status(), msg.body.len()));
                         } else if msg.status() != 200 || business_status.is_some_and(|s|s != 0) || unsolicited_responses <= 128 {
@@ -1019,84 +1981,181 @@ async fn reader_loop(
                         }
                     }
                 }
-            } else {
-                let cseq = msg.cseq();
-                let protocol = msg.response_protocol();
-                let validation = validate_inbound_command(&msg, view_areas.get());
-                inbound_requests += 1;
-                if validation.is_err() { rejected_requests += 1; }
-                let trace_count=if validation.is_err() { &mut rejected_trace } else { &mut accepted_trace };
-                if *trace_count < 32 {
-                    *trace_count += 1;
-                    let status=validation.as_ref().err().map(|v|v.0).unwrap_or(200);
-                    crate::emit_log(&format!("RTSP#{trace_id} IN request={inbound_requests} {} CSeq={cseq:?} validation_status={status}; pre-dispatch, response write separate",inbound_command_metadata(&msg)));
+                continue;
+            }
+            if session_end.matches_teardown(&msg) {
+                if let Ok(permit) = teardowns.try_reserve() {
+                    permit.send((msg, session_end.begin_teardown()));
+                    teardown_queued = true;
+                    retired.send_replace(true);
+                    deferred.clear();
+                    backlog_deadline = None;
                 }
-                if let Err((status, reason)) = validation {
-                    if let Err(error) = respond(&write, &cipher, protocol, cseq, status, reason, &[]).await {
-                        crate::emit_log(&format!("RTSP#{trace_id}: rejection write failed CSeq={cseq:?} status={status}: {error}"));
+                continue;
+            }
+            if *retired.borrow() { continue; }
+            let kind = command.as_ref().and_then(|body| body.get("type")?.as_str());
+            if let (Some(kind), Some(body)) = (kind, command.as_ref()) {
+                // Gate the instrument selection only. Replayed requests still reach the ACK writer.
+                session_end.cluster_ingress.queue(kind, body, msg.received_at, || {
+                    msg.cseq().is_none_or(|cseq| instrument_selections.record(cseq))
+                });
+                if let Some(bytes) = crate::wifi_iap2::command_bytes(body) {
+                    // Both sockets share the end state. Hold the gate through admission
+                    // while the TEARDOWN ACK is allowed to finish on either socket.
+                    let status = session_end.status.borrow();
+                    if status.state == SessionEndState::Live {
+                        session_end.iap_ingress.queue(event_trace.is_some(), bytes);
                     }
-                    continue;
                 }
-                if teardown || session_end.matches_teardown(&msg) {
-                    session_end.begin_teardown();
-                    let cause = match tokio::time::timeout(Duration::from_secs(1), respond_ok(&write, &cipher, protocol, cseq, &[])).await {
-                        Ok(Ok(())) => {
-                            crate::emit_log(&format!("RTSP#{trace_id}: peer TEARDOWN ACK written CSeq={cseq:?} status=200"));
-                            let _ = inbound_tx.send(msg);
-                            RtspEndCause::PeerTeardown
-                        }
-                        Ok(Err(error)) => {
-                            crate::emit_log(&format!("RTSP#{trace_id}: peer TEARDOWN ACK failed CSeq={cseq:?}: {error}"));
-                            RtspEndCause::PeerTeardownIncomplete
-                        }
-                        Err(_) => {
-                            crate::emit_log(&format!("RTSP#{trace_id}: peer TEARDOWN ACK timeout CSeq={cseq:?}"));
-                            RtspEndCause::PeerTeardownIncomplete
-                        }
-                    };
-                    session_end.finish_teardown(cause);
-                    continue;
-                }
-                let body = reply.as_ref().and_then(|f| f(&mut msg)).unwrap_or_default();
-                let ui_type = if msg.first_line.contains("/command") {
-                    crate::bplist::parse(&msg.body).ok().and_then(|v| match v.get("type").and_then(crate::bplist::Value::as_str) {
-                        Some("requestUI") => Some("requestUI"),
-                        Some("changeUIContext") => Some("changeUIContext"),
-                        _ => None,
-                    })
+            }
+            let ui_type = match kind {
+                Some("requestUI") => Some("requestUI"),
+                Some("changeUIContext") => Some("changeUIContext"),
+                _ => None,
+            };
+            let budget = request_budget.clone().try_acquire_many_owned((head_len + msg.body.len()) as u32);
+            if let Ok(budget) = budget {
+                let audio_mode = if kind == Some("changeModes") && session_end.bmw_audio_diagnostics.get().is_some() {
+                    command.as_ref().and_then(crate::resource_trace::AudioModeRequest::from_change_modes)
+                        .map(|mode| (received_ns, mode))
                 } else { None };
-                if let Some(ui_type) = ui_type {
-                    // Finish the UI command's acknowledgement before feedback can be scheduled.
-                    // iAP and touch keep their existing immediate dispatch path below.
-                    match respond_ok(&write, &cipher, protocol, cseq, &body).await {
-                        Ok(()) => {
-                            crate::emit_log(&format!("RTSP#{trace_id}: UI response TCP written type={ui_type} CSeq={cseq:?} status=200 body={}B",body.len()));
-                            let _ = inbound_tx.send(msg);
-                        }
-                        Err(error) => crate::emit_log(&format!("RTSP#{trace_id}: UI response failed type={ui_type} CSeq={cseq:?}: {error}")),
+                let request = InboundRequest { message: msg, ui_type, native_navigation, audio_mode, _budget: budget };
+                if deferred.is_empty() {
+                    match requests.try_send(request) {
+                        Ok(()) => continue,
+                        Err(mpsc::error::TrySendError::Full(request)) => deferred.push_back(request),
+                        Err(mpsc::error::TrySendError::Closed(_)) => return teardown_queued,
                     }
-                } else if body.is_empty() {
-                    // Touch/iAP delivery remains immediate; it must not wait for a socket write.
-                    let _ = inbound_tx.send(msg);
-                    if let Err(error)=respond_ok(&write, &cipher, protocol, cseq, &body).await {
-                        crate::emit_log(&format!("RTSP#{trace_id}: response write failed CSeq={cseq:?}: {error}"));
-                    }
-                } else {
-                    // Complete changeModes' business reply before dispatch can schedule the next
-                    // modesChanged. CSeq/status are metadata; never dump private command bodies.
-                    match respond_ok(&write, &cipher, protocol, cseq, &body).await {
-                        Ok(()) => crate::emit_log(&format!("RTSP#{trace_id}: business response written CSeq={cseq:?} body={}B",body.len())),
-                        Err(error) => crate::emit_log(&format!("RTSP#{trace_id}: business response failed CSeq={cseq:?}: {error}")),
-                    }
-                    let _ = inbound_tx.send(msg);
+                    backlog_deadline = Some(tokio::time::Instant::now() + INBOUND_ACK_BACKLOG_WAIT);
+                    continue;
                 }
+                if deferred.len() < INBOUND_ACK_QUEUE {
+                    deferred.push_back(request);
+                    continue;
+                }
+            }
+            // Beyond the bounded read-ahead, retire ordinary work and allow the final control
+            // messages or FIN to arrive before the backlog deadline closes the transport.
+            retired.send_replace(true);
+            deferred.clear();
+            backlog_deadline.get_or_insert_with(|| tokio::time::Instant::now() + INBOUND_ACK_BACKLOG_WAIT);
+        }
+        for (reply, msg, raw_head) in responses {
+            let _ = reply.tx.send((msg, raw_head));
+        }
+    }
+    teardown_queued
+}
+
+async fn dispatch_requests(
+    mut requests: mpsc::Receiver<InboundRequest<'_>>, mut teardowns: mpsc::Receiver<InboundTeardown<'_>>,
+    write: &SharedWrite, cipher: &SharedCipher,
+    inbound_tx: &mpsc::UnboundedSender<RtspMessage>, trace_id: u64, reply: Option<&CommandReply>,
+    view_areas: &SharedViewAreas, mut retired: watch::Receiver<bool>, session_end: &SessionEnd,
+) {
+    let mut inbound_requests = 0u64;
+    let mut rejected_requests = 0u64;
+    let mut accepted_trace = 0u64;
+    let mut rejected_trace = 0u64;
+    loop {
+        let ordinary_live = !*retired.borrow();
+        let InboundRequest { message: mut msg, ui_type, native_navigation, audio_mode, _budget } = tokio::select! {
+            biased;
+            Some((msg, mut ack)) = teardowns.recv() => {
+                let cseq = msg.cseq();
+                let result = tokio::time::timeout(Duration::from_secs(1), async {
+                    let mut writer = write.lock().await;
+                    respond(&mut writer, cipher, msg.response_protocol(), cseq, 200, "OK", &[], None).await
+                }).await;
+                match result {
+                    Ok(Ok(())) => {
+                        crate::emit_log(&format!("RTSP#{trace_id}: peer TEARDOWN ACK written CSeq={cseq:?} status=200"));
+                        ack.written = true;
+                        drop(ack);
+                        let _ = inbound_tx.send(msg);
+                    }
+                    Ok(Err(error)) => crate::emit_log(&format!("RTSP#{trace_id}: peer TEARDOWN ACK failed CSeq={cseq:?}: {error}")),
+                    Err(_) => crate::emit_log(&format!("RTSP#{trace_id}: peer TEARDOWN ACK timeout CSeq={cseq:?}")),
+                }
+                continue;
+            }
+            Some(request) = requests.recv(), if ordinary_live => request,
+            else => break,
+        };
+        if *retired.borrow() { continue; }
+        let cseq = msg.cseq();
+        let protocol = msg.response_protocol();
+        let validation = validate_inbound_command(&msg, view_areas.get(), Some(&session_end.cluster_ingress));
+        inbound_requests += 1;
+        if validation.is_err() { rejected_requests += 1; }
+        let trace_count=if validation.is_err() { &mut rejected_trace } else { &mut accepted_trace };
+        if *trace_count < 32 {
+            *trace_count += 1;
+            let status=validation.as_ref().err().map(|v|v.0).unwrap_or(200);
+            crate::emit_log(&format!("RTSP#{trace_id} IN request={inbound_requests} {} CSeq={cseq:?} validation_status={status}; pre-dispatch, response write separate",inbound_command_metadata(&msg)));
+        }
+        if let Err((status, reason)) = validation {
+            if let Err(error) = respond_ordinary(write, cipher, &mut retired, protocol, cseq, status, reason, &[], None).await {
+                crate::emit_log(&format!("RTSP#{trace_id}: rejection write failed CSeq={cseq:?} status={status}: {error}"));
+            }
+            continue;
+        }
+        let body = reply.and_then(|f| f(&mut msg)).unwrap_or_default();
+        let log_audio_mode = |result: &io::Result<bool>| {
+            if let (Some((received_ns, mode)), Some(diag)) = (&audio_mode, session_end.bmw_audio_diagnostics.get()) {
+                let control_id = diag.control_id;
+                let ack = match result { Ok(true) => "written", Ok(false) => "retired", Err(_) => "write_failed" };
+                let socket = if control_id == trace_id { "control" } else { "event" };
+                let ack_mono_ns = matches!(result, Ok(true)).then(crate::timing::monotonic_nanos);
+                diag.offer(format!(
+                    "BMW-AUDIO-ROUTE: control=RTSP#{control_id} socket=RTSP#{trace_id} ingress={socket} CSeq={cseq:?} rx_mono_ns={received_ns} ack_mono_ns={ack_mono_ns:?} changeModes ack={ack} {}",
+                    mode.describe(&body)));
+            }
+        };
+        if let Some(ui_type) = ui_type {
+            // Finish the UI command's acknowledgement before feedback can be scheduled.
+            // iAP and touch keep their existing immediate dispatch path below.
+            match respond_ordinary(write, cipher, &mut retired, protocol, cseq, 200, "OK", &body, None).await {
+                Ok(true) => {
+                    crate::emit_log(&format!("RTSP#{trace_id}: UI response TCP written type={ui_type} CSeq={cseq:?} status=200 body={}B",body.len()));
+                    if !*retired.borrow() { let _ = inbound_tx.send(msg); }
+                }
+                Ok(false) => (),
+                Err(error) => crate::emit_log(&format!("RTSP#{trace_id}: UI response failed type={ui_type} CSeq={cseq:?}: {error}")),
+            }
+        } else if body.is_empty() && native_navigation.is_none() {
+            // Touch/iAP delivery remains immediate; it must not wait for a socket write.
+            let _ = inbound_tx.send(msg);
+            let result = respond_ordinary(write, cipher, &mut retired, protocol, cseq, 200, "OK", &body, None).await;
+            log_audio_mode(&result);
+            if let Err(error) = result {
+                crate::emit_log(&format!("RTSP#{trace_id}: response write failed CSeq={cseq:?}: {error}"));
+            }
+        } else {
+            // Complete changeModes' business reply before dispatch can schedule the next
+            // modesChanged. CSeq/status are metadata; never dump private command bodies.
+            // A native app3 ACK carries the state applied by this request. A queued native
+            // update may still fence other traffic, including the next application claim.
+            let snapshot = if native_navigation.is_none() { session_end.mode_snapshot(&body, true) } else { None };
+            let result = respond_ordinary(write, cipher, &mut retired, protocol, cseq, 200, "OK", &body, snapshot).await;
+            let written = matches!(&result, Ok(true));
+            if native_navigation.is_some() && !written {
+                session_end.record_end(RtspEndCause::EventClosed);
+            }
+            drop(native_navigation);
+            log_audio_mode(&result);
+            match result {
+                Ok(true) => crate::emit_log(&format!("RTSP#{trace_id}: business response written CSeq={cseq:?} body={}B",body.len())),
+                Ok(false) => (),
+                Err(error) => crate::emit_log(&format!("RTSP#{trace_id}: business response failed CSeq={cseq:?}: {error}")),
+            }
+            if !*retired.borrow() && (written || msg.main_audio_return.is_none()) {
+                let _ = inbound_tx.send(msg);
             }
         }
     }
-    // 读循环退出：唤醒所有等待者
-    if event_trace.is_some() { session_end.record_end(RtspEndCause::EventClosed); }
     crate::emit_log(&format!("RTSP#{trace_id} IN summary requests={inbound_requests} rejected={rejected_requests} accepted_samples={accepted_trace}/32 rejected_samples={rejected_trace}/32; iAP delivery counted separately"));
-    pending.lock().clear();
 }
 
 fn inbound_command_metadata(message: &RtspMessage) -> String {
@@ -1121,12 +2180,13 @@ mod ingress_metadata_tests {
             let message=RtspMessage {
                 received_at: std::time::Instant::now(),
                 hid_screen_grant: None,
+                main_audio_return: None,
                 first_line:"POST /command RTSP/1.0".into(),headers:HashMap::new(),
                 body:encode(&Value::dict(vec![("type",Value::str(kind)),("params",Value::dict(vec![
                     ("data",Value::Data(b"PRIVATE_PAYLOAD".to_vec())),("url",Value::str("scheme:PRIVATE_URL")),
                 ]))])),
             };
-            let validation=validate_inbound_command(&message, None);
+            let validation=validate_inbound_command(&message, None, None);
             assert_eq!(validation.err().map(|v|v.0).unwrap_or(200),expected);
             let note=inbound_command_metadata(&message);
             assert!(note.contains(&format!("type={kind}")));
@@ -1134,7 +2194,7 @@ mod ingress_metadata_tests {
             assert!(!note.contains("PRIVATE"));
             assert!(!note.contains("scheme:"));
         }
-        let message=RtspMessage {received_at: std::time::Instant::now(),hid_screen_grant:None,first_line:"POST /PRIVATE_URL?secret=PRIVATE RTSP/1.0".into(),headers:HashMap::new(),body:b"PRIVATE_BODY".to_vec()};
+        let message=RtspMessage {received_at: std::time::Instant::now(),hid_screen_grant:None,main_audio_return:None,first_line:"POST /PRIVATE_URL?secret=PRIVATE RTSP/1.0".into(),headers:HashMap::new(),body:b"PRIVATE_BODY".to_vec()};
         let note=inbound_command_metadata(&message);
         assert!(note.contains("target=other"));
         assert!(!note.contains("PRIVATE"));
@@ -1150,7 +2210,8 @@ pub(crate) fn is_box_observation_command(kind: &str) -> bool {
 // Validate only the command endpoint; other RTSP methods retain their existing behavior.
 // Known no-op notifications remain accepted. Parameter rules follow our actual consumers,
 // including both HID layouts and optional device UUID, rather than a stricter peer schema.
-fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::display_layout::ViewAreas>)
+fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::display_layout::ViewAreas>,
+    instrument: Option<&crate::cluster_screen::Ingress>)
     -> Result<Option<&'a crate::display_layout::Layout>, (u16, &'static str)> {
     use crate::bplist::Value;
     let mut line = message.first_line.split_whitespace();
@@ -1161,6 +2222,10 @@ fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::
     let field = |name: &str| command.get(name).or_else(|| command.get("params").and_then(|p| p.get(name)));
     let valid = match kind {
         "updateViewArea" => {
+            if crate::receiver_ui::display_target(&command).is_err() { return Err(bad); }
+            if let Some(valid) = command.get("params").and_then(|p| instrument?.update_area(p)) {
+                return if valid { Ok(None) } else { Err(bad) };
+            }
             return crate::display_layout::match_update(areas, command.get("params"), crate::emit_log)
                 .map(Some).map_err(|_| if areas.is_none() { (501, "Not Implemented") } else { bad });
         }
@@ -1172,6 +2237,8 @@ fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::
             report.is_some_and(|r| !r.is_empty()) && field("uuid").is_none_or(|id| id.as_str().is_some() || id.as_int().is_some_and(|n| n >= 0))
         }
         "requestSiri" => matches!(command.get("params").and_then(|p| p.get("siriAction")).or_else(|| command.get("siriAction")).and_then(Value::as_int), Some(1..=3)),
+        "uiAppearanceUpdate" | "mapAppearanceUpdate" => crate::receiver_ui::appearance(&command).is_some(),
+        "accessoryAcquireFocus" => command.get("params").is_none_or(|v| matches!(v, Value::Dict(_))),
         "setNightMode" => {
             // The consumer tries the decoded top-level value, then params; an invalid
             // top-level type must not mask a valid nested night mode.
@@ -1186,27 +2253,60 @@ fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::
     if valid { Ok(None) } else { Err(bad) }
 }
 
-async fn respond_ok(write: &SharedWrite, cipher: &SharedCipher, protocol: &str, cseq: Option<i32>, body: &[u8]) -> std::io::Result<()> {
-    respond(write, cipher, protocol, cseq, 200, "OK", body).await
+async fn respond_ordinary(write: &SharedWrite, cipher: &SharedCipher, retired: &mut watch::Receiver<bool>,
+    protocol: &str, cseq: Option<i32>, status: u16, reason: &str, body: &[u8], snapshot: Option<ModeSnapshot<'_>>,
+) -> std::io::Result<bool> {
+    let mut writer = tokio::select! {
+        biased;
+        _ = retired.wait_for(|retired| *retired) => return Ok(false),
+        writer = write.lock() => writer,
+    };
+    // Finish a started encrypted frame before the TEARDOWN writer can use this socket.
+    respond(&mut writer, cipher, protocol, cseq, status, reason, body, snapshot).await.map(|()| true)
 }
 
-async fn respond(write: &SharedWrite, cipher: &SharedCipher, protocol: &str, cseq: Option<i32>, status: u16, reason: &str, body: &[u8]) -> std::io::Result<()> {
-    let mut head = format!("{protocol} {status} {reason}\r\nContent-Length: {}\r\n", body.len());
-    if let Some(c) = cseq { head.push_str(&format!("CSeq: {c}\r\n")); }
-    if !body.is_empty() { head.push_str("Content-Type: application/x-apple-binary-plist\r\n"); }
-    head.push_str("\r\n");
-    let mut plaintext = head.into_bytes();
-    plaintext.extend_from_slice(body);
-    let mut w = write.lock().await;
-    let wire = {
-        let mut guard = cipher.lock();
-        match guard.as_mut() {
-            Some(c) => c.encrypt(&plaintext),
-            None => plaintext,
+struct ResponseWrite<'a> {
+    writer: &'a mut OwnedWriteHalf,
+    partial: bool,
+}
+
+impl Drop for ResponseWrite<'_> {
+    fn drop(&mut self) {
+        if self.partial {
+            let _ = socket2::SockRef::from(self.writer.as_ref()).shutdown(std::net::Shutdown::Write);
         }
+    }
+}
+
+async fn respond(write: &mut OwnedWriteHalf, cipher: &SharedCipher, protocol: &str, cseq: Option<i32>,
+    status: u16, reason: &str, body: &[u8], snapshot: Option<ModeSnapshot<'_>>,
+) -> std::io::Result<()> {
+    let encode = |body: &[u8]| {
+        let mut head = format!("{protocol} {status} {reason}\r\nContent-Length: {}\r\n", body.len());
+        if let Some(c) = cseq { head.push_str(&format!("CSeq: {c}\r\n")); }
+        if !body.is_empty() { head.push_str("Content-Type: application/x-apple-binary-plist\r\n"); }
+        head.push_str("\r\n");
+        let mut plaintext = head.into_bytes();
+        plaintext.extend_from_slice(body);
+        (plaintext, ())
     };
-    w.write_all(&wire).await?;
-    w.flush().await
+    let mut response = ResponseWrite { writer: write, partial: false };
+    let (written, wire, counter) = if let Some(snapshot) = snapshot {
+        let (written, wire, counter, _, ()) = snapshot.write_prefix(response.writer, cipher, encode).await?;
+        (written, wire, counter)
+    } else {
+        let (wire, counter) = preview_wire(cipher, encode(body).0);
+        let written = response.writer.write(&wire).await?;
+        (written, wire, counter)
+    };
+    if written == 0 { return Err(io::ErrorKind::WriteZero.into()); }
+    response.partial = written < wire.len();
+    if let Some(counter) = counter {
+        if let Some(cipher) = cipher.lock().as_mut() { cipher.commit_encrypt(counter); }
+    }
+    response.writer.write_all(&wire[written..]).await?;
+    response.partial = false;
+    response.writer.flush().await
 }
 
 #[cfg(test)]
@@ -1223,18 +2323,30 @@ mod tests {
             ("safeArea", rect(20, 650))]);
         let info = Value::dict(vec![("viewAreas", Value::array(vec![rect(0, 800), cropped]))]);
         let areas = ViewAreas::new(&info, 800, 480, Some("Main"), true, false);
-        let event = |uuid, index| RtspMessage { received_at: std::time::Instant::now(), hid_screen_grant: None, first_line: "POST /command RTSP/1.0".into(),
+        let event = |uuid, index| RtspMessage { received_at: std::time::Instant::now(), hid_screen_grant: None, main_audio_return: None, first_line: "POST /command RTSP/1.0".into(),
             headers: HashMap::new(), body: encode(&Value::dict(vec![("type", Value::str("updateViewArea")),
                 ("params", Value::dict(vec![("uuid", Value::str(uuid)), ("viewAreaIndex", Value::int(index))]))])) };
-        let layout = validate_inbound_command(&event("main", 1), Some(&areas)).unwrap().unwrap();
+        let layout = validate_inbound_command(&event("main", 1), Some(&areas), None).unwrap().unwrap();
         assert_eq!(layout.safe, Rect { x: 20, y: 0, w: 650, h: 400 });
         for invalid in [event("aux", 1), event("Main", 2), event("Main", -1)] {
-            assert_eq!(validate_inbound_command(&invalid, Some(&areas)), Err((400, "Bad Request")));
+            assert_eq!(validate_inbound_command(&invalid, Some(&areas), None), Err((400, "Bad Request")));
         }
-        assert_eq!(validate_inbound_command(&event("Main", 0), None), Err((501, "Not Implemented")));
+        assert_eq!(validate_inbound_command(&event("Main", 0), None, None), Err((501, "Not Implemented")));
         let missing_params = RtspMessage { body: encode(&Value::dict(vec![("type", Value::str("updateViewArea"))])),
             ..event("Main", 0) };
-        assert_eq!(validate_inbound_command(&missing_params, Some(&areas)), Err((400, "Bad Request")));
+        assert_eq!(validate_inbound_command(&missing_params, Some(&areas), None), Err((400, "Bad Request")));
+        let aux = "acabed80-3883-435c-9260-19128a4c1a79";
+        let instrument = Value::dict(vec![("displays", Value::array(vec![
+            Value::dict(vec![("type", Value::int(110)), ("uuid", Value::str("Main"))]),
+            Value::dict(vec![("type", Value::int(111)), ("uuid", Value::str(aux)), ("widthPixels", Value::int(800)),
+                ("heightPixels", Value::int(480)), ("viewAreas", Value::array(vec![rect(0,800), rect(10,600)]))]),
+        ]))]);
+        let ingress = crate::cluster_screen::Ingress::default();
+        ingress.configure_views(&[crate::cluster_screen::Display::declared(&instrument).unwrap()]);
+        assert!(matches!(validate_inbound_command(&event(aux, 0), Some(&areas), Some(&ingress)), Ok(None)));
+        assert_eq!(validate_inbound_command(&event(aux, 2), Some(&areas), Some(&ingress)), Err((400, "Bad Request")));
+        assert!(matches!(validate_inbound_command(&event("main", 1), Some(&areas), Some(&ingress)), Ok(Some(_))));
+
     }
 
     async fn box_startup_sequence(kinds: &[&str]) {
@@ -1283,6 +2395,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_native_take_fences_the_confirmed_navigation_write() {
+        use crate::bplist::Value;
+        let fixture = crate::screen_resource::tests::Fixture::new(crate::modes::Modes::initial()).await;
+        let control = &fixture.session.control;
+        let modes = Arc::new(Mutex::new(crate::modes::Modes::initial()));
+        control.bind_modes(modes.clone());
+        let lease = {
+            let mut modes = modes.lock();
+            let (claim, lease) = modes.navigation_begin().unwrap();
+            assert!(modes.commit_aux(&claim));
+            lease
+        };
+        *control.navigation_confirmation.lock() = Some((7, lease));
+        assert_eq!(control.with_confirmed_navigation(7, || 1), Some(1));
+        let grant = control.with_navigation_grant(7, None, |grant| grant).unwrap();
+        assert_eq!(control.with_navigation_grant(7, Some(grant), |_| 1), Some(1));
+        assert!(control.with_navigation_grant(7, Some(grant + 1), |_| panic!("foreign grant admitted")).is_none());
+        let take = Value::dict(vec![("type", Value::str("changeModes")), ("params", Value::dict(vec![
+            ("appStates", Value::array(vec![Value::dict(vec![("appStateID", Value::int(3)), ("state", Value::Bool(true))])])),
+        ]))]);
+        let pending = control.session_end.register_native_navigation(&take).unwrap();
+        assert!(control.with_confirmed_navigation(7, || panic!("replay passed a pending native take")).is_none());
+        assert!(control.with_navigation_grant(7, Some(grant), |_| panic!("lane reference passed native take")).is_none());
+        assert!(control.with_instrument_navigation(&modes.lock(), Some(7),
+            |_| panic!("instrument suggestion passed a pending native take")).is_none());
+        drop(pending);
+        assert_eq!(control.with_confirmed_navigation(7, || 1), Some(1));
+        let _teardown = control.session_end.begin_teardown();
+        assert!(control.with_confirmed_navigation(7, || panic!("replay passed TEARDOWN")).is_none());
+    }
+
+    #[tokio::test]
     async fn box_observation_notifications_do_not_block_following_detection() {
         box_startup_sequence(&["showUI","stopUI","setLimitedUI","updateDisplayPanels","accessoryGiveFocus"]).await;
     }
@@ -1315,6 +2459,75 @@ mod tests {
         let reply=channel.request("POST","/feedback",&[],"application/octet-stream",&[],Duration::from_secs(1)).await.unwrap();
         assert_eq!(reply.status(),200);assert_eq!(reply.body,b"ok");
         assert!(inbound.try_recv().is_err());server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn realtime_flush_carries_the_cut_and_withdraws_before_writing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (read, write) = client.into_split();
+        let (control, _inbound) = RtspChannel::spawn(read, write, None);
+        let cut = crate::realtime_flush::Cut {
+            stream: crate::audio_pacing::StreamId { rtsp: control.trace_id(), stream_id: 82,
+                setup_accepted_at: std::time::Instant::now() },
+            grant: 1, playback_generation: 2, seq: 0, ts: u32::MAX, issued: std::time::Instant::now(),
+        };
+        assert!(matches!(control.flush_realtime_audio(cut, &|_| None).await, Err(RequestError::Withdrawn)));
+        let writer = control.write.lock().await;
+        assert!(matches!(control.flush_realtime_audio(cut, &|write| Some(write())).await, Err(RequestError::Withdrawn)));
+        drop(writer);
+        let server = async {
+            let mut wire = Vec::new();
+            let request = loop {
+                assert_ne!(peer.read_buf(&mut wire).await.unwrap(), 0);
+                if let Some(message) = parse_rtsp_messages(&mut wire).unwrap().pop() { break message; }
+            };
+            assert_eq!(request.first_line, "FLUSH / RTSP/1.0");
+            assert_eq!(request.headers.get("rtp-info").unwrap(), "seq=0;rtptime=4294967295");
+            assert!(request.body.is_empty());
+            peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\nRTP-Info: rtptime=4294967294\r\nContent-Length: 0\r\n\r\n",
+                request.cseq().unwrap()).as_bytes()).await.unwrap();
+        };
+        let (reply, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(control.flush_realtime_audio(cut, &|write| Some(write())), server)
+        }).await.unwrap();
+        let reply = reply.unwrap();
+        assert_eq!(reply.status(), 200);
+        assert_eq!(crate::realtime_flush::reported_position(&reply.headers["rtp-info"]), Some(u32::MAX - 1));
+    }
+
+    #[tokio::test]
+    async fn metrics_skips_a_busy_writer_and_a_pending_sample_does_not_block_feedback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (read, write) = client.into_split();
+        let (control, _inbound) = RtspChannel::spawn(read, write, None);
+        let writer = control.write.lock().await;
+        assert!(matches!(control.request_metrics().await, Err(RequestError::Withdrawn)));
+        drop(writer);
+        let server = async {
+            let mut wire = Vec::new();
+            let mut requests = Vec::new();
+            while requests.len() < 2 {
+                assert_ne!(peer.read_buf(&mut wire).await.unwrap(), 0);
+                requests.extend(parse_rtsp_messages(&mut wire).unwrap());
+            }
+            assert_eq!(requests[0].first_line, "POST /metrics RTSP/1.0");
+            assert!(requests[0].body.is_empty());
+            assert_eq!(requests[1].first_line, "POST /feedback RTSP/1.0");
+            // Answer heartbeat first while the optional metrics request is still pending.
+            for (request, status) in [(&requests[1], "200 OK"), (&requests[0], "404 Not Found")] {
+                peer.write_all(format!("RTSP/1.0 {status}\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
+                    request.cseq().unwrap()).as_bytes()).await.unwrap();
+            }
+        };
+        let (metrics, feedback, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(biased; control.request_metrics(), control.request_feedback(None), server)
+        }).await.unwrap();
+        assert_eq!(metrics.unwrap().status(), 404);
+        assert_eq!(feedback.unwrap().status(), 200);
     }
 
     #[tokio::test]
@@ -1457,11 +2670,14 @@ mod tests {
             ("POST /command-extra RTSP/1.0", b"opaque".to_vec(), 200),
         ];
         for kind in ["iAPSendMessage", "hidSendReport", "requestUI", "changeUIContext", "changeModes",
-            "requestSiri", "setNightMode", "forceKeyFrame", "hidSetInputMode", "ping", "fps"] {
+            "requestSiri", "setNightMode", "uiAppearanceUpdate", "mapAppearanceUpdate", "forceKeyFrame", "hidSetInputMode", "ping", "fps"] {
             let params = match kind {
                 "iAPSendMessage" => Value::dict(vec![("data",Value::Data(vec![1]))]),
                 "hidSendReport" => Value::dict(vec![("report",Value::Data(vec![1]))]),
                 "requestSiri" => Value::dict(vec![("siriAction",Value::int(2))]),
+                "uiAppearanceUpdate" | "mapAppearanceUpdate" => Value::dict(vec![
+                    ("uuid", Value::str("panel")), ("appearanceMode", Value::int(1)), ("appearanceSetting", Value::int(0)),
+                ]),
                 "setNightMode" => Value::dict(vec![("nightMode",Value::bool(true))]),
                 _ => Value::dict(vec![]),
             };
@@ -1474,6 +2690,8 @@ mod tests {
             ("hidSendReport", Value::dict(vec![])),
             ("hidSendReport", Value::dict(vec![("report",Value::str("invalid"))])),
             ("requestSiri", Value::dict(vec![("siriAction",Value::int(99))])),
+            ("mapAppearanceUpdate", Value::dict(vec![("appearanceMode", Value::int(1))])),
+            ("uiAppearanceUpdate", Value::dict(vec![("uuid", Value::str("panel")), ("appearanceMode", Value::int(2))])),
             ("setNightMode", Value::dict(vec![])),
         ] {
             cases.push(("POST /command RTSP/1.0",encode(&Value::dict(vec![("type",Value::str(kind)),("params",params)])),400));
@@ -1603,6 +2821,172 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_primary_commands_apply_and_acknowledge_in_order() {
+        use crate::bplist::{encode, Value};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut car = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (phone, _) = listener.accept().await.unwrap();
+        let (r, w) = phone.into_split();
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let notified = Arc::new(tokio::sync::Notify::new());
+        let (order, signal) = (applied.clone(), notified.clone());
+        let reply: CommandReply = Arc::new(move |msg| {
+            order.lock().push(msg.cseq());
+            signal.notify_one();
+            (msg.cseq() == Some(19)).then(|| encode(&Value::dict(vec![("status", Value::int(0))])))
+        });
+        let (channel, mut inbound) = RtspChannel::spawn_with_reply(r, w, None, Some(reply), Default::default(), None);
+        let writer = channel.hold_writer_for_test().await;
+        let mut commands = Vec::new();
+        for (cseq, kind) in [(19, "changeModes"), (20, "requestUI")] {
+            let body = encode(&Value::dict(vec![("type", Value::str(kind))]));
+            commands.extend_from_slice(format!("POST /command RTSP/1.0\r\nCSeq: {cseq}\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
+            commands.extend_from_slice(&body);
+        }
+        car.write_all(&commands).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), notified.notified()).await.unwrap();
+        assert_eq!(*applied.lock(), vec![Some(19)]);
+        assert!(inbound.is_empty());
+        drop(writer);
+        let responses = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut buffer = Vec::new();
+            let mut chunk = [0; 1024];
+            let mut responses = Vec::new();
+            while responses.len() < 2 {
+                let n = car.read(&mut chunk).await.unwrap();
+                assert_ne!(n, 0);
+                buffer.extend_from_slice(&chunk[..n]);
+                responses.extend(parse_rtsp_messages(&mut buffer).unwrap());
+            }
+            responses
+        }).await.unwrap();
+        assert_eq!(responses.iter().map(RtspMessage::cseq).collect::<Vec<_>>(), vec![Some(19), Some(20)]);
+        assert!(responses[1].body.is_empty());
+        for cseq in [19, 20] {
+            assert_eq!(tokio::time::timeout(Duration::from_secs(1), inbound.recv()).await.unwrap().unwrap().cseq(), Some(cseq));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_burst_can_wait_for_the_ack_worker_to_free_queue_slots() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut requests = Vec::new();
+        for cseq in 1..=70 {
+            requests.extend_from_slice(format!("OPTIONS * RTSP/1.0\r\nCSeq: {cseq}\r\n\r\n").as_bytes());
+        }
+        assert!(requests.len() < 4096);
+        peer.write_all(&requests).await.unwrap();
+        let (r, w) = client.into_split();
+        let (channel, _inbound) = RtspChannel::spawn(r, w, None);
+        let responses = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut buffer = Vec::new();
+            let mut responses = Vec::new();
+            let mut chunk = [0; 4096];
+            while responses.len() < 70 {
+                let n = peer.read(&mut chunk).await.unwrap();
+                assert_ne!(n, 0);
+                buffer.extend_from_slice(&chunk[..n]);
+                responses.extend(parse_rtsp_messages(&mut buffer).unwrap());
+            }
+            responses
+        }).await.unwrap();
+        assert_eq!(responses.iter().filter_map(RtspMessage::cseq).collect::<Vec<_>>(), (1..=70).collect::<Vec<_>>());
+        assert!(responses.iter().all(|reply| reply.status() == 200));
+        assert!(!channel.is_closed());
+    }
+
+    #[tokio::test]
+    async fn eof_retires_queued_ui_but_allows_a_pending_session_teardown_ack() {
+        use crate::bplist::{encode, Value};
+        use tokio::time::timeout;
+        for teardown in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let (r, w) = client.into_split();
+            let state = Arc::new(SessionEnd::default());
+            state.uri.set(crate::rtsp_uri::SessionUri::new("127.0.0.1", 41).unwrap()).unwrap();
+            let applied = Arc::new(AtomicBool::new(false));
+            let mode = applied.clone();
+            let callback: CommandReply = Arc::new(move |msg| {
+                if msg.cseq() == Some(2) { mode.store(true, Ordering::Release); }
+                None
+            });
+            let (events, mut reasons) = mpsc::unbounded_channel();
+            let (channel, mut inbound) = RtspChannel::spawn_with_reply(r, w, None, Some(callback), Default::default(),
+                Some((Arc::new(move |_, why| { let _ = events.send(why.to_owned()); }), state)));
+            assert_eq!(reasons.recv().await.unwrap(), "open");
+            let held = channel.hold_writer_for_test().await;
+            for (cseq, kind) in [(1, "ping"), (2, "changeModes")] {
+                let body = encode(&Value::dict(vec![("type", Value::str(kind))]));
+                peer.write_all(format!("POST /command RTSP/1.0\r\nCSeq: {cseq}\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+                peer.write_all(&body).await.unwrap();
+                if cseq == 1 { assert_eq!(timeout(Duration::from_secs(1), inbound.recv()).await.unwrap().unwrap().cseq(), Some(1)); }
+            }
+            if teardown { peer.write_all(b"TEARDOWN / RTSP/1.0\r\nCSeq: 3\r\n\r\n").await.unwrap(); }
+            peer.shutdown().await.unwrap();
+            assert_eq!(timeout(Duration::from_secs(1), reasons.recv()).await.unwrap().unwrap(), "peer_eof");
+            if !teardown {
+                timeout(Duration::from_secs(1), channel.wait_for_control_close()).await.unwrap();
+            }
+            drop(held);
+            if teardown {
+                let received = timeout(Duration::from_secs(1), inbound.recv()).await.unwrap().unwrap();
+                assert_eq!(received.cseq(), Some(3));
+                assert_eq!(channel.end_detail(RtspEndCause::EventClosed), "车机主动结束");
+            }
+            assert!(!applied.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn full_ack_queue_keeps_reading_fin_and_reserves_session_teardown() {
+        use crate::bplist::{encode, Value};
+        use tokio::time::timeout;
+        for teardown in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let (r, w) = client.into_split();
+            let state = Arc::new(SessionEnd::default());
+            state.uri.set(crate::rtsp_uri::SessionUri::new("127.0.0.1", 41).unwrap()).unwrap();
+            let applied = Arc::new(AtomicBool::new(false));
+            let mode = applied.clone();
+            let callback: CommandReply = Arc::new(move |msg| {
+                if msg.cseq() == Some(2) { mode.store(true, Ordering::Release); }
+                None
+            });
+            let (events, mut reasons) = mpsc::unbounded_channel();
+            let (channel, mut inbound) = RtspChannel::spawn_with_reply(r, w, None, Some(callback), Default::default(),
+                Some((Arc::new(move |_, why| { let _ = events.send(why.to_owned()); }), state)));
+            assert_eq!(reasons.recv().await.unwrap(), "open");
+            let held = channel.hold_writer_for_test().await;
+            peer.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n").await.unwrap();
+            assert_eq!(timeout(Duration::from_secs(1), inbound.recv()).await.unwrap().unwrap().cseq(), Some(1));
+            let modes = encode(&Value::dict(vec![("type", Value::str("changeModes"))]));
+            let mut burst = format!("POST /command RTSP/1.0\r\nCSeq: 2\r\nContent-Length: {}\r\n\r\n", modes.len()).into_bytes();
+            burst.extend_from_slice(&modes);
+            for cseq in 3..=82 {
+                burst.extend_from_slice(format!("OPTIONS * RTSP/1.0\r\nCSeq: {cseq}\r\n\r\n").as_bytes());
+            }
+            if teardown { burst.extend_from_slice(b"TEARDOWN / RTSP/1.0\r\nCSeq: 83\r\n\r\n"); }
+            peer.write_all(&burst).await.unwrap();
+            peer.shutdown().await.unwrap();
+            assert_eq!(timeout(Duration::from_millis(500), reasons.recv()).await.unwrap().unwrap(), "peer_eof");
+            drop(held);
+            if teardown {
+                assert_eq!(timeout(Duration::from_secs(1), inbound.recv()).await.unwrap().unwrap().cseq(), Some(83));
+                assert_eq!(channel.end_detail(RtspEndCause::EventClosed), "车机主动结束");
+            } else {
+                assert!(timeout(Duration::from_secs(1), inbound.recv()).await.unwrap().is_none());
+            }
+            assert!(!applied.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
     async fn cancelled_queued_write_does_not_consume_an_encryption_nonce() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1648,7 +3032,80 @@ mod tests {
 #[cfg(test)]
 mod cancellation_tests {
     use super::*;
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn idc23_trace_preserves_the_received_reply_if_the_waiter_is_cancelled() {
+        let (control, mut peer) = pair().await;
+        let (queue, _stalled_writer) = idc23_trace::Queue::new();
+        let queue = Arc::new(queue);
+        assert!(control.idc23_trace.set(queue.clone()).is_ok());
+
+        let mut cancelled = Box::pin(control.request_feedback(None));
+        assert!(poll_fn(|cx| Poll::Ready(cancelled.as_mut().poll(cx).is_pending())).await);
+        let cancelled_cseq = read_request(&mut peer).await.cseq().unwrap();
+        drop(cancelled);
+        assert!(control.pending.lock().is_empty());
+
+        use crate::bplist::{Value, encode};
+        let body = encode(&Value::dict(vec![("streams", Value::array(vec![
+            Value::dict(vec![("type", Value::int(102))]),
+        ]))]));
+        let mut setup = Box::pin(control.request("SETUP", "/", &body, "application/x-apple-binary-plist", &[], Duration::from_secs(3)));
+        assert!(poll_fn(|cx| Poll::Ready(setup.as_mut().poll(cx).is_pending())).await);
+        let reply_cseq = read_request(&mut peer).await.cseq().unwrap();
+        peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {reply_cseq}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !control.pending.lock().is_empty() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let before_cancellation = crate::timing::monotonic_nanos() / 1_000_000;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(setup);
+
+        let log = queue.take_lines().into_iter().filter(|line| line.starts_with("ID9-150:")).collect::<Vec<_>>();
+        assert_eq!(log.len(), 6, "{log:?}");
+        assert!(log[0].contains(&format!("CSeq={cancelled_cseq} feedback queued")));
+        assert!(log[1].contains(&format!("CSeq={cancelled_cseq} feedback written")));
+        assert!(log[2].contains(&format!("CSeq={cancelled_cseq} feedback cancelled")));
+        assert!(log[5].contains(&format!("CSeq={reply_cseq} AUDIO_SETUP reply status=200")));
+        let timestamp = |line: &str| line.split_once("mono_ms=").unwrap().1.split_whitespace().next().unwrap().parse::<u64>().unwrap();
+        assert!(timestamp(&log[4]) <= timestamp(&log[5]), "{log:?}");
+        assert!(timestamp(&log[5]) <= before_cancellation, "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn event_channel_acknowledges_encrypted_request_queued_before_reader_starts() {
+        let (control, _control_peer) = pair().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut peer_cipher = ControlCipher::new([2; 32], [1; 32]);
+        let request = peer_cipher.encrypt(b"OPTIONS / RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n");
+        peer.write_all(&request).await.unwrap();
+        socket.readable().await.unwrap();
+
+        let (read, write) = socket.into_split();
+        let (_event, mut inbound) = control.spawn_event_with_cipher(
+            read, write, Some(ControlCipher::new([1; 32], [2; 32])), None, Arc::new(|_, _| {}),
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let mut header = [0; HEADER_SIZE];
+            peer.read_exact(&mut header).await.unwrap();
+            let mut frame = header.to_vec();
+            frame.resize(HEADER_SIZE + usize::from(u16::from_le_bytes(header)) + TAG_SIZE, 0);
+            peer.read_exact(&mut frame[HEADER_SIZE..]).await.unwrap();
+            let (mut plain, consumed) = peer_cipher.decrypt(&frame).unwrap();
+            assert_eq!(consumed, frame.len());
+            let mut reply = parse_rtsp_messages(&mut plain).unwrap();
+            assert_eq!(reply.len(), 1);
+            let reply = reply.pop().unwrap();
+            assert_eq!(reply.status(), 200);
+            assert_eq!(reply.cseq(), Some(1));
+            assert_eq!(inbound.recv().await.unwrap().cseq(), Some(1));
+        }).await.unwrap();
+    }
 
     async fn event_eof_with_queued_request(control: &RtspChannel) -> mpsc::UnboundedReceiver<RtspMessage> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1660,9 +3117,14 @@ mod cancellation_tests {
             if cause == "peer_eof" { tx.send(()).unwrap(); }
         }));
         peer.write_all(b"OPTIONS / RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while inbound.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
         peer.shutdown().await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), observed.recv()).await.unwrap().unwrap();
-        assert_eq!(inbound.len(), 1, "EOF must be observable before dispatch drains the queue");
+        assert_eq!(inbound.len(), 1, "EOF must be observable while session handling is still pending");
         inbound
     }
 
@@ -1743,6 +3205,68 @@ mod cancellation_tests {
     }
 
     #[tokio::test]
+    async fn teardown_and_fin_are_acknowledged_after_the_other_socket_ends() {
+        let (control, mut peer) = pair().await;
+        control.set_session_uri(crate::rtsp_uri::SessionUri::new("127.0.0.1", 42).unwrap()).unwrap();
+        let _queued = event_eof_with_queued_request(&control).await;
+        let held = control.write.lock().await;
+        peer.write_all(b"TEARDOWN / RTSP/1.0\r\nCSeq: 77\r\n\r\n").await.unwrap();
+        peer.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        drop(held);
+        let ack = tokio::time::timeout(Duration::from_secs(1), read_request(&mut peer)).await.unwrap();
+        assert_eq!((ack.status(), ack.cseq()), (200, Some(77)));
+        assert_eq!(control.end_detail(RtspEndCause::FeedbackFailed), "事件通道关闭");
+    }
+
+    #[tokio::test]
+    async fn teardown_after_setup_response_in_the_same_read_uses_the_learned_session() {
+        let (control, mut peer) = pair().await;
+        control.enable_mbux_session_header();
+        control.set_session_uri(crate::rtsp_uri::SessionUri::new("127.0.0.1", 42).unwrap()).unwrap();
+        let setup = crate::callback_context::spawn({
+            let control = control.clone();
+            async move { control.request("SETUP", "/", &[], "", &[], Duration::from_secs(2)).await }
+        });
+        let cseq = read_request(&mut peer).await.cseq().unwrap();
+        let batch = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: current\r\n\r\nTEARDOWN / RTSP/1.0\r\nCSeq: 77\r\nSession: current\r\n\r\n");
+        peer.write_all(batch.as_bytes()).await.unwrap();
+        peer.shutdown().await.unwrap();
+        assert_eq!(setup.await.unwrap().unwrap().status(), 200);
+        let ack = tokio::time::timeout(Duration::from_secs(1), read_request(&mut peer)).await.unwrap();
+        assert_eq!((ack.status(), ack.cseq()), (200, Some(77)));
+        assert_eq!(control.end_detail(RtspEndCause::FeedbackFailed), "车机主动结束");
+    }
+
+    #[tokio::test]
+    async fn simultaneous_teardowns_finish_after_both_sockets_write_their_ack() {
+        let (control, mut control_peer) = pair().await;
+        control.set_session_uri(crate::rtsp_uri::SessionUri::new("127.0.0.1", 42).unwrap()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let event_socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut event_peer, _) = listener.accept().await.unwrap();
+        let (r, w) = event_socket.into_split();
+        let (event, _inbound) = control.spawn_event(r, w, None, Arc::new(|_, _| {}));
+        let control_writer = control.write.lock().await;
+        let event_writer = event.write.lock().await;
+        let mut status = control.session_end.status.subscribe();
+        control_peer.write_all(b"TEARDOWN / RTSP/1.0\r\nCSeq: 77\r\n\r\n").await.unwrap();
+        event_peer.write_all(b"TEARDOWN / RTSP/1.0\r\nCSeq: 88\r\n\r\n").await.unwrap();
+        control_peer.shutdown().await.unwrap();
+        event_peer.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), status.wait_for(|state| state.pending_acks == 2)).await.unwrap().unwrap();
+        drop(event_writer);
+        let ack = read_request(&mut event_peer).await;
+        assert_eq!((ack.status(), ack.cseq()), (200, Some(88)));
+        assert!(tokio::time::timeout(Duration::from_millis(30), control.wait_for_peer_teardown()).await.is_err());
+        drop(control_writer);
+        let ack = read_request(&mut control_peer).await;
+        assert_eq!((ack.status(), ack.cseq()), (200, Some(77)));
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(1), control.wait_for_peer_teardown()).await.unwrap(),
+            RtspEndCause::PeerTeardown));
+    }
+
+    #[tokio::test]
     async fn closing_reader_during_teardown_has_a_bounded_end() {
         let (control, mut peer) = pair().await;
         control.set_session_uri(crate::rtsp_uri::SessionUri::new("127.0.0.1", 42).unwrap()).unwrap();
@@ -1809,6 +3333,7 @@ mod cancellation_tests {
                 Some((Arc::new(move |id, cause| { tx.send((id, cause.to_owned())).unwrap(); }), Default::default())));
             let id = channel.trace_id();
             assert_eq!(events.recv().await.unwrap(), (id, "open".to_owned()));
+            assert_eq!(channel.while_event_open(|| id), Some(id));
             match expected {
                 "peer_eof" => peer.shutdown().await.unwrap(),
                 "read_error" => { socket2::SockRef::from(&peer).set_linger(Some(std::time::Duration::ZERO)).unwrap(); drop(peer); }
@@ -1821,12 +3346,51 @@ mod cancellation_tests {
             else {
                 assert!(tokio::time::timeout(std::time::Duration::from_secs(2), inbound.recv()).await.unwrap().is_none());
                 channel.close();
+                assert!(channel.while_event_open(|| ()).is_none());
             }
             let (closed_id, cause) = events.recv().await.unwrap();
             assert_eq!(closed_id, id);
             assert!(cause.starts_with(expected), "{cause}");
             if expected == "read_error" { assert!(cause.contains("ConnectionReset") && cause.contains("errno=Some("), "{cause}"); }
             assert!(events.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn bmw_audio_diagnostics_preserve_control_and_event_replies() {
+        use crate::bplist::{encode, Value};
+        let (control, mut control_peer) = pair().await;
+        let (lines, mut received) = mpsc::channel(4);
+        assert!(control.session_end.bmw_audio_diagnostics.set(BmwAudioDiagnostics {
+            control_id: control.trace_id(), lines, dropped: Arc::default(),
+        }).is_ok());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut event_peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (event_socket, _) = listener.accept().await.unwrap();
+        let (r, w) = event_socket.into_split();
+        let reply = encode(&Value::dict(vec![("status", Value::int(0)), ("params", Value::dict(vec![
+            ("resources", Value::array(vec![Value::dict(vec![("resourceID", Value::int(2)), ("entity", Value::int(2))])])),
+        ]))]));
+        let reply_body = reply.clone();
+        let (_event, _inbound) = control.spawn_event(r, w, Some(Arc::new(move |_| Some(reply_body.clone()))), Arc::new(|_, _| {}));
+        let request = encode(&Value::dict(vec![("type", Value::str("changeModes")), ("params", Value::dict(vec![
+            ("reason", Value::str("PRIVATE_REASON")),
+            ("resources", Value::array(vec![Value::dict(vec![("resourceID", Value::int(2)), ("transferType", Value::int(1))])])),
+            ("appStates", Value::array(vec![Value::dict(vec![("appStateID", Value::int(3)), ("state", Value::Bool(true))])])),
+        ]))]));
+        for (peer, ingress, expected) in [(&mut control_peer, "control", &[][..]), (&mut event_peer, "event", reply.as_slice())] {
+            peer.write_all(format!("POST /command RTSP/1.0\r\nCSeq: 19\r\nContent-Length: {}\r\n\r\n", request.len()).as_bytes()).await.unwrap();
+            peer.write_all(&request).await.unwrap();
+            let ack = tokio::time::timeout(Duration::from_secs(2), read_request(peer)).await.unwrap();
+            assert_eq!(ack.status(), 200);
+            assert_eq!(ack.cseq(), Some(19));
+            assert_eq!(ack.body.as_slice(), expected);
+            let line = tokio::time::timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
+            assert!(line.contains(&format!("ingress={ingress} CSeq=Some(19)")));
+            assert!(line.contains("ack=written main_audio=true transfer=Some(1) turn_by_turn=true requested_active=Some(true)"));
+            assert!(!line.contains("PRIVATE_REASON"));
+            if ingress == "control" { assert!(line.contains("business_status=None reply_main_entity=None")); }
+            else { assert!(line.contains("business_status=Some(0) reply_main_entity=Some(2)")); }
         }
     }
 
@@ -1913,6 +3477,44 @@ mod cancellation_tests {
             }
         }).await.unwrap();
         assert_eq!(channel.hud_replies.lock().front().map(|(seq, trace)| (*seq, trace.serial)), Some((cseq, 3)));
+    }
+
+    #[tokio::test]
+    async fn map_suggestion_reply_tracking_is_nonblocking_and_scoped_to_cseq() {
+        let (channel, mut peer) = pair().await;
+        let allow = |write: &mut dyn FnMut() -> std::io::Result<usize>| Some(write());
+        let cseq = channel.post_map_suggestion(b"map", &allow).await.unwrap().unwrap();
+        assert_eq!(read_request(&mut peer).await.cseq(), Some(cseq));
+        let other = channel.post_traced("/command", b"other", "application/octet-stream", None).await.unwrap();
+        assert_eq!(read_request(&mut peer).await.cseq(), Some(other));
+        peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {other}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        assert_eq!(channel.session_end.map_suggestion_replies.lock().front().copied(), Some((channel.trace_id(), cseq)));
+        peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !channel.session_end.map_suggestion_replies.lock().is_empty() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let deny = |_: &mut dyn FnMut() -> std::io::Result<usize>| None;
+        assert_eq!(channel.post_map_suggestion(b"map", &deny).await.unwrap(), None);
+        assert!(channel.session_end.map_suggestion_replies.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn library_post_tracks_each_reply_and_clears_only_its_own_connection() {
+        let (channel, mut peer) = pair().await;
+        let trace = LibraryPostTrace { link: 21, generation: 3, message: 0x4c01, seq: 42 };
+        let first = channel.post_with_first_write("/command", b"info", "application/octet-stream",
+            None, None, None, Some(trace)).await.unwrap().unwrap();
+        assert_eq!(read_request(&mut peer).await.cseq(), Some(first));
+        let second = channel.post_with_first_write("/command", b"update", "application/octet-stream",
+            None, None, None, Some(LibraryPostTrace { message: 0x4c04, seq: 43, ..trace })).await.unwrap().unwrap();
+        assert_eq!(read_request(&mut peer).await.cseq(), Some(second));
+        peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {second}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while channel.session_end.library_posts.lock().len() != 1 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(channel.session_end.library_posts.lock().front().map(|p| (p.cseq, p.written)), Some((first, true)));
+        channel.close();
+        assert!(channel.session_end.library_posts.lock().is_empty());
     }
 
     #[tokio::test]

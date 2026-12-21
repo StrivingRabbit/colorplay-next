@@ -14,7 +14,8 @@ import java.util.concurrent.TimeUnit
 /** GPU-only scaling between hardware codecs; no decoded YUV readback. */
 internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private val sh: Int,
                                   private val tw: Int, private val th: Int,
-                                  private val projectionFailure: ((Exception) -> Unit)? = null) : AutoCloseable {
+                                  private val projectionFailure: ((Exception) -> Unit)? = null,
+                                  private val contentRect: android.graphics.Rect? = null) : AutoCloseable {
     private var display = EGL14.EGL_NO_DISPLAY
     private var context = EGL14.EGL_NO_CONTEXT
     private var window = EGL14.EGL_NO_SURFACE
@@ -23,6 +24,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     private var textureId = 0
     private var overlayId = 0
     private var overlayBounds = FloatArray(4)
+    private var mapNight = false
     private var showOverlay = false
     private var presentedOverlay: Boolean? = null
     private var onPresented: ((Boolean, Int, Int) -> Unit)? = null
@@ -35,6 +37,8 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         }
     }
     private var hasFrame = false
+    @Volatile var lastProjectionFrameAtMs = 0L
+        private set
     private var failed = false
     private var thread: HandlerThread? = null
     private val available = LinkedBlockingQueue<Boolean>(1)
@@ -70,9 +74,10 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                 uniform sampler2D toolbar;
                 uniform vec4 bounds;
                 uniform bool showToolbar;
+                uniform float mapBrightness;
                 varying vec2 t;
                 void main(){
-                    vec3 map = texture2D(image,t).rgb;
+                    vec3 map = texture2D(image,t).rgb * mapBrightness;
                     vec2 pixel = gl_FragCoord.xy - bounds.xy;
                     if (showToolbar && all(greaterThanEqual(pixel,vec2(0.))) && all(lessThan(pixel,bounds.zw))) {
                         vec2 uv = pixel / bounds.zw;
@@ -151,6 +156,17 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         worker?.let { it.removeCallbacks(redrawPosition); it.post(redrawPosition) }
     }
 
+    fun setMapNight(night: Boolean) {
+        worker?.post {
+            synchronized(this) {
+                if (texture != null && mapNight != night) {
+                    mapNight = night
+                    if (hasFrame) renderProjection(false)
+                }
+            }
+        }
+    }
+
     fun setOverlayVisible(visible: Boolean) {
         worker?.post {
             synchronized(this) {
@@ -169,6 +185,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             overlayBounds[0] = origin.first.toFloat()
             overlayBounds[1] = th - origin.second - overlayBounds[3]
             draw(System.nanoTime(), newFrame)
+            if (newFrame) lastProjectionFrameAtMs = android.os.SystemClock.uptimeMillis()
             if (presentedOverlay != showOverlay || presentedOrigin != origin) {
                 presentedOrigin = origin
                 presentedOverlay = showOverlay
@@ -190,9 +207,12 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                 hasFrame = true
             }
             GLES20.glViewport(0,0,tw,th);GLES20.glClearColor(0f,0f,0f,1f);GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            // The receiver owns the canvas: stretch the source over its full declared screen.
-            // AirPlay's normalized touch -> source pixel mapping then stays valid on both axes.
-            val scale=maxOf(tw.toDouble()/sw,th.toDouble()/sh)
+            val content = contentRect
+            if (content != null) {
+                // Display coordinates are top-left based; GL viewport placement is bottom-left based.
+                GLES20.glViewport(content.left, th - content.bottom, content.width(), content.height())
+            }
+            val scale=maxOf((content?.width() ?: tw).toDouble()/sw,(content?.height() ?: th).toDouble()/sh)
             GLES20.glUseProgram(program)
             val pos=GLES20.glGetAttribLocation(program,"p");val uv=GLES20.glGetAttribLocation(program,"uv")
             vertices.position(0);GLES20.glVertexAttribPointer(pos,2,GLES20.GL_FLOAT,false,16,vertices);GLES20.glEnableVertexAttribArray(pos)
@@ -205,6 +225,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             if (projectionFailure != null) {
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, overlayId)
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "mapBrightness"), if (mapNight) .75f else 1f)
                 GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "toolbar"), 1)
                 GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "showToolbar"), if (showOverlay) 1 else 0)
                 GLES20.glUniform4fv(GLES20.glGetUniformLocation(program, "bounds"), 1, overlayBounds, 0)

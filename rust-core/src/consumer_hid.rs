@@ -12,7 +12,16 @@ struct Device {
     touch_reports: BTreeSet<u8>,
     touch_fields: BTreeMap<(u8, usize), TouchFields>,
     report_bits: HashMap<u8, usize>,
+    call_control_reports: BTreeMap<u8, CallControlReport>,
     pressed: HashMap<u8, BTreeSet<u32>>,
+}
+
+#[derive(Default)]
+struct CallControlReport {
+    telephony: bool,
+    console: bool,
+    other_input: bool,
+    input_items: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -117,6 +126,21 @@ const MULTI_AXIS_CONTROLLER: u32 = 0x0001_0008;
 const MAX_ROTATION_STEPS: usize = 16;
 
 fn supported(u: u32) -> bool { matches!(u, 0xb0|0xb1|0xb3|0xb4|0xb5|0xb6|0xb7|0xb9|0xcd|0xcf) }
+
+#[cfg(test)]
+#[test]
+fn scan_hold_aggregates_devices_and_emits_release_only_after_last_source() {
+    let mut hid = ConsumerHid::default();
+    let first = Value::int(1);
+    let second = Value::int(2);
+    assert_eq!(hid.report(Some(&first), &[0xb3]), Some(vec![0xb3]));
+    assert_eq!(hid.report(Some(&first), &[0xb3]), Some(vec![]));
+    assert_eq!(hid.report(Some(&second), &[0xb3]), Some(vec![]));
+    assert_eq!(hid.report(Some(&first), &[0]), Some(vec![]));
+    assert_eq!(hid.report(Some(&second), &[0]), Some(vec![0x100b3]));
+    assert_eq!(hid.report(Some(&first), &[0xb4]), Some(vec![0xb4]));
+    assert_eq!(hid.report(Some(&first), &[0xb5]), Some(vec![0xb5, 0x100b4]));
+}
 fn identity(v: &Value) -> Option<String> {
     v.as_str().map(|s| s.trim().to_ascii_lowercase().trim_start_matches("0x").to_string())
         .or_else(|| v.as_int().filter(|n| *n>=0).map(|n| format!("{n:x}")))
@@ -138,6 +162,30 @@ mod tests {
         0x09,0xb5,0x09,0xb6,0x09,0xb7,0x09,0xb8,0x09,0xb9,
         0x09,0xba,0x09,0xbb,0x05,7,0x09,0x2a,0x75,8,0x95,1,0x81,0,0xc0,
     ];
+
+    #[test]
+    fn local_phone_keys_merge_duplicate_devices_and_report_ids_until_every_release() {
+        let mut descriptor = vec![0x85, 1];
+        descriptor.extend(TELEPHONY);
+        descriptor.extend([0x85, 2]);
+        descriptor.extend(TELEPHONY);
+        let a = Value::int(1); let b = Value::int(2);
+        let info = Value::dict(vec![("hidDevices", Value::array([a.clone(), b.clone()].into_iter().map(|id|
+            Value::dict(vec![("uuid", id), ("hidDescriptor", Value::Data(descriptor.clone()))])).collect()))]);
+        let mut local = ConsumerHid::from_info(&info).with_local_phone_dedup(true);
+        assert_eq!(local.report(Some(&a), &[1, 1]), Some(vec![PHONE_HOOK]));
+        assert_eq!(local.report(Some(&a), &[2, 1]), Some(vec![]));
+        assert_eq!(local.report(Some(&b), &[1, 1]), Some(vec![]));
+        assert_eq!(local.report(Some(&a), &[1, 0]), Some(vec![]));
+        assert_eq!(local.report(Some(&a), &[1, 1]), Some(vec![]));
+        assert_eq!(local.report(Some(&b), &[2, 3]), Some(vec![PHONE_DROP]));
+        assert_eq!(local.report(Some(&a), &[2, 3]), Some(vec![]));
+        for id in [&a, &b] { for report in [1, 2] { assert_eq!(local.report(Some(id), &[report, 0]), Some(vec![])); } }
+        assert_eq!(local.report(Some(&b), &[1, 1]), Some(vec![PHONE_HOOK]));
+        let mut carwith = ConsumerHid::from_info(&info).with_local_phone_dedup(false);
+        assert_eq!(carwith.report(Some(&a), &[1, 1]), Some(vec![PHONE_HOOK]));
+        assert_eq!(carwith.report(Some(&b), &[1, 1]), Some(vec![PHONE_HOOK]));
+    }
 
     #[test]
     fn phone_array_uses_qualified_usages_and_only_new_press_edges() {
@@ -197,6 +245,19 @@ mod tests {
         0x7f,0x75,8,0x95,2,0x81,2,0x05,1,0x09,0x38,0x15,0x81,0x25,0x7f,0x75,8,
         0x95,1,0x81,6,0xc0,
     ];
+    #[test]
+    fn call_diagnostics_trace_raw_hook_drop_and_console_without_dial_digits_or_touch() {
+        let phone = Device::parse(TELEPHONY).unwrap();
+        assert_eq!(phone.call_control_sample(&[1]), Some((0, true, Some(&[1][..]))));
+        assert_eq!(phone.call_control_sample(&[3]), Some((0, true, Some(&[3][..]))));
+        assert_eq!(phone.call_control_sample(&[5]), Some((0, true, None)));
+        assert_eq!(phone.call_control_sample(&[1, 2]), None);
+        let console = Device::parse(MGU_KNOB).unwrap();
+        assert_eq!(console.call_control_sample(&[0, 0, 0, 1]), Some((0, false, Some(&[0, 0, 0, 1][..]))));
+        let touch = Device::parse(&[0x05,0x0d,0x09,4,0xa1,1,0x09,0x42,0x75,1,0x95,1,0x81,2,0xc0]).unwrap();
+        assert_eq!(touch.call_control_sample(&[1]), None);
+    }
+
     const G38_KNOB: &[u8] = &[
         0x05,1,0x09,8,0xa1,1,0x05,9,0x09,1,0x15,0,0x25,1,0x75,1,0x95,1,0x81,2,
         0x05,0x0c,0x0a,0x24,2,0x95,1,0x81,2,0x95,6,0x81,1,0x05,1,0x09,0x38,
@@ -545,6 +606,10 @@ fn read_bits(bytes: &[u8], offset: usize, size: usize) -> u32 {
 
 impl Device {
     fn parse(bytes: &[u8]) -> Option<Self> {
+        Self::parse_with_outback(bytes, false)
+    }
+
+    fn parse_with_outback(bytes: &[u8], outback: bool) -> Option<Self> {
         if bytes.len()>4096 { return None; }
         let (mut at, mut g, mut stack) = (0, Globals::default(), Vec::new());
         let (mut usages, mut range) = (Vec::new(), None);
@@ -589,18 +654,29 @@ impl Device {
                     let end=offset.checked_add(g.size.checked_mul(g.count)?)?;
                     if end>32768{return None;} device.report_bits.insert(g.id,end);
                     let controller = application == MULTI_AXIS_CONTROLLER;
-                    if application >> 16 == 0x0d {
-                        device.touch_reports.insert(g.id);
-                        if application == 0xd0004 && value & 7 == 2 {
-                            for (index, &usage) in usages.iter().take(g.count).enumerate() {
-                                if matches!(usage, 0xd0042 | 0xd0033 | 0xd0038 | 0xd0051 | 0x10030 | 0x10031) {
-                                    device.touch_fields.entry((g.id, finger)).or_default().set(usage, TouchField {
-                                        offset: offset + index*g.size, size: g.size, min: i64::from(g.min), max: g.max,
-                                    });
-                                }
+                    if value & 1 == 0 {
+                        let report = device.call_control_reports.entry(g.id).or_default();
+                        report.input_items += 1;
+                        report.telephony |= application >> 16 == 0x0b || usages.iter().any(|usage| usage >> 16 == 0x0b);
+                        report.console |= controller;
+                        report.other_input |= usages.is_empty() || !usages.iter().all(|&usage|
+                            is_phone_key(usage) || usage == 0xb0000 || usage == 0xc0224 ||
+                            (usage >> 16 == 0x0c && supported(usage & 0xffff)) ||
+                            (controller && (usage >> 16 == 0x09 || matches!(usage, 0x10030 | 0x10031 | 0x10038))));
+                    }
+                    let digitizer = application >> 16 == 0x0d;
+                    if digitizer { device.touch_reports.insert(g.id); }
+                    if (application == 0xd0004 || outback && (digitizer || application >> 16 == 1))
+                        && value & 7 == 2 {
+                        for (index, &usage) in usages.iter().take(g.count).enumerate() {
+                            if matches!(usage, 0xd0042 | 0xd0033 | 0xd0038 | 0xd0051 | 0x10030 | 0x10031) {
+                                device.touch_fields.entry((g.id, finger)).or_default().set(usage, TouchField {
+                                    offset: offset + index*g.size, size: g.size, min: i64::from(g.min), max: g.max,
+                                });
                             }
                         }
-                    } else if value&1==0 && usages.iter().any(|u|matches!(u>>16, 0x0b | 0x0c) ||
+                    }
+                    if !digitizer && value&1==0 && usages.iter().any(|u|matches!(u>>16, 0x0b | 0x0c) ||
                         controller && matches!(u,0x90001|0x10030|0x10031|0x10038)) {
                         device.fields.push(Field{id:g.id,offset,size:g.size,count:g.count,
                             variable:value&2!=0,relative:value&4!=0,controller,min:g.min,usages:usages.clone()});
@@ -610,6 +686,12 @@ impl Device {
                 (0,_)=>{usages.clear();range=None;},
                 _=>{},
             }
+        }
+        if outback {
+            device.touch_reports.extend(device.touch_fields.iter().filter_map(|(&(id, _), fields)| {
+                (fields.tip.or(fields.touch).is_some() && fields.x.is_some() && fields.y.is_some()).then_some(id)
+            }));
+            device.touch_fields.retain(|(id, _), _| device.touch_reports.contains(id));
         }
         (collections.is_empty() && (!device.fields.is_empty() || !device.touch_reports.is_empty())).then_some(device)
     }
@@ -635,6 +717,24 @@ impl Device {
             (0, bytes)
         };
         self.report_bits.get(&id).is_some_and(|bits| bits.div_ceil(8) == body.len())
+    }
+
+    fn call_control_sample<'a>(&self, bytes: &'a [u8]) -> Option<(u8, bool, Option<&'a [u8]>)> {
+        if self.is_touch_report(bytes) || !self.matches_report_length(bytes) { return None; }
+        let id = if self.has_ids { *bytes.first()? } else { 0 };
+        let report = self.call_control_reports.get(&id)?;
+        if !report.telephony && !report.console { return None; }
+        let raw = (!report.other_input || (report.telephony && report.input_items == 1 &&
+            self.is_phone_only_array_sample(id, bytes))).then_some(bytes).filter(|b| b.len() <= 32);
+        Some((id, report.telephony, raw))
+    }
+
+    fn is_phone_only_array_sample(&self, id: u8, bytes: &[u8]) -> bool {
+        let Some(field) = self.fields.iter().find(|f| f.id == id && !f.variable && f.count == 1) else { return false; };
+        let body = if self.has_ids { &bytes[1..] } else { bytes };
+        let index = i64::from(read_bits(body, field.offset, field.size)) - i64::from(field.min);
+        usize::try_from(index).ok().and_then(|i| field.usages.get(i))
+            .is_some_and(|&usage| is_phone_key(usage) || usage == 0xb0000)
     }
 
     fn diagnostic_report(&self, bytes: &[u8]) -> String {
@@ -717,16 +817,53 @@ pub struct ConsumerHid {
     counts: BTreeMap<String, ReportCounts>,
     unmatched: ReportCounts,
     main_display: Option<String>,
+    call_control_trace: Option<CallControlTrace>,
+    local_phone_dedup: bool,
+    outback: bool,
+    outback_missing_range_logs: u8,
 }
+
+#[derive(Default)]
+struct CallControlTrace {
+    last: BTreeMap<(String, u8), Option<Vec<u8>>>,
+    telephony: usize,
+    console: usize,
+}
+
 impl ConsumerHid {
+    pub fn with_local_phone_dedup(mut self, enabled: bool) -> Self {
+        self.local_phone_dedup = enabled;
+        self
+    }
     pub fn for_session(session_id: u64, info: &Value, main_display: &str) -> Self {
-        let mut hid = Self::from_info(info);
+        Self::for_session_with_outback(session_id, info, main_display, false)
+    }
+    pub fn for_session_with_outback(session_id: u64, info: &Value, main_display: &str, outback: bool) -> Self {
+        let mut hid = Self::from_info_with_outback(info, outback);
         hid.session_id = Some(session_id);
         hid.main_display = Some(display_identity(main_display));
         hid
     }
+    pub fn with_call_control_trace(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.call_control_trace = Some(CallControlTrace::default());
+            for (id, device) in &self.devices {
+                let telephony_ids: Vec<_> = device.call_control_reports.iter()
+                    .filter_map(|(&id, report)| report.telephony.then_some(id)).collect();
+                let console_ids: Vec<_> = device.call_control_reports.iter()
+                    .filter_map(|(&id, report)| report.console.then_some(id)).collect();
+                crate::emit_hid_log(&format!("PHONE-HID: session={:?} device={id} telephony_report_ids={telephony_ids:?} console_report_ids={console_ids:?}", self.session_id));
+            }
+        }
+        self
+    }
     pub fn from_info(info:&Value)->Self {
+        Self::from_info_with_outback(info, false)
+    }
+    fn from_info_with_outback(info:&Value, outback: bool)->Self {
         let mut result=Self::default();
+        result.outback = outback;
+        let mut outback_descriptors = 0;
         for key in ["hidDevices","hids","hid"] {
             for entry in info.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]).iter().take(32) {
                 let id = entry.get("uuid").and_then(identity);
@@ -738,16 +875,29 @@ impl ConsumerHid {
                 let Some(id) = id else { continue; };
                 result.counts.entry(id.clone()).or_default();
                 let descriptor=entry.get("hidDescriptor").or_else(||entry.get("reportDescriptor")).and_then(Value::as_bytes);
-                if let Some(device)=descriptor.and_then(Device::parse) {
-                    crate::emit_log(&format!("HID-KEY: device={id} descriptor={}B control_fields={} report_ids={} touch_reports={:?}",descriptor.unwrap().len(),device.fields.len(),device.has_ids,device.touch_reports));
-                    crate::emit_log(&format!("HID-LAYOUT: device={id} {}",device.diagnostic_layout()));
+                let device = descriptor.and_then(|bytes| Device::parse_with_outback(bytes, outback));
+                if outback && outback_descriptors < 4 &&
+                    device.as_ref().is_none_or(|device| !device.touch_reports.is_empty()) {
+                    outback_descriptors += 1;
+                    let axes: Vec<_> = device.as_ref().into_iter().flat_map(|device| device.touch_fields.iter())
+                        .take(8).map(|((report, slot), fields)| {
+                            (*report, *slot, fields.x.map(|field| (field.min, field.max)), fields.y.map(|field| (field.min, field.max)))
+                        }).collect();
+                    let bytes = descriptor.unwrap_or_default();
+                    let device_id: String = id.chars().take(64).collect();
+                    crate::emit_hid_log(&format!("HID-LAYOUT: DENSO Outback device={device_id} descriptor_bytes={} prefix={:02x?} report_slot_axis_bounds={axes:?}",
+                        bytes.len(), &bytes[..bytes.len().min(128)]));
+                }
+                if let Some(device)=device {
+                    crate::emit_hid_log(&format!("HID-KEY: device={id} descriptor={}B control_fields={} report_ids={} touch_reports={:?}",descriptor.unwrap().len(),device.fields.len(),device.has_ids,device.touch_reports));
+                    crate::emit_hid_log(&format!("HID-LAYOUT: device={id} {}",device.diagnostic_layout()));
                     result.devices.insert(id,device);
                 } else {
-                    crate::emit_log(&format!("HID-LAYOUT: device={id} descriptor_bytes={:?} consumer_layout=unavailable; touch fallback preserved",descriptor.map(|d| d.len())));
+                    crate::emit_hid_log(&format!("HID-LAYOUT: device={id} descriptor_bytes={:?} consumer_layout=unavailable; touch fallback preserved",descriptor.map(|d| d.len())));
                 }
             }
         }
-        crate::emit_log(&format!("HID-KEY: registered input devices={}",result.devices.len()));
+        crate::emit_hid_log(&format!("HID-KEY: registered input devices={}",result.devices.len()));
         result
     }
     fn diagnostic_summary(&self) -> String {
@@ -797,7 +947,7 @@ impl ConsumerHid {
         let layout = self.layout_id(uuid, bytes);
         if !self.touch_targets_main_display(layout.as_ref()) { return None; }
         let Some(device) = layout.as_ref().and_then(|id| self.devices.get(id)) else {
-            return TouchSample::legacy(bytes);
+            return (!self.outback).then(|| TouchSample::legacy(bytes)).flatten();
         };
         let (id, body) = if device.has_ids { let (&id, body) = bytes.split_first()?; (id, body) } else { (0, bytes) };
         if !device.touch_reports.contains(&id) || body.len() * 8 < *device.report_bits.get(&id)? { return None; }
@@ -808,7 +958,20 @@ impl ConsumerHid {
                 released.get_or_insert(sample);
             }
         }
-        released.or_else(|| TouchSample::legacy(body))
+        if self.outback { released } else { released.or_else(|| TouchSample::legacy(body)) }
+    }
+
+    pub(crate) fn reject_outback_touch_without_range(&mut self, uuid: Option<&Value>, bytes: &[u8]) -> bool {
+        if !self.outback || bytes.is_empty() { return false; }
+        let layout = self.layout_id(uuid, bytes);
+        if !self.touch_targets_main_display(layout.as_ref()) || layout.as_ref().and_then(|id| self.devices.get(id))
+            .is_some_and(|device| !device.is_touch_report(bytes)) { return false; }
+        if self.outback_missing_range_logs < 4 {
+            self.outback_missing_range_logs += 1;
+            crate::emit_hid_log(&format!("HID-INPUT: DENSO Outback session={:?} device={:?} ignored touch without usable descriptor bounds report_bytes={} prefix={:02x?}",
+                self.session_id, layout.map(|id| id.chars().take(64).collect::<String>()), bytes.len(), &bytes[..bytes.len().min(24)]));
+        }
+        true
     }
 
     pub(crate) fn multi_touch_samples(&self, uuid: Option<&Value>, bytes: &[u8], display: (u32, u32))
@@ -849,7 +1012,33 @@ impl ConsumerHid {
     /// Some = control report consumed (including releases). None = forward to the touch decoder.
     pub fn report(&mut self,uuid:Option<&Value>,bytes:&[u8])->Option<Vec<u32>> {
         let id=self.layout_id(uuid,bytes);
-        let keys = self.decode_report(id.as_ref(), bytes);
+        if let (Some(trace), Some(id)) = (&mut self.call_control_trace, &id) {
+            if let Some((report_id, telephony, raw)) = self.devices.get(id).and_then(|d| d.call_control_sample(bytes)) {
+                let (kind, count, limit) = if telephony { ("telephony", &mut trace.telephony, 64) }
+                    else { ("console", &mut trace.console, 32) };
+                if *count < limit {
+                    let key = (id.clone(), report_id);
+                    if trace.last.get(&key).map(|last| last.as_deref()) != Some(raw) {
+                        trace.last.insert(key, raw.map(<[u8]>::to_vec));
+                        *count += 1;
+                        let sample = raw.map_or_else(|| "omitted_mixed_layout".into(), |b| format!("{b:02x?}"));
+                        crate::emit_hid_log(&format!("PHONE-HID: session={:?} device={id} report_id={report_id} kind={kind} bytes={} raw={sample}", self.session_id, bytes.len()));
+                    }
+                }
+            }
+        }
+        let previous_scan = self.held_scan();
+        let previous_phone = self.local_phone_dedup.then(|| self.held_phone());
+        let mut keys = self.decode_report(id.as_ref(), bytes);
+        if let Some(edges) = &mut keys {
+            if let Some(previous) = previous_phone {
+                edges.retain(|key| !is_phone_key(*key) || !previous.contains(key));
+            }
+            let current_scan = self.held_scan();
+            edges.retain(|key| !matches!(key, 0xb3 | 0xb4));
+            edges.extend(current_scan.difference(&previous_scan).copied());
+            edges.extend(previous_scan.difference(&current_scan).map(|key| key | 0x10000));
+        }
         let counts = id.as_ref().and_then(|id| self.counts.get_mut(id)).unwrap_or(&mut self.unmatched);
         counts.reports += 1;
         for key in keys.iter().flatten() {
@@ -862,6 +1051,17 @@ impl ConsumerHid {
         keys
     }
 
+    fn held_scan(&self) -> BTreeSet<u32> {
+        self.devices.values().flat_map(|device| device.pressed.values())
+            .chain(self.raw.values()).flat_map(|keys| keys.iter().copied())
+            .filter(|key| matches!(key, 0xb3 | 0xb4)).collect()
+    }
+
+    fn held_phone(&self) -> BTreeSet<u32> {
+        self.devices.values().flat_map(|device| device.pressed.values())
+            .flat_map(|keys| keys.iter().copied()).filter(|key| is_phone_key(*key)).collect()
+    }
+
     fn decode_report(&mut self, id: Option<&String>, bytes: &[u8]) -> Option<Vec<u32>> {
         let budget=if bytes.len()<5 { &mut self.short_logs } else { &mut self.long_logs };
         let limit=if bytes.len()<5 {64} else {8};
@@ -871,7 +1071,7 @@ impl ConsumerHid {
             let layout=device.map(|d|d.diagnostic_report(bytes)).unwrap_or_else(||"layout=unmatched".into());
             // Never dump touch coordinates; short control reports alone get a hex sample.
             let sample=if bytes.len()<5 && !device.is_some_and(|d|d.is_touch_report(bytes)) {format!("{:02x?}",bytes)} else {"omitted-touch-or-long-report".into()};
-            crate::emit_log(&format!("HID-INPUT: device={id:?} bytes={} {layout} sample={sample} short_budget={}/64 long_budget={}/8",bytes.len(),self.short_logs,self.long_logs));
+            crate::emit_hid_log(&format!("HID-INPUT: device={id:?} bytes={} {layout} sample={sample} short_budget={}/64 long_budget={}/8",bytes.len(),self.short_logs,self.long_logs));
         }
         if let Some(device)=id.and_then(|id|self.devices.get_mut(id)) {
             if device.is_touch_report(bytes) { return None; }
@@ -897,16 +1097,41 @@ impl ConsumerHid {
         }
         if self.unknown<10 {
             self.unknown+=1;
-            crate::emit_log(&format!("HID-KEY: unresolved device={id:?} report={bytes:02x?}; need consumer descriptor, not guessing usage"));
+            crate::emit_hid_log(&format!("HID-KEY: unresolved device={id:?} report={bytes:02x?}; need consumer descriptor, not guessing usage"));
         }
         Some(vec![])
     }
 }
 
+#[cfg(test)]
+#[test]
+fn outback_uses_declared_digitizer_bounds_and_does_not_fall_back_to_raw_pixels() {
+    let descriptor = [
+        0x05, 0x0d, 0x09, 0x02, 0xa1, 0x01, // Digitizer pen application
+        0x09, 0x42, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 1, 0x81, 2,
+        0x75, 7, 0x81, 3,
+        0x05, 1, 0x09, 0x30, 0x09, 0x31, 0x15, 0, 0x26, 0xff, 0x3f,
+        0x75, 16, 0x95, 2, 0x81, 2, 0xc0,
+    ];
+    let info = |descriptor: &[u8]| Value::dict(vec![("hidDevices", Value::array(vec![
+        Value::dict(vec![("uuid", Value::str("touch")), ("hidDescriptor", Value::Data(descriptor.to_vec()))]),
+    ]))]);
+    let uuid = Value::str("touch");
+    let payload = [1, 0, 0x20, 0, 0x10];
+    let declared = ConsumerHid::for_session_with_outback(1, &info(&descriptor), "main", true);
+    assert_eq!(declared.touch_sample(Some(&uuid), &payload, (1001, 1001)),
+        Some(TouchSample { pressed: true, x: 500, y: 250 }));
+    let missing = ConsumerHid::for_session_with_outback(1, &info(&[]), "main", true);
+    assert_eq!(missing.touch_sample(Some(&uuid), &payload, (1001, 1001)), None);
+    let generic = ConsumerHid::for_session(1, &info(&[]), "main");
+    assert_eq!(generic.touch_sample(Some(&uuid), &payload, (1001, 1001)),
+        Some(TouchSample { pressed: true, x: 8192, y: 4096 }));
+}
+
 impl Drop for ConsumerHid {
     fn drop(&mut self) {
         if let Some(id) = self.session_id {
-            crate::emit_log(&format!("WIFI-IAP#{id}: AirPlay HID END {}", self.diagnostic_summary()));
+            crate::emit_hid_log(&format!("WIFI-IAP#{id}: AirPlay HID END {}", self.diagnostic_summary()));
         }
     }
 }

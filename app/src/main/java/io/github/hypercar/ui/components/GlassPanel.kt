@@ -5,6 +5,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
@@ -75,33 +76,40 @@ fun Modifier.liquidGlassSurface(
 ): Modifier {
     val backdrop = LocalLiquidBackdrop.current
     val dark = LocalAppPalette.current.dark
+    // Backdrop 1.0.0 disables automatic node invalidation; surface-only updates otherwise
+    // retain the old GPU drawing until another effect or layout change triggers a frame.
+    val currentTint by rememberUpdatedState(tint)
+    val currentDark by rememberUpdatedState(dark)
     return if (backdrop != null) {
         drawBackdrop(
             backdrop = backdrop,
             shape = { shape },
-            // 只保留弱方向反光，不使用库默认的整圈高亮。
-            highlight = { Highlight(width = 1.1.dp, blurRadius = 0.7.dp, alpha = if (dark) 0.65f else 0.55f,
-                style = HighlightStyle.Default(intensity = 0.40f, angle = 55f, falloff = 2.4f)) },
-            shadow = { Shadow(radius = if (dark) 12.dp else 8.dp,
-                color = Color.Black.copy(alpha = if (dark) 0.24f else 0.07f)) },
-            innerShadow = { InnerShadow(radius = 3.dp, offset = DpOffset(0.dp, 1.dp),
-                color = Color.Black.copy(alpha = if (dark) 0.16f else 0.065f)) },
+            // MeiloX/Glasmio reference: separate the clear lens, soft material and native-resolution edge.
+            // Use the existing Backdrop API, not the reference application's internal shader helpers.
+            highlight = { Highlight(width = 0.8.dp, blurRadius = 0.45.dp, alpha = if (dark) 0.78f else 0.68f,
+                style = HighlightStyle.Default(intensity = 0.55f, angle = 45f, falloff = 2.8f)) },
+            shadow = { Shadow(radius = if (dark) 14.dp else 10.dp,
+                color = Color.Black.copy(alpha = if (dark) 0.20f else 0.08f)) },
+            innerShadow = { InnerShadow(radius = 2.dp, offset = DpOffset(0.dp, 1.dp),
+                color = Color.Black.copy(alpha = if (dark) 0.12f else 0.045f)) },
             effects = {
                 vibrancy()
                 blur(blurRadius.toPx())
                 lens(
-                    refractionHeight = refractionHeight.toPx(),
-                    refractionAmount = refractionAmount.toPx(),
+                    // Keep compact controls from turning into a magnifying bubble.
+                    refractionHeight = minOf(refractionHeight.toPx(), size.minDimension * 0.24f),
+                    refractionAmount = minOf(refractionAmount.toPx(), size.minDimension * 0.32f),
                     depthEffect = true,
                     chromaticAberration = false,
                 )
             },
             onDrawSurface = {
-                drawRect(tint)
+                drawRect(currentTint)
                 drawRect(Brush.linearGradient(
-                    0f to Color.White.copy(alpha = if (dark) 0.035f else 0.055f),
-                    0.45f to Color.Transparent,
-                    1f to Color.Transparent,
+                    0f to Color.White.copy(alpha = if (currentDark) 0.075f else 0.10f),
+                    0.38f to Color.Transparent,
+                    0.72f to Color.Transparent,
+                    1f to Color.White.copy(alpha = if (currentDark) 0.018f else 0.035f),
                     start = Offset.Zero,
                     end = Offset(size.width, size.height),
                 ))
@@ -125,10 +133,10 @@ fun Modifier.glassPanel(
     return this
         .liquidGlassSurface(
             shape = shape,
-            tint = if (dark) Color(0xFF8BA5BB).copy(alpha = 0.10f) else Color.White.copy(alpha = 0.27f),
-            blurRadius = if (dark) 6.dp else 5.dp,
-            refractionHeight = 18.dp,
-            refractionAmount = 26.dp,
+            tint = if (dark) Color(0xFFB6C6D5).copy(alpha = 0.075f) else Color.White.copy(alpha = 0.21f),
+            blurRadius = 5.dp,
+            refractionHeight = 12.dp,
+            refractionAmount = 16.dp,
         )
         // 裁剪仅作用于后续子内容，不能放在采样绘制之前裁掉玻璃边缘与轻阴影。
         .clip(shape)
@@ -174,9 +182,9 @@ fun CapsuleButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     filled: Boolean = true,
-    containerColor: Color = ElectricCyan,
+    containerColor: Color = Color.Unspecified,
     contentColor: Color = Color.Unspecified,
-    borderColor: Color = ElectricCyan, // 兼容现有调用，不再绘制描边。
+    borderColor: Color = Color.Unspecified, // 兼容现有调用，不再绘制描边。
     leadingIcon: ImageVector? = null,
     /**
      * 左右内边距。默认 20dp；**四等分一行的窄按钮要传小值**
@@ -187,17 +195,20 @@ fun CapsuleButton(
     val shape = RoundedCornerShape(24.dp)
     val palette = LocalAppPalette.current
     val dark = palette.dark
+    val buttonColor = if (containerColor == Color.Unspecified) palette.accent else containerColor
     val resolvedContent = if (contentColor != Color.Unspecified) {
         contentColor
     } else if (filled) {
-        if (containerColor.luminance() > 0.179f) Color(0xFF101820) else Color.White
+        // Saturated blue needs white text; mint/yellow need a dark foreground.
+        if (buttonColor.luminance() <= 0.183f) Color.White else Color(0xFF101820)
     } else {
-        containerColor
+        // Secondary glass is nearly clear: contrast is against the page, not the accent.
+        if (dark) palette.text else buttonColor
     }
-    val tint = if (enabled) resolvedContent else palette.secondaryText.copy(alpha = 0.65f)
+    val tint = if (enabled) resolvedContent else palette.secondaryText.copy(alpha = 0.85f)
     val surfaceTint = when {
         !enabled -> palette.inset.copy(alpha = 0.72f)
-        filled -> containerColor.copy(alpha = 0.94f)
+        filled -> buttonColor.copy(alpha = 0.94f)
         else -> Color.White.copy(alpha = if (dark) 0.04f else 0.10f)
     }
     Row(

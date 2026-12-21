@@ -1,9 +1,10 @@
 package io.github.hypercar.ui.screens
 
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import io.github.hypercar.R
 import android.content.Intent
 import android.net.Uri
-import android.os.SystemClock
-import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -24,12 +25,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hypercar.UpstreamBase
 import io.github.hypercar.settings.SettingsStore
+import io.github.hypercar.core.localizedStatus
 import io.github.hypercar.ui.components.CapsuleButton
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.GlassSwitch
@@ -108,32 +110,22 @@ fun AboutScreen(modifier: Modifier = Modifier) {
 
         // ---- 版本 ----
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            SectionLabel(text = "版本")
+            SectionLabel(text = stringResource(R.string.phone_version))
             GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
-                InfoRow(label = "当前版本", value = UpdateCenter.currentVersion)
-                InfoRow("versionCode", UpdateCenter.currentBuild.toString(), emphasizeClick = false) {
-                    if (!SettingsStore.developerModeEnabled) {
-                        val now = SystemClock.uptimeMillis()
-                        if (now - lastVersionTap > 2_000L) versionTaps = 0
-                        lastVersionTap = now
-                        versionTaps++
-                        if (versionTaps == 10) {
-                            SettingsStore.enableDeveloperMode()
-                            Toast.makeText(context, "开发者模式已开启", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                }
-                InfoRow(label = "核心层", value = "Rust · arm64-v8a")
+                InfoRow(label = stringResource(R.string.phone_installed_version_label), value = UpdateCenter.currentVersion)
+                InfoRow(label = "versionCode", value = UpdateCenter.currentBuild.toString())
+                InfoRow(label = stringResource(R.string.phone_core), value = "Rust · arm64-v8a")
             }
         }
 
         // ---- 关于 ----
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            SectionLabel(text = "关于")
+            SectionLabel(text = stringResource(R.string.phone_about))
             GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
                 InfoRow(label = "开源来源", value = "基于 HyperCar")
                 InfoRow(label = "原项目作者", value = "fw867")
-                InfoRow(label = "底座导入版本", value = "${UpstreamBase.VERSION} / code ${UpstreamBase.CODE}")
+                InfoRow(label = "底座版本", value = "${UpstreamBase.VERSION} / code ${UpstreamBase.CODE}")
+                InfoRow(label = "底座验收状态", value = UpstreamBase.VALIDATION)
                 InfoRow(
                     label = "底座导入提交",
                     value = UpstreamBase.COMMIT.take(12),
@@ -155,7 +147,7 @@ fun AboutScreen(modifier: Modifier = Modifier) {
 
         // ---- 更新 ----
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            SectionLabel(text = "更新")
+            SectionLabel(text = stringResource(R.string.phone_updates))
             GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -190,7 +182,7 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                 when (val s = state) {
                     is UpdateUiState.Available -> {
                         Text(
-                            text = "发现新版本 ${s.info.version}（当前 ${UpdateCenter.currentVersion}）",
+                            text = stringResource(R.string.phone_update_available_versions, s.info.version, UpdateCenter.currentVersion),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MintGreen,
                         )
@@ -206,7 +198,7 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                         }
                         Spacer(modifier = Modifier.height(8.dp))
                         CapsuleButton(
-                            text = if (s.info.apkUrl != null) "下载新版本" else "打开 Release 页面",
+                            text = if (s.info.apkUrl != null) stringResource(R.string.phone_download_update) else stringResource(R.string.phone_open_release_page),
                             onClick = { openUrl(context, s.info.apkUrl ?: s.info.pageUrl) },
                             modifier = Modifier.fillMaxWidth(),
                             filled = true,
@@ -222,7 +214,7 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                     )
 
                     is UpdateUiState.Failed -> Text(
-                        text = "检查失败：${s.message}",
+                        text = stringResource(R.string.phone_update_check_failed, s.message.localizedStatus()),
                         style = MaterialTheme.typography.bodySmall,
                         color = CoralError,
                         maxLines = 3,
@@ -230,7 +222,7 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                     )
 
                     UpdateUiState.Checking -> Text(
-                        text = "正在检查…",
+                        text = stringResource(R.string.phone_checking_for_updates),
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
                     )
@@ -246,7 +238,7 @@ fun AboutScreen(modifier: Modifier = Modifier) {
 
                 Spacer(modifier = Modifier.height(10.dp))
                 CapsuleButton(
-                    text = if (checking) "检查中…" else "检查更新",
+                    text = if (checking) stringResource(R.string.phone_checking) else stringResource(R.string.phone_check_for_updates),
                     onClick = { scope.launch { UpdateCenter.check(context) } },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !checking,

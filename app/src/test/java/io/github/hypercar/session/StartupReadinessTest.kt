@@ -25,6 +25,23 @@ class StartupReadinessTest {
         assertFalse(carWith.copy(carWithInstalled = false, shizukuReady = true).manualReady)
     }
 
+    @Test fun oppoCarPlusUsesExistingCarWithSelectionWithoutShizuku() {
+        val oppo = ready.copy(source = "carwith", shizukuReady = false, carPlusInstalled = true)
+        assertTrue(oppo.manualReady)
+        assertTrue(oppo.automaticReady)
+        assertFalse(oppo.copy(source = "car_ui").manualReady)
+        assertEquals("Car+", oppo.carWithSourceProvider?.label)
+        assertEquals("com.oplus.ocar/com.oplus.ocar.CarlifeActivity", oppo.carWithSourceProvider?.component)
+    }
+
+    @Test fun xiaomiKeepsItsOriginalLabelAndEntryWhenBothProvidersAreEnabled() {
+        val xiaomi = ready.copy(source = "carwith", carWithInstalled = true, carPlusInstalled = true)
+        assertEquals("CarWith", xiaomi.carWithSourceProvider?.label)
+        assertEquals("com.miui.carlink/com.miui.carlink.castfwk.usb.CarlifeAdbActivity",
+            xiaomi.carWithSourceProvider?.component)
+        assertNull(xiaomi.copy(carWithInstalled = false, carPlusInstalled = false).carWithSourceProvider)
+    }
+
     @Test fun systemCarLifeDoesNotRequireXiaomiPackageOrShizuku() {
         val system=ready.copy(source="system_carlife",shizukuReady=false,carWithInstalled=false)
         assertTrue(system.manualReady)
@@ -32,6 +49,15 @@ class StartupReadinessTest {
         assertFalse(system.copy(overlayAllowed=false).automaticReady)
         assertFalse(system.copy(wifiEnabled=false).manualReady)
         assertFalse(system.copy(missingPermissions=listOf("附近设备")).manualReady)
+    }
+
+    @Test fun carPlusRequiresKnownOemPackageWithoutShizukuDependency() {
+        val carPlus = ready.copy(source = "carplus", shizukuReady = false, carPlusInstalled = true)
+        assertTrue(carPlus.manualReady)
+        assertTrue(carPlus.automaticReady)
+        assertFalse(carPlus.copy(carPlusInstalled = false, shizukuReady = true).manualReady)
+        assertFalse(carPlus.copy(overlayAllowed = false).automaticReady)
+        assertFalse(carPlus.copy(wifiEnabled = false).manualReady)
     }
 
     @Test fun requiredPermissionRevocationBlocksBothEntries() {

@@ -13,6 +13,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CallAudioRatesTest {
+    @Test fun hfpReturnRequiresTheSameConfirmedPhoneCall() {
+        val history = HfpCallHistory()
+        assertEquals(false, history.knownReturn("call-a", false))
+        assertNull(history.knownReturn("call-a", null))
+        history.observe(null)
+        assertNull(history.knownReturn("call-a", false))
+        history.observe("call-a")
+        assertEquals(true, history.knownReturn("call-a", false))
+        assertNull(history.knownReturn("call-b", false))
+        history.clear()
+        assertEquals(false, history.knownReturn("call-b", false))
+    }
+
     @Test fun phoneCallYieldsOnlyToActiveScoOnTheSessionCar() {
         val car = "12:34:56:78:9A:BC"
         val headphones = "12:34:56:78:9A:BD"
@@ -64,6 +77,20 @@ class CallAudioRatesTest {
         allowOldEndpointClose.complete(Unit)
         replacement.join()
         assertFalse(replacementStarted)
+    }
+
+    @Test fun advertisedPhoneRateTakesPriorityOverTheCarRtpRate() {
+        val rates = CallAudioRates(24_000, setOf(8_000, 16_000))
+        assertEquals(16_000, rates.currentRate)
+        assertTrue(rates.retry(2))
+        assertEquals(24_000, rates.currentRate)
+    }
+
+    @Test fun supportedCarRateRemainsPreferredForThePhone() {
+        val rates = CallAudioRates(24_000, setOf(16_000, 24_000, 48_000))
+        assertEquals(24_000, rates.currentRate)
+        assertTrue(rates.retry(2))
+        assertEquals(16_000, rates.currentRate)
     }
 
     @Test fun readyFailureAdvancesFromTheRateThatActuallyOpened() {

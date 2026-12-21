@@ -96,21 +96,51 @@ data class HeadUnitProfile(
     val minVersionCode: Int? = null,
 
     val listing: HeadUnitListing = HeadUnitListing(),
+    val translations: Map<String, HeadUnitTranslation> = emptyMap(),
 ) {
+    /** Catalog copy can change under a waiting listener. Brand ID also controls BMW handoff. */
+    internal fun matchesCoordinatorProfile(other: HeadUnitProfile?): Boolean {
+        if (this == other) return true
+        if (other == null || listing.brandId != other.listing.brandId) return false
+        return copy(label = other.label, model = other.model, notes = other.notes, verified = other.verified,
+            pairingHint = other.pairingHint, listing = other.listing, translations = other.translations) == other
+    }
+
+    internal val badgeKey: String get() = when {
+        id == HeadUnitProfiles.MOTORCYCLE_ID -> id
+        listing.brandId.isNotBlank() -> listing.brandId
+        else -> "$id $label"
+    }
+
     /** Pin ID6 to its own audio-first bootstrap; stale caches cannot mix receiver strategies.
      * Mercedes keeps the MB_D-PP reference policy, including MB_E-P models. */
     fun connectionPolicy(): HeadUnitProfile = when (id) {
+        // ID6 uses the targeted, one-shot BMW probe instead of the general outbound loop.
         "bmw_id6" -> copy(nbtAudioFirst = true, mbuxScreenBootstrap = false,
-            id9ScreenBootstrap = false, useScreenResourceLifecycle = true)
+            id9ScreenBootstrap = false, useScreenResourceLifecycle = true, allowOutboundIap2 = false)
         "mercedes_mbux" -> copy(nbtAudioFirst = false, mbuxScreenBootstrap = false,
             id9ScreenBootstrap = false, useScreenResourceLifecycle = true)
+        // Hangsheng can accept TCP on the retained AP before this CarPlay session is ready.
+        HeadUnitProfiles.TOYOTA_WILDLANDER_ID -> copy(requireAirplayActivation = true,
+            requireFreshCtrlInvite = false, fallbackAirplayPorts = listOf(7000), nbtAudioFirst = false,
+            pairingHint = HeadUnitProfiles.TOYOTA_WILDLANDER_PAIRING_HINT,
+            translations = if (pairingHint == HeadUnitProfiles.TOYOTA_WILDLANDER_PAIRING_HINT) translations
+                else translations.mapValues { (_, text) -> text.copy(pairingHint = null) })
+        HeadUnitProfiles.LINCOLN_ID -> copy(allowOutboundIap2 = false, dropProfilesBeforeIap2 = false,
+            openEaSessions = false, sendCarPlayAvailability = true, sendTransportIdentifier = true,
+            advertiseOnCurrentWifi = false, requireAirplayActivation = true, requireFreshCtrlInvite = false, nbtAudioFirst = false,
+            mbuxScreenBootstrap = false, id9ScreenBootstrap = false)
         else -> if (nbtAudioFirst) copy(nbtAudioFirst = false) else this
     }
 
     /** Current Mercedes media proposals reflect the implemented H.264/UDP sender. */
     val mbuxMediaCompat: Boolean get() = id == "mercedes_mbux"
 
-    val protocolProfileId: String get() = if (id == HeadUnitProfiles.MOTORCYCLE_ID) "bmw_id85" else id
+    val protocolProfileId: String get() = when (id) {
+        HeadUnitProfiles.MOTORCYCLE_ID -> "bmw_id85"
+        HeadUnitProfiles.HONDA_HFT1_ID -> "generic"
+        else -> id
+    }
     val skipBluetoothHandoff: Boolean get() = id == HeadUnitProfiles.MOTORCYCLE_ID
 
     /** Issue #115: isolate the M2PRO audio SETUP rejection without changing screen arbitration. */
@@ -125,6 +155,11 @@ data class HeadUnitProfile(
  */
 object HeadUnitProfiles {
     internal const val MOTORCYCLE_ID = "motorcycle_generic"
+    internal const val TOYOTA_WILDLANDER_ID = "toyota_wildlander"
+    internal const val LINCOLN_ID = "lincoln_generic"
+    internal const val HONDA_HFT1_ID = "honda_hft1"
+    internal const val TOYOTA_WILDLANDER_PAIRING_HINT =
+        "车机首次弹出互联选择时，请在 8 秒内点「Apple CarPlay」。超时后可从车机「更多应用 → 手机互联」重新开启。"
 
 
     /** 宝马 iD8.5（MGU-86 / MGU-55）：真车实测过的那一套。 */
@@ -151,7 +186,7 @@ object HeadUnitProfiles {
         useScreenResourceLifecycle = true,
         fallbackAirplayPorts = listOf(7000, 7001, 7100, 17000),
         touchDisplay = null,
-        pairingHint = "首次要在 iDrive 里把这个设备选成 CarPlay 手机（车机会弹确认）",
+        pairingHint = "在 iDrive 打开「移动设备 → 连接新设备」，选择手机名称并按提示确认。",
     )
 
     val MOTORCYCLE = BMW_ID85.copy(
@@ -237,7 +272,7 @@ object HeadUnitProfiles {
         abortWhenCarPlayWindowClosed = false,
         preferMdnsAirplay = true,
         fallbackAirplayPorts = listOf(7000),
-        pairingHint = "首次要在车机里把本机选成 CarPlay 手机（部分车机会弹确认）",
+        pairingHint = "如果找不到「连接新设备」，请在车机的「移动设备」或「手机互联」菜单里查找。",
     )
 
     /** WinPlay（Windows 上的 AirPlay 接收端，联调/盒子用）。 */
@@ -352,9 +387,53 @@ object HeadUnitProfiles {
         pairingHint = "在车机确认 Apple CarPlay，并按提示连接车机 Wi-Fi。",
     )
 
+    /** Hangsheng starts AirPlay after a current iAP2 endpoint or a ctrl invitation. */
+    val TOYOTA_WILDLANDER = GENERIC.copy(
+        id = TOYOTA_WILDLANDER_ID,
+        label = "丰田 Toyota",
+        model = "威兰达（航盛）",
+        notes = "适用于威兰达航盛 T1-5500。等待车机发送本轮 CarPlay 端点或邀请后连接。",
+        verified = false,
+        requireAirplayActivation = true,
+        fallbackAirplayPorts = listOf(7000),
+        pairingHint = TOYOTA_WILDLANDER_PAIRING_HINT,
+        listing = HeadUnitListing(brandId = "toyota", brandName = "丰田 Toyota", platformName = "航盛",
+            vehicleModels = listOf("威兰达"), aliases = listOf("WILDLANDER", "Hangsheng")),
+    )
+
+    val LINCOLN = HeadUnitProfile(
+        id = LINCOLN_ID,
+        label = "林肯 Lincoln 通用",
+        model = "无线 CarPlay",
+        notes = "以延锋伟世通 SYNC4 为蓝本。保留蓝牙，等待车机发起 CarPlay。",
+        verified = false,
+        sendCarPlayAvailability = true,
+        sendTransportIdentifier = true,
+        dropProfilesBeforeIap2 = false,
+        allowOutboundIap2 = false,
+        requireAirplayActivation = true,
+        fallbackAirplayPorts = listOf(7000),
+        pairingHint = "在 HyperCar 启动连接，再在车机选择 Apple CarPlay 并确认手机的热点连接提示。",
+        listing = HeadUnitListing(
+            brandId = "lincoln", brandName = "林肯 Lincoln", platformName = "延锋伟世通 SYNC4",
+            vehicleModels = listOf("航海家"), aliases = listOf("Nautilus", "Yanfeng Visteon", "SYNC 4"),
+        ),
+    )
+
+    val HONDA_HFT1 = GENERIC.copy(
+        id = HONDA_HFT1_ID,
+        label = "本田通用",
+        model = "无线 CarPlay",
+        notes = "以阿尔派 HFT1（8A250-30A）为蓝本。",
+        verified = false,
+        listing = HeadUnitListing(brandId = "honda", brandName = "本田 Honda",
+            aliases = listOf("HFT1", "Alpine", "8A250-30A", "阿尔派")),
+    )
+
     /** 内置档案（出厂就有的，断网也一定在）。宝马排第一：它是默认档案。 */
     val builtin: List<HeadUnitProfile> =
-        listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, MOTORCYCLE, WINPLAY, AUDI_MIB3, VOLKSWAGEN, CITROEN, MERCEDES_MBUX)
+        listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, MOTORCYCLE, WINPLAY, AUDI_MIB3, VOLKSWAGEN,
+            CITROEN, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, HONDA_HFT1)
 
     /**
      * 全部可用档案 = 内置 + 远程（GitHub 下发的 `profiles/headunits.json`）。

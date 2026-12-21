@@ -65,7 +65,11 @@ impl Resource {
                 true
             }
             Some(3) => {
-                if value.get("takeConstraint").is_some() || value.get("borrowConstraint").is_some() { return false; }
+                // A receiver may borrow the screen while also declaring a takeConstraint
+                // (a reverse-camera borrow on some head units carries take=NEVER alongside
+                // the borrow). Accept the borrow and let its return constraint take effect;
+                // only an explicit borrowConstraint is contradictory with a borrow request.
+                if value.get("borrowConstraint").is_some() { return false; }
                 let (Some(priority), Some(unborrow)) = (priority(value), constraint(value, "unborrowConstraint")) else { return false; };
                 // The box records one temporary screen borrow even after the car has taken
                 // permanent ownership. A repeated request replaces its return constraint.
@@ -76,6 +80,9 @@ impl Resource {
                 }
                 if self.current == actor && self.permanent == other {
                     self.borrows = self.borrows.saturating_add(1);
+                    // Repeated Borrow also carries the receiver's current return constraint.
+                    // Ignoring a new NEVER would let requestUI reclaim a temporary display.
+                    self.unborrow = unborrow;
                     return true;
                 }
                 if self.permanent == actor || !Self::allowed(priority, self.borrow) { return false; }
@@ -102,7 +109,7 @@ pub struct ModeReply {
     pub body: Vec<u8>,
     /// A committed permanent Take (true) or its release (false). Borrows are transient.
     pub receiver_audio_take: Option<bool>,
-    pub audio_unborrowed: bool,
+    pub audio_returned: bool,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -121,17 +128,38 @@ pub struct Modes {
     phone_epoch: u64,
     pending_call_borrow: Option<(u64, u64)>,
     navigation_epoch: u64,
+    navigation_receiver_epoch: u64,
+    unconfirmed_navigation: Option<UnconfirmedNavigation>,
 }
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UnconfirmedNavigation { MayDiffer, MayHaveReleased }
 
 #[derive(Clone, Debug)]
 pub struct SpeechLease { generation:u64, borrow_generation:u64, borrowed:bool, mode:i64 }
 impl SpeechLease { pub fn valid(&self,modes:&Modes)->bool { modes.speech_epoch==self.generation && modes.audio_borrow_epoch==self.borrow_generation && modes.apps[0]==1 && modes.speech==self.mode && modes.audio_owned() } }
 #[derive(Clone, Debug)]
 pub struct NavigationLease { generation:u64 }
+impl NavigationLease { pub(crate) fn generation(&self) -> u64 { self.generation } }
 impl NavigationLease { pub fn valid(&self,modes:&Modes)->bool { modes.navigation_epoch==self.generation && modes.apps[2]==1 } }
 #[derive(Clone)]
+pub(crate) struct NavigationAudioLease(u64);
+impl NavigationAudioLease {
+    pub(crate) fn valid(&self, modes: &Modes) -> bool {
+        modes.apps[2] != 2 && modes.navigation_receiver_epoch == self.0
+    }
+}
+#[derive(Clone)]
 pub(crate) struct AuxTransition { base:(u64,u64,u64), next:Modes, speech:bool }
-impl AuxTransition { pub fn declaration(&self)->Vec<u8> { self.next.declaration() } }
+impl AuxTransition {
+    pub fn declaration(&self)->Vec<u8> { self.next.declaration() }
+
+    pub(crate) fn navigation_declaration(&self) -> Vec<u8> {
+        let app = Value::dict(vec![("appStateID", Value::int(3)), ("entity", Value::int(self.next.apps[2]))]);
+        bplist::encode(&Value::dict(vec![("type", Value::str("modesChanged")),
+            ("params", Value::dict(vec![("appStates", Value::array(vec![app]))]))]))
+    }
+}
 
 pub(crate) struct CallAudioLease { phone: u64, audio: u64 }
 
@@ -246,29 +274,71 @@ impl Modes {
         Some(AuxTransition{base:self.aux_generations(),next,speech:true})
     }
     pub(crate) fn navigation_begin(&self)->Option<(AuxTransition,NavigationLease)> {
-        if self.apps[2]!=0 {return None;}
+        (self.apps[2] == 0).then(|| self.navigation_claim())
+    }
+    pub(crate) fn navigation_reassert(&self, lease: &NavigationLease) -> Option<(AuxTransition, NavigationLease)> {
+        lease.valid(self).then(|| self.navigation_claim())
+    }
+    fn navigation_claim(&self) -> (AuxTransition, NavigationLease) {
         let mut next=self.clone(); next.apps[2]=1; next.navigation_epoch=self.navigation_epoch.wrapping_add(1);
         let lease=NavigationLease{generation:next.navigation_epoch};
-        Some((AuxTransition{base:self.aux_generations(),next,speech:false},lease))
+        (AuxTransition{base:self.aux_generations(),next,speech:false},lease)
     }
     pub(crate) fn navigation_end(&self,lease:&NavigationLease)->Option<AuxTransition> {
         if !lease.valid(self) {return None;}
         let mut next=self.clone(); next.apps[2]=0; next.navigation_epoch=self.navigation_epoch.wrapping_add(1);
         Some(AuxTransition{base:self.aux_generations(),next,speech:false})
     }
+    pub(crate) fn reconcile_unconfirmed_navigation(&self, receiver_epoch: u64) -> Option<AuxTransition> {
+        (self.navigation_receiver_epoch == receiver_epoch && self.apps[2] == 0 && self.unconfirmed_navigation.is_some())
+            .then(|| AuxTransition { base: self.aux_generations(), next: self.clone(), speech: false })
+    }
+    pub(crate) fn navigation_receiver_epoch(&self) -> u64 { self.navigation_receiver_epoch }
+    pub(crate) fn navigation_needs_reassertion(&self) -> bool {
+        matches!(self.unconfirmed_navigation, Some(UnconfirmedNavigation::MayHaveReleased))
+    }
+    pub(crate) fn publish_navigation(&mut self, proposal: &AuxTransition) -> Option<UnconfirmedNavigation> {
+        // A later claim write does not resolve a previously unacknowledged release.
+        let may_have_released = self.navigation_needs_reassertion() || (self.apps[2] == 1 && proposal.next.apps[2] == 0);
+        self.unconfirmed_navigation.replace(if may_have_released {
+            UnconfirmedNavigation::MayHaveReleased
+        } else {
+            UnconfirmedNavigation::MayDiffer
+        })
+    }
+    pub(crate) fn reject_navigation(&mut self, proposal: &AuxTransition, previous: Option<UnconfirmedNavigation>) {
+        if self.aux_transition_current(proposal) { self.unconfirmed_navigation = previous; }
+    }
+    pub(crate) fn wire_navigation(&self, native_pending: bool) -> Option<i64> {
+        (!native_pending && self.unconfirmed_navigation.is_none()).then_some(self.apps[2])
+    }
+    pub(crate) fn navigation_audio(&self) -> Option<NavigationAudioLease> {
+        (self.apps[2] != 2).then_some(NavigationAudioLease(self.navigation_receiver_epoch))
+    }
     fn aux_generations(&self)->(u64,u64,u64) {(self.speech_epoch,self.audio_borrow_epoch,self.navigation_epoch)}
+    pub(crate) fn aux_transition_current(&self, proposal: &AuxTransition) -> bool {
+        let base = self.aux_generations();
+        if proposal.speech {
+            base.0 == proposal.base.0 && base.1 == proposal.base.1
+        } else {
+            base.2 == proposal.base.2
+        }
+    }
     pub(crate) fn commit_aux(&mut self,proposal:&AuxTransition)->bool {
         // Only changed domains invalidate an acknowledged proposal. Merge the
         // touched fields so a receiver screen/other-app update is never reverted.
-        let base=self.aux_generations();
-        if if proposal.speech {base.0!=proposal.base.0 || base.1!=proposal.base.1}else{base.2!=proposal.base.2} {return false;}
+        if !self.aux_transition_current(proposal) { return false; }
         if proposal.speech {
             self.resources[1]=proposal.next.resources[1]; self.apps[0]=proposal.next.apps[0];
             self.speech=proposal.next.speech; self.speech_epoch=proposal.next.speech_epoch;
             self.audio_borrow_epoch=proposal.next.audio_borrow_epoch;
-        } else {self.apps[2]=proposal.next.apps[2];self.navigation_epoch=proposal.next.navigation_epoch;}
-        self.audio_epoch=self.audio_epoch.wrapping_add(1);
-        self.audio_change_epoch=self.audio_change_epoch.wrapping_add(1);
+            self.audio_epoch=self.audio_epoch.wrapping_add(1);
+            self.audio_change_epoch=self.audio_change_epoch.wrapping_add(1);
+        } else {
+            self.apps[2] = proposal.next.apps[2];
+            self.navigation_epoch = proposal.next.navigation_epoch;
+            self.unconfirmed_navigation = None;
+        }
         true
     }
     pub fn initial() -> Self { Self { speech: -1, playback_enabled: true, ..Self::default() } }
@@ -445,8 +515,8 @@ impl Modes {
                 let Some(id) = resource_id(v) else { return false; };
                 let before = next.resources[id];
                 if !next.resources[id].request(v, 2) { return false; }
-                if id == 1 && integer(v, "transferType") == Some(4) && next.resources[id] == before {
-                    continue; // Acknowledge an idle Unborrow without invalidating playback.
+                if id == 1 && matches!(integer(v, "transferType"), Some(2 | 4)) && next.resources[id] == before {
+                    continue; // An idle Untake or Unborrow must not invalidate a pending recovery.
                 }
                 resource_request = true;
                 audio_request |= id == 1;
@@ -465,7 +535,11 @@ impl Modes {
             .map(|values| values.iter().any(|v| integer(v,"appStateID")==Some(id))).unwrap_or(false);
         if audio_request {next.audio_borrow_epoch=self.audio_borrow_epoch.wrapping_add(1);}
         if requested_app(1) {next.speech_epoch=self.speech_epoch.wrapping_add(1);}
-        if requested_app(3) {next.navigation_epoch=self.navigation_epoch.wrapping_add(1);}
+        if requested_app(3) && next.apps[2] != self.apps[2] {
+            next.navigation_epoch = self.navigation_epoch.wrapping_add(1);
+            next.navigation_receiver_epoch = self.navigation_receiver_epoch.wrapping_add(1);
+            next.unconfirmed_navigation = None;
+        }
         // Even an identical receiver take supersedes a pending local audio claim.
         if resource_request || params.get("appStates").and_then(Value::as_array).is_some_and(|s| !s.is_empty()) {
             next.audio_epoch = self.audio_epoch.wrapping_add(1);
@@ -509,13 +583,9 @@ impl Modes {
                     integer(r,"takeConstraint"), integer(r,"borrowConstraint"), integer(r,"unborrowConstraint")));
             }
         }
-        let previous_audio_owner = self.resources[1].permanent;
-        let receiver_borrowed_audio = previous_audio_owner == 1 && self.resources[1].current == 2;
+        let previous_audio = self.resources[1];
         let previous_audio_request = self.audio_borrow_epoch;
         let accepted = command.get("params").map(|p| self.change(p)).unwrap_or(false);
-        let audio_unborrowed = accepted && receiver_borrowed_audio && self.audio_owned()
-            && resources.is_some_and(|entries| entries.iter().any(|entry|
-                resource_id(entry) == Some(1) && integer(entry, "transferType") == Some(4)));
         // Only a committed receiver main-audio request (including an identical Take) advances this clock.
         if self.audio_borrow_epoch != previous_audio_request {
             receiver_audio_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -538,13 +608,18 @@ impl Modes {
             self.track_screen_change(before);
         }
         let receiver_audio_take = if accepted && self.playback_enabled {
-            match (previous_audio_owner, self.resources[1].permanent) {
+            match (previous_audio.permanent, self.resources[1].permanent) {
                 (1, 2) => Some(true),
                 (2, 0 | 1) => Some(false),
                 _ => None,
             }
         } else { None };
-        Some(ModeReply { body, receiver_audio_take, audio_unborrowed })
+        let audio_returned = accepted && self.playback_enabled && previous_audio.current == 2 && self.audio_can_send()
+            && resources.is_some_and(|entries| entries.iter().any(|entry| {
+                resource_id(entry) == Some(1) && matches!((previous_audio.permanent, integer(entry, "transferType")),
+                    (1, Some(4)) | (2, Some(2)))
+            }));
+        Some(ModeReply { body, receiver_audio_take, audio_returned })
     }
     pub fn request_ui(&mut self) {
         let before=self.resources[0];
@@ -634,12 +709,12 @@ mod tests {
     }
     fn change(id: i64, transfer: i64) -> Value { Value::dict(vec![("resources", Value::array(vec![resource(id, transfer)]))]) }
     #[test]
-    fn only_effective_main_audio_unborrow_marks_a_resume() {
+    fn only_effective_main_audio_release_marks_a_resume() {
         let mut modes = Modes::initial();
         let generation = Default::default();
         let mut apply = |id, transfer| {
             let command = Value::dict(vec![("type", Value::str("changeModes")), ("params", change(id, transfer))]);
-            modes.response(&command, &generation).unwrap().audio_unborrowed
+            modes.response(&command, &generation).unwrap().audio_returned
         };
         assert!(!apply(2, 3));
         assert!(!apply(2, 3));
@@ -648,8 +723,26 @@ mod tests {
         assert!(apply(2, 4));
         assert!(!apply(2, 4));
         assert!(!apply(2, 1));
+        assert!(!apply(1, 2));
+        assert!(apply(2, 2));
         assert!(!apply(2, 2));
     }
+
+    #[test]
+    fn untake_ack_reports_release_before_local_reclaim() {
+        for playback_enabled in [true, false] {
+            let mut modes = Modes { playback_enabled, ..Modes::initial() };
+            assert!(modes.change(&change(2, 1)));
+            let command = Value::dict(vec![("type", Value::str("changeModes")), ("params", change(2, 2))]);
+            let reply = modes.response(&command, &Default::default()).unwrap();
+            let body = bplist::parse(&reply.body).unwrap();
+            let resources = body.get("params").unwrap().get("resources").unwrap().as_array().unwrap();
+            assert_eq!(integer(&resources[1], "entity"), Some(0));
+            assert_eq!(modes.audio_owned(), playback_enabled);
+            assert_eq!(reply.audio_returned, playback_enabled);
+        }
+    }
+
     #[test]
     fn redundant_unborrow_preserves_queued_and_inflight_card_play() {
         use crate::audio_resource::PlaybackIntent;

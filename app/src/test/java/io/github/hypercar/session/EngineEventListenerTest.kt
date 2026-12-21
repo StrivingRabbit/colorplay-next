@@ -10,6 +10,144 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EngineEventListenerTest {
+    @Test fun nativeReceiptCanPrepareWithoutWaitingForAnEarlierCallback() {
+        val gate = EngineCallbackGate()
+        val owner = gate.begin()
+        var revision = 1
+        var executions = 0
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val workers = java.util.concurrent.Executors.newFixedThreadPool(2)
+        val target = object : RustCoreBridge.EventListener {
+            override fun onState(state: String, detail: String) {}
+            override fun onLog(line: String) {}
+            override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
+            override fun onNightMode(night: Boolean) {}
+            override fun prepareMediaKey(usage: Int): () -> Unit {
+                val expected = revision
+                return { if (revision == expected) executions++ }
+            }
+        }
+        try {
+            val blocker = workers.submit { gate.deliver(owner) { entered.countDown(); release.await() } }
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            val listener = EngineEventListener(gate, owner, target)
+            val receipt = workers.submit<Runnable> { listener.prepareMediaKeyInput(0xb0026) }
+                .get(2, java.util.concurrent.TimeUnit.SECONDS)
+            revision++
+            release.countDown()
+            blocker.get(2, java.util.concurrent.TimeUnit.SECONDS)
+            receipt.run()
+            assertEquals(0, executions)
+        } finally {
+            release.countDown()
+            workers.shutdownNow()
+        }
+    }
+
+    @Test fun queuedNativePhoneAndScanInputCannotCaptureANewerCallOrTrack() {
+        val gate = EngineCallbackGate()
+        val owner = gate.begin()
+        var revision = 1
+        var now = 0L
+        val received = mutableListOf<Int>()
+        val target = object : RustCoreBridge.EventListener {
+            override fun onState(state: String, detail: String) {}
+            override fun onLog(line: String) {}
+            override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
+            override fun onNightMode(night: Boolean) {}
+            override fun prepareMediaKey(usage: Int): () -> Unit {
+                val expected = revision
+                val deadline = now + 1_000
+                return { if (expected == revision && now < deadline) received += usage }
+            }
+        }
+        val listener = EngineEventListener(gate, owner, target)
+        val oldCall = listener.prepareMediaKeyInput(0xb0026)
+        val oldTrack = listener.prepareMediaKeyInput(0xb3)
+        revision++ // Same number or track may return, but its revision has changed.
+        oldCall.run(); oldTrack.run()
+        assertTrue(received.isEmpty())
+        val expired = listener.prepareMediaKeyInput(0xb0020)
+        now = 1_000
+        expired.run()
+        assertTrue(received.isEmpty())
+        listener.prepareMediaKeyInput(0xb0020).run()
+        assertEquals(listOf(0xb0020), received)
+        val retired = listener.prepareMediaKeyInput(0xb0026)
+        gate.begin()
+        retired.run()
+        assertEquals(listOf(0xb0020), received)
+    }
+
+    @Test fun mediaInputCapturesItsTargetBeforeWaitingForTheCallbackGate() {
+        val gate = EngineCallbackGate()
+        val owner = gate.begin()
+        var call = "first"
+        val delivered = mutableListOf<String>()
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val prepared = java.util.concurrent.CountDownLatch(1)
+        val workers = java.util.concurrent.Executors.newFixedThreadPool(2)
+        val target = object : RustCoreBridge.EventListener {
+            override fun onState(state: String, detail: String) {}
+            override fun onLog(line: String) {}
+            override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
+            override fun onNightMode(night: Boolean) {}
+            override fun prepareMediaKey(usage: Int): () -> Unit {
+                val expected = call
+                prepared.countDown()
+                return { if (expected == call) delivered += expected }
+            }
+        }
+        try {
+            val blocker = workers.submit {
+                gate.deliver(owner) { entered.countDown(); release.await() }
+            }
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            val listener = EngineEventListener(gate, owner, target)
+            val key = workers.submit { listener.onMediaKey(0xb0026) }
+            assertTrue(prepared.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            call = "second"
+            release.countDown()
+            blocker.get(2, java.util.concurrent.TimeUnit.SECONDS)
+            key.get(2, java.util.concurrent.TimeUnit.SECONDS)
+            assertTrue(delivered.isEmpty())
+            listener.onMediaKey(0xb0020)
+            assertEquals(listOf("second"), delivered)
+        } finally {
+            release.countDown()
+            workers.shutdownNow()
+        }
+    }
+    @Test fun screenSetupAndReacquisitionPreserveConnectedProjectionUntilSessionExit() {
+        val gate = EngineCallbackGate()
+        for (exit in listOf("negotiating", "failed", "ended", "error", "stopping")) {
+            val owner = gate.begin()
+            val target = object : RustCoreBridge.EventListener {
+                override fun onState(state: String, detail: String) {
+                    if (state == "connected") gate.setProjection(owner, true)
+                }
+                override fun onLog(line: String) {}
+                override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
+                override fun onNightMode(night: Boolean) {}
+            }
+            val listener = EngineEventListener(gate, owner, target)
+            listener.onState("activation", "RECORD")
+            assertNull(gate.projectionOwner.value)
+            listener.onState("connected", "control ready")
+            assertEquals(owner, gate.projectionOwner.value)
+            repeat(2) {
+                for (stage in listOf("SCREEN_SETUP", "VIDEO_CHANNEL_READY")) {
+                    listener.onState("activation", stage)
+                    assertEquals(stage, owner, gate.projectionOwner.value)
+                }
+            }
+            listener.onState(exit, "")
+            assertNull(exit, gate.projectionOwner.value)
+        }
+    }
+
     @Test fun retiredEngineCanReportItsCallAudioShutdownWithoutRearmingAudio() {
         val gate = EngineCallbackGate()
         val received = mutableListOf<Pair<String, String>>()
@@ -76,8 +214,10 @@ class EngineEventListenerTest {
                 session = Iap2NowPlayingSession({ state }).also { it.authenticated() }
             }
             // Model the bridge's ID gates. The protocol tests separately exercise actual link framing.
-            override fun onIap2Bytes(id: Long, bytes: ByteArray) {
-                if (id == linkId) Iap2Csm.Parser().offer(bytes).forEach { session?.handle(it) }
+            override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long, receivedAtMillis: Long, eventChannel: Boolean): Boolean {
+                if (id != linkId) return false
+                Iap2Csm.Parser().offer(bytes).forEach { session?.handle(it) }
+                return true
             }
             override fun onIap2Stop(id: Long) { if (id == linkId) session = null }
         }
@@ -88,24 +228,24 @@ class EngineEventListenerTest {
         fun fields(now: Long) = Iap2Csm.parseParams(Iap2Csm.parseParams(updates(now).single().body).single().value)
             .associateBy { it.id }
         val old = EngineEventListener(gate,gate.begin(),target)
-        old.onIap2Start(11,"same-peer","phone", "audi_mib3"); old.onIap2Bytes(11,start)
+        old.onIap2Start(11,"same-peer","phone", "audi_mib3"); old.onIap2Ingress(11, 1, start)
         assertTrue(fields(0).containsKey(0))
         val current = EngineEventListener(gate,gate.begin(),target)
         current.onIap2Start(12,"same-peer","phone", "bmw_id85")
-        old.onIap2Bytes(11,start); old.onIap2Bytes(12,start)
-        current.onIap2Bytes(11,start)
+        old.onIap2Ingress(11, 1, start); old.onIap2Ingress(12, 1, start)
+        current.onIap2Ingress(11, 1, start)
         old.onIap2Stop(11)
         assertTrue(updates(1).isEmpty()) // Old subscriptions cannot consume new initialization.
-        current.onIap2Bytes(12,start)
+        current.onIap2Ingress(12, 1, start)
         assertTrue(fields(2).containsKey(0))
         old.onIap2Start(11,"same-peer","phone", "audi_mib3")
         assertEquals("bmw_id85", linkProfile)
-        old.onIap2Bytes(12,Iap2Csm.encode(0x5002)); old.onIap2Stop(11)
+        old.onIap2Ingress(12, 1, Iap2Csm.encode(0x5002)); old.onIap2Stop(11)
         state = state.copy(title="latest")
         val changed = fields(102)
         assertFalse(changed.containsKey(0)) // Old start/stop cannot reset initialization or stop updates.
         assertEquals("latest",changed.getValue(1).asStringOrNull())
-        current.onIap2Bytes(12,start)
+        current.onIap2Ingress(12, 1, start)
         assertFalse(fields(103).containsKey(0))
     }
 
@@ -125,7 +265,11 @@ class EngineEventListenerTest {
                 }
             }
             // Model the bridge's ID gate; transport framing is tested in WifiIap2ProtocolTest.
-            override fun onIap2Bytes(id: Long, bytes: ByteArray) { if(id==linkId) session?.fileResponse(bytes,10) }
+            override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long, receivedAtMillis: Long, eventChannel: Boolean): Boolean {
+                if (id != linkId) return false
+                session?.fileResponse(bytes, receivedAtMillis)
+                return true
+            }
             override fun onIap2Stop(id: Long) { if(id==linkId) session=null }
         }
         fun files(now: Long)=session!!.poll(now,2048,true)
@@ -138,16 +282,16 @@ class EngineEventListenerTest {
         assertEquals(0x80.toByte(),files(0).single()[0])
         for(command in listOf(1,5)) {
             val reply=byteArrayOf(0x80.toByte(),command.toByte())
-            old.onIap2Bytes(11,reply)
-            old.onIap2Bytes(12,reply)
-            current.onIap2Bytes(11,reply)
+            old.onIap2Ingress(11, 1, reply)
+            old.onIap2Ingress(12, 1, reply)
+            current.onIap2Ingress(11, 1, reply)
         }
         old.onIap2Stop(11)
         assertTrue(session!!.hasFileWork)
         assertTrue(files(11).isEmpty())
-        current.onIap2Bytes(12,byteArrayOf(0x80.toByte(),1))
+        current.onIap2Ingress(12, 1, byteArrayOf(0x80.toByte(),1), receivedAtMillis = 10)
         assertArrayEquals(byteArrayOf(0x80.toByte(),0xc0.toByte()),files(12).single())
-        current.onIap2Bytes(12,byteArrayOf(0x80.toByte(),5))
+        current.onIap2Ingress(12, 1, byteArrayOf(0x80.toByte(),5), receivedAtMillis = 10)
         assertFalse(session!!.hasFileWork)
     }
 
@@ -182,7 +326,11 @@ class EngineEventListenerTest {
             override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
             override fun onNightMode(night: Boolean) {}
             override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) { wifiId = id; starts++ }
-            override fun onIap2Bytes(id: Long, bytes: ByteArray) { if (wifiId == id) received += id }
+            override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long, receivedAtMillis: Long, eventChannel: Boolean): Boolean {
+                if (wifiId != id) return false
+                received += id
+                return true
+            }
             override fun onIap2ScreenSetupAccepted(id: Long) { if (wifiId == id) screenSetupAccepted += id }
             override fun onIap2Stop(id: Long) { if (wifiId == id) wifiId = 0 }
         }
@@ -224,12 +372,12 @@ class EngineEventListenerTest {
         old.onIap2Start(11, "phone", "phone", "audi_mib3")
         old.onIap2Stop(11)
         val lateConfiguration = io.github.hypercar.iap2.Iap2Csm.encode(0x5703)
-        old.onIap2Bytes(11, lateConfiguration)
-        old.onIap2Bytes(12, lateConfiguration) // Even a matching link ID cannot bypass the engine owner.
+        assertFalse(old.onIap2Ingress(11, 1, lateConfiguration))
+        assertFalse(old.onIap2Ingress(12, 2, lateConfiguration)) // Even a matching link ID cannot bypass the engine owner.
         assertTrue(received.isEmpty())
-        current.onIap2Bytes(11, lateConfiguration) // Current owner still needs the current link ID.
+        assertFalse(current.onIap2Ingress(11, 3, lateConfiguration))
         assertTrue(received.isEmpty())
-        current.onIap2Bytes(12, lateConfiguration)
+        assertTrue(current.onIap2Ingress(12, 4, lateConfiguration))
         assertEquals(listOf(12L), received)
         old.onIap2ScreenSetupAccepted(11)
         old.onIap2ScreenSetupAccepted(12)

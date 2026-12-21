@@ -1,27 +1,42 @@
 //! Source-scoped CarWith hardware scaling and encoding. Transport stays in ScreenSender.
+use crate::carlife::CarWithSourceBudget;
 use crate::video_format::{FrameOrigin, VideoCodec};
+use crate::display_layout::{OutbackProjection, Rect};
 use std::collections::VecDeque;
 use std::io;
+
+const LEGACY_CONSTRAINED_FPS: u32 = 30;
+const CADENCE_RECOVERY_WINDOWS: usize = 3;
 
 pub struct Unit { pub pts: u64, pub data: Vec<u8>, pub codec: VideoCodec, pub origin: FrameOrigin }
 pub trait Codec: Send {
     fn queue(&mut self, data:&[u8], pts:u64)->io::Result<()>;
     fn drain(&mut self)->io::Result<Vec<Unit>>;
+    fn lacks_hardware_codec(&self) -> bool { false }
 }
-type Factory = Box<dyn FnMut(VideoCodec,VideoCodec,(u32,u32),(u32,u32),u32,&[u8])->io::Result<Box<dyn Codec>> + Send>;
+type Factory = Box<dyn FnMut(VideoCodec, VideoCodec, (u32,u32), (u32,u32), u32, &[u8], Option<Rect>) -> io::Result<Box<dyn Codec>> + Send>;
 
 #[derive(Default)]
 struct SourceCadence {
     window: Option<CadenceWindow>,
     sparse_run: Option<(u64, u8)>,
     consecutive_over_limit: u8,
-    consecutive_within_limit: u8,
+    consecutive_within_limit: usize,
+    transport_excess: i64,
+    recent_transport_excess: [i64; CADENCE_RECOVERY_WINDOWS],
     confirmed_above: Option<u32>,
 }
 
 enum CadenceChange {
     Above(f64),
     Within,
+}
+
+#[derive(PartialEq, Eq)]
+enum HevcFallback {
+    Unavailable,
+    AfterAvcStartupFailure,
+    Selected,
 }
 
 struct CadenceWindow {
@@ -36,26 +51,33 @@ impl SourceCadence {
         self.sparse_run = None;
         self.consecutive_over_limit = 0;
         self.consecutive_within_limit = 0;
+        self.transport_excess = 0;
+        self.recent_transport_excess.fill(0);
     }
 
     fn exceeds(&self, limit: u32) -> bool {
         self.confirmed_above.is_some_and(|fps| fps >= limit)
     }
 
-    fn observe(&mut self, received_us: u64, limit: u32) -> Option<CadenceChange> {
+    fn observe(&mut self, received_us: u64, limit: u32, group_transport_batches: bool) -> Option<CadenceChange> {
         const WINDOW_US: u64 = 500_000;
         const JITTER_US: u64 = 5_000;
+        const BATCH_GAP_US: u64 = 2_000;
+        const MAX_BATCH_EXTENSION_US: u64 = 50_000;
+        const TRANSPORT_JITTER_US: i64 = 35_000;
         const OVER_LIMIT_WINDOWS: u8 = 2;
-        const RECOVERY_WINDOWS: u8 = 3;
         if received_us == 0 { return None; }
 
         let next_window = CadenceWindow { first_us: received_us, last_us: received_us, intervals: 0 };
+        let mut inside_batch = false;
         if let Some(last_us) = self.window.as_ref().map(|window| window.last_us) {
             let fps = u64::from(limit.max(1));
             let min_frame_gap_us = 1_000_000 / fps;
             let max_regular_gap_us = 250_000.max(2_000_000 / fps);
             let max_sparse_gap_us = 2_000_000.max(2 * max_regular_gap_us);
-            match received_us.checked_sub(last_us) {
+            let gap = received_us.checked_sub(last_us);
+            inside_batch = group_transport_batches && gap.is_some_and(|us| us <= BATCH_GAP_US);
+            match gap {
                 Some(gap_us) if gap_us <= max_sparse_gap_us && self.exceeds(limit) => {
                     // Recovery can span the regular window's continuity cutoff
                     // as long as each interval fits the receiver frame rate.
@@ -63,7 +85,8 @@ impl SourceCadence {
                     if gap_us >= min_frame_gap_us {
                         let (first_us, intervals) = self.sparse_run.get_or_insert((last_us, 0));
                         *intervals += 1;
-                        if *intervals >= RECOVERY_WINDOWS && received_us - *first_us >= WINDOW_US * u64::from(RECOVERY_WINDOWS) {
+                        if usize::from(*intervals) >= CADENCE_RECOVERY_WINDOWS &&
+                            received_us - *first_us >= WINDOW_US * CADENCE_RECOVERY_WINDOWS as u64 {
                             return self.recover();
                         }
                     } else {
@@ -73,6 +96,8 @@ impl SourceCadence {
                         self.window = Some(next_window);
                         self.consecutive_over_limit = 0;
                         self.consecutive_within_limit = 0;
+                        self.transport_excess = 0;
+                        self.recent_transport_excess.fill(0);
                         return None;
                     }
                 }
@@ -89,22 +114,52 @@ impl SourceCadence {
         window.intervals = window.intervals.saturating_add(1);
         let elapsed_us = received_us - window.first_us;
         if elapsed_us < WINDOW_US { return None; }
+        // TCP ingress can cluster pictures. Count them all, and normally end a
+        // window at the next batch's start so one burst cannot inflate two windows.
+        // A continuously fast source still has to produce a measurement.
+        if inside_batch && elapsed_us < WINDOW_US + MAX_BATCH_EXTENSION_US { return None; }
         let scaled_intervals = u64::from(window.intervals) * 1_000_000;
         self.window = Some(next_window);
-        if scaled_intervals <= u64::from(limit) * (elapsed_us + JITTER_US) {
-            self.consecutive_over_limit = 0;
+        let within_limit = scaled_intervals <= u64::from(limit) * (elapsed_us + JITTER_US);
+        if group_transport_batches {
+            let excess = scaled_intervals as i64 - i64::from(limit) * elapsed_us as i64;
+            let jitter = i64::from(limit) * TRANSPORT_JITTER_US;
             if self.exceeds(limit) {
-                self.consecutive_within_limit += 1;
-                if self.consecutive_within_limit >= RECOVERY_WINDOWS {
+                // Averaging adjacent windows cancels compression and expansion
+                // as a TCP queue drains and fills again.
+                self.recent_transport_excess.rotate_left(1);
+                self.recent_transport_excess[CADENCE_RECOVERY_WINDOWS - 1] = excess;
+                self.consecutive_within_limit = (self.consecutive_within_limit + 1).min(CADENCE_RECOVERY_WINDOWS);
+                if self.consecutive_within_limit == CADENCE_RECOVERY_WINDOWS &&
+                    self.recent_transport_excess.iter().sum::<i64>() <= jitter {
                     return self.recover();
                 }
+                return None;
             }
-            return None;
+            if within_limit {
+                self.transport_excess = 0;
+                return None;
+            }
+            // Cap the contribution of each window so one large read burst plus
+            // ordinary jitter cannot look like sustained over-rate delivery.
+            self.transport_excess += excess.min(jitter);
+            if self.transport_excess < 2 * jitter { return None; }
+        } else {
+            if within_limit {
+                self.consecutive_over_limit = 0;
+                if self.exceeds(limit) {
+                    self.consecutive_within_limit += 1;
+                    if self.consecutive_within_limit >= CADENCE_RECOVERY_WINDOWS {
+                        return self.recover();
+                    }
+                }
+                return None;
+            }
+            self.consecutive_within_limit = 0;
+            if self.exceeds(limit) { return None; }
+            self.consecutive_over_limit += 1;
+            if self.consecutive_over_limit < OVER_LIMIT_WINDOWS { return None; }
         }
-        self.consecutive_within_limit = 0;
-        if self.exceeds(limit) { return None; }
-        self.consecutive_over_limit += 1;
-        if self.consecutive_over_limit < OVER_LIMIT_WINDOWS { return None; }
         self.confirmed_above = Some(limit);
         self.clear_window();
         Some(CadenceChange::Above(scaled_intervals as f64 / elapsed_us as f64))
@@ -118,12 +173,18 @@ impl SourceCadence {
 }
 
 pub struct Router {
+    pub(crate) source_max_edge: Option<u32>,
+    source_budget: Option<CarWithSourceBudget>,
+    lacks_hardware_codec: bool,
+    outback_projection: Option<OutbackProjection>,
+    outback_content: Option<Rect>,
     fit_oversize_display: bool,
     requested_fps: u32,
     display_max_fps: Option<u32>,
     source_fps: Option<u32>,
     source_cadence: SourceCadence,
-    enabled:bool, fps:u32, factory:Factory, active:Option<Box<dyn Codec>>, failed:bool,
+    enabled:bool, factory:Factory, active:Option<Box<dyn Codec>>, failed:bool,
+    hevc_fallback: HevcFallback,
     rate_recovery_at: Option<tokio::time::Instant>,
     output_size: Option<(u32,u32)>, target: Option<(u32,u32)>, input_codec: Option<VideoCodec>, vps: Vec<u8>,
     sps:Vec<u8>,pps:Vec<u8>,waiting:bool, submitted:u64,produced:u64,
@@ -134,7 +195,20 @@ pub struct Router {
     last_input:std::time::Instant,
 }
 impl Router {
-    pub fn new(enabled:bool,fps:u32,factory:Factory)->Self {Self {fit_oversize_display:false,requested_fps:fps,display_max_fps:None,source_fps:None,source_cadence:SourceCadence::default(),output_size:None,target:None,input_codec:None,vps:vec![],origins:VecDeque::new(),enabled,fps,factory,active:None,failed:false,rate_recovery_at:None,sps:vec![],pps:vec![],waiting:true,submitted:0,produced:0,progress:std::time::Instant::now(),last_input:std::time::Instant::now()}}
+    pub fn new(enabled: bool, fps: u32, factory: Factory) -> Self {
+        Self {
+            enabled, factory, requested_fps: fps, waiting: true,
+            source_max_edge: None, source_budget: None, source_fps: None,
+            source_cadence: SourceCadence::default(), display_max_fps: None,
+            outback_projection: None, outback_content: None, fit_oversize_display: false,
+            input_codec: None, output_size: None, target: None,
+            vps: Vec::new(), sps: Vec::new(), pps: Vec::new(), origins: VecDeque::new(),
+            active: None, failed: false, lacks_hardware_codec: false,
+            hevc_fallback: HevcFallback::Unavailable, rate_recovery_at: None,
+            submitted: 0, produced: 0,
+            progress: std::time::Instant::now(), last_input: std::time::Instant::now(),
+        }
+    }
     pub fn for_carwith_profile(profile: Option<&str>, fps: u32, factory: Factory) -> Self {
         let mut router = Self::new(profile.is_some(), fps, factory);
         // CarWith's source is capped at 2560; any receiver may expose a larger display.
@@ -143,14 +217,19 @@ impl Router {
         router
     }
     pub fn reset(&mut self) {
-        self.pause();
-        self.source_cadence.clear_window();
-        self.failed = false;
-        self.rate_recovery_at = None;
+        self.reset_route();
         self.input_codec = None;
         self.vps.clear();
         self.sps.clear();
         self.pps.clear();
+    }
+    fn reset_route(&mut self) {
+        self.pause();
+        self.lacks_hardware_codec = false;
+        self.source_cadence.clear_window();
+        self.failed = false;
+        self.hevc_fallback = HevcFallback::Unavailable;
+        self.rate_recovery_at = None;
     }
     pub fn reset_source(&mut self) {
         self.source_fps = None;
@@ -163,7 +242,6 @@ impl Router {
             self.reset();
             self.target = target;
             self.display_max_fps = max_fps;
-            self.fps = self.requested_fps.min(max_fps.unwrap_or(self.requested_fps));
         } else {
             self.source_cadence.clear_window();
             self.pause();
@@ -177,11 +255,58 @@ impl Router {
         if self.needs_rate_conversion() != was_over { self.reset(); }
     }
 
+    pub(crate) fn set_source_budget(&mut self, budget: Option<CarWithSourceBudget>) -> bool {
+        if self.source_budget == budget { return false; }
+        let was_routing = !self.waiting;
+        self.source_budget = budget;
+        self.reset_route();
+        was_routing
+    }
+
+    pub(crate) fn is_source_limited(&self) -> bool {
+        self.source_budget.map_or(self.source_max_edge.is_some(), |budget| budget.limited)
+    }
+
+    pub(crate) fn set_outback_projection(&mut self, projection: Option<OutbackProjection>) -> bool {
+        if self.outback_projection == projection { return false; }
+        self.outback_projection = projection;
+        self.reset();
+        true
+    }
+
+    pub(crate) fn outback_content(&self) -> Option<(OutbackProjection, Rect)> {
+        self.outback_projection.zip(self.outback_content)
+    }
+
+    fn target_fps(&self) -> u32 {
+        let receiver_fps = self.requested_fps.min(self.display_max_fps.unwrap_or(self.requested_fps));
+        let source_budget_fps = self.source_budget.map(|budget| budget.fps)
+            .or(self.source_max_edge.map(|_| LEGACY_CONSTRAINED_FPS));
+        receiver_fps.min(source_budget_fps.unwrap_or(receiver_fps))
+    }
+    fn has_rate_ceiling(&self) -> bool {
+        self.display_max_fps.is_some() || self.is_source_limited()
+    }
     fn needs_rate_conversion(&self) -> bool {
-        self.display_max_fps.is_some() && (self.source_fps.is_none_or(|source| source > self.fps) ||
-            self.source_cadence.exceeds(self.fps))
+        let target_fps = self.target_fps();
+        // A phone-only budget was already sent in INIT. An omitted ACK rate
+        // does not override it unless live input proves a sustained excess.
+        self.has_rate_ceiling() && (self.source_fps.map_or(self.display_max_fps.is_some(), |source| source > target_fps) ||
+            self.source_cadence.exceeds(target_fps))
     }
     fn output_canvas(&self, source: (u32,u32)) -> (u32,u32) {
+        if let Some(projection) = self.outback_projection { return projection.canvas; }
+        if let Some(budget) = self.source_budget.filter(|budget| budget.limited) {
+            // Reuse the tested size when the source falls back to a different aspect.
+            return self.target.filter(|&target| needs_stretch(source, target) &&
+                !needs_stretch(budget.size, target)).map_or(source, |_| budget.size);
+        }
+        if let Some(edge) = self.source_max_edge.filter(|_| self.source_budget.is_none()) {
+            // Keep an encoder-acknowledged source canvas if its aspect ratio fits the car.
+            return self.target.filter(|&target| needs_stretch(source, target))
+                .map(|(width, height)| crate::carlife::fit_video_canvas(width, height, edge))
+                .unwrap_or(source);
+        }
         self.target.filter(|&(w,h)| needs_stretch(source, (w,h)) ||
             (self.fit_oversize_display && w.max(h) > 2560)).unwrap_or(source)
     }
@@ -194,7 +319,7 @@ impl Router {
         }
         data
     }
-    pub fn pause(&mut self) {self.active=None;self.output_size=None;self.waiting=true;self.submitted=0;self.produced=0;}
+    pub fn pause(&mut self) {self.active=None;self.output_size=None;self.outback_content=None;self.waiting=true;self.submitted=0;self.produced=0;}
     pub fn discard_backlog(&mut self) {
         self.pause();
         self.source_cadence.clear_window();
@@ -203,7 +328,17 @@ impl Router {
         self.pps.clear();
         self.origins.clear();
     }
-    fn fail(&mut self, error: impl std::fmt::Display) {
+    fn fail(&mut self, error: impl std::fmt::Display) -> bool {
+        if self.active.is_some() && self.produced == 0 && self.hevc_fallback == HevcFallback::AfterAvcStartupFailure {
+            // MediaCodec initialization runs off-thread. Dropping the old codec
+            // also drops the input reference chain, so wait for a new source IDR.
+            self.hevc_fallback = HevcFallback::Selected;
+            self.pause();
+            crate::emit_log(&format!("CARWITH-TRANSCODE: AVC startup failed: {error}; request source IDR for negotiated HEVC"));
+            crate::emit_force_keyframe();
+            return true;
+        }
+        self.lacks_hardware_codec = self.active.as_ref().is_some_and(|codec| codec.lacks_hardware_codec());
         self.pause();
         self.failed = true;
         let fallback = if self.needs_rate_conversion() {
@@ -213,6 +348,12 @@ impl Router {
             else { "source passthrough fallback latched" };
         crate::emit_log(&format!("CARWITH-TRANSCODE: {fallback}: {error}; request source IDR"));
         crate::emit_force_keyframe();
+        false
+    }
+
+    pub(crate) fn hardware_capacity_blocks_video(&self) -> bool {
+        self.is_source_limited() && self.failed && self.lacks_hardware_codec && self.needs_rate_conversion() &&
+            (self.source_fps.is_some() || self.source_cadence.exceeds(self.target_fps()))
     }
     pub(crate) fn take_rate_recovery(&mut self) -> Option<u32> {
         if !self.needs_rate_conversion() {
@@ -220,7 +361,7 @@ impl Router {
         }
         if self.rate_recovery_at.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             self.rate_recovery_at = None;
-            return Some(self.fps);
+            return Some(self.target_fps());
         }
         None
     }
@@ -259,7 +400,8 @@ impl Router {
         let received_us = pts;
         let pts = if pts == 0 { crate::timing::monotonic_nanos() / 1_000 } else { pts };
         // Keep an unsupported HEVC source tagged for ScreenSender's explicit session rejection.
-        if !self.enabled || (!hevc_allowed && (codec == VideoCodec::Hevc || (self.target.is_none() && self.display_max_fps.is_none()))) {
+        if !self.enabled || (self.outback_projection.is_none() && !hevc_allowed &&
+            (codec == VideoCodec::Hevc || (self.target.is_none() && self.display_max_fps.is_none()))) {
             if self.input_codec.is_some() { self.reset(); }
             return vec![Unit { pts, data, codec, origin }];
         }
@@ -290,15 +432,20 @@ impl Router {
             *seen = true;
             if slot.as_slice() != nal { *slot = nal.to_vec(); changed = true; }
         }
-        if self.display_max_fps.is_some() && origin == FrameOrigin::Live && picture {
+        let target_fps = self.target_fps();
+        if self.has_rate_ceiling() && origin == FrameOrigin::Live && picture {
             let was_paced = self.needs_rate_conversion();
-            match self.source_cadence.observe(received_us, self.fps) {
+            match self.source_cadence.observe(received_us, target_fps, self.is_source_limited()) {
                 Some(CadenceChange::Above(observed_fps)) => {
-                    crate::emit_log(&format!("CARWITH-TRANSCODE: observed_live_fps={observed_fps:.1} encoder_ack_fps={:?} target_fps={} force_pacing=true", self.source_fps, self.fps));
+                    crate::emit_log(&format!("CARWITH-TRANSCODE: observed_live_fps={observed_fps:.1} encoder_ack_fps={:?} target_fps={target_fps} force_pacing=true", self.source_fps));
                     if !was_paced && self.active.is_none() {
                         // A fresh over-limit period may reopen hardware once, after a
                         // synchronized passthrough frame actually ended the last failure.
-                        if !self.waiting { self.failed = false; }
+                        if !self.waiting {
+                            self.failed = false;
+                            self.lacks_hardware_codec = false;
+                            self.rate_recovery_at = None;
+                        }
                         self.pause();
                     }
                 }
@@ -323,22 +470,47 @@ impl Router {
                 };
                 if let Some(source) = source {
                     let target = self.output_canvas(source);
-                    let output = if hevc_allowed { VideoCodec::Hevc } else { VideoCodec::H264 };
-                    if codec != output || source != target || self.needs_rate_conversion() {
-                        match (self.factory)(codec,output,source,target,self.fps,&configured) {
+                    let keep_avc = self.is_source_limited() && self.outback_projection.is_none() &&
+                        codec == VideoCodec::H264;
+                    let mut output = if hevc_allowed && !keep_avc { VideoCodec::Hevc } else { VideoCodec::H264 };
+                    let content = self.outback_projection.map(|projection| projection.content(source));
+                    let inset = content.is_some_and(|rect| rect.x != 0 || rect.y != 0 || (rect.w as u32, rect.h as u32) != target);
+                    if codec != output || source != target || inset || self.needs_rate_conversion() {
+                        if keep_avc && hevc_allowed {
+                            if self.hevc_fallback == HevcFallback::Selected { output = VideoCodec::Hevc; }
+                            else { self.hevc_fallback = HevcFallback::AfterAvcStartupFailure; }
+                        } else {
+                            self.hevc_fallback = HevcFallback::Unavailable;
+                        }
+                        let opened = match (self.factory)(codec, output, source, target, target_fps, &configured, content) {
+                            Err(error) if self.hevc_fallback == HevcFallback::AfterAvcStartupFailure => {
+                                // No packets reached the failed factory, so reuse this IDR.
+                                crate::emit_log(&format!("CARWITH-TRANSCODE: AVC open failed: {error}; try negotiated HEVC"));
+                                self.hevc_fallback = HevcFallback::Selected;
+                                output = VideoCodec::Hevc;
+                                (self.factory)(codec, output, source, target, target_fps, &configured, content)
+                            }
+                            result => result,
+                        };
+                        match opened {
                             Ok(c) => {
                                 self.origins.clear(); self.active=Some(c); self.output_size=Some(target); self.submitted=0; self.produced=0;
+                                self.outback_content = content;
                                 self.progress=std::time::Instant::now();
-                                crate::emit_log(&format!("CARWITH-TRANSCODE: {} {}x{} -> {} {}x{} initializing target_fps={}",codec.as_str(),source.0,source.1,output.as_str(),target.0,target.1,self.fps));
+                                self.lacks_hardware_codec = false;
+                                self.rate_recovery_at = None;
+                                crate::emit_log(&format!("CARWITH-TRANSCODE: {} {}x{} -> {} {}x{} initializing target_fps={target_fps}",codec.as_str(),source.0,source.1,output.as_str(),target.0,target.1));
                             },
-                            Err(e) => self.fail(e),
+                            Err(e) => { self.fail(e); }
                         }
                     } else {
+                        self.outback_content = content;
                         crate::emit_log(&format!("CARWITH-TRANSCODE: {} {}x{} passthrough receiver={:?} aspect difference within 3%", codec.as_str(), source.0, source.1, self.target));
                     }
                 } else { self.fail("invalid source SPS dimensions"); }
             }
         }
+        if self.outback_projection.is_some() && self.outback_content.is_none() { return vec![]; }
         if let Some(c)=self.active.as_mut() {
             // Codec-specific data was supplied at decoder configuration time.
             match c.queue(&data,pts) {Ok(())=>{
@@ -348,7 +520,9 @@ impl Router {
                 // codec a fresh output deadline instead of treating the old idle time as a stall.
                 if self.produced>0 && self.last_input.elapsed()>=std::time::Duration::from_millis(500) {self.progress=std::time::Instant::now();}
                 self.waiting=false;self.submitted+=1;self.last_input=std::time::Instant::now();return self.poll();
-            },Err(e)=>self.fail(e)}
+            },Err(e)=>{
+                if self.fail(e) || self.outback_projection.is_some() { return vec![]; }
+            }}
         }
         // Dropping arbitrary P pictures would corrupt references. If the phone
         // exceeds the effective limit or omits its rate for a capped display, only paced output is valid.
@@ -374,6 +548,10 @@ pub(crate) fn needs_stretch((sw, sh): (u32,u32), (dw, dh): (u32,u32)) -> bool {
 
 struct JavaCodec { bridge: jni::objects::GlobalRef, output: VideoCodec }
 impl Codec for JavaCodec {
+    fn lacks_hardware_codec(&self) -> bool {
+        crate::with_env(|env| env.call_method(self.bridge.as_obj(), "lacksHardwareCodec", "()Z", &[])?.z())
+            .unwrap_or(false)
+    }
     fn queue(&mut self,data:&[u8],pts:u64)->io::Result<()> {
         crate::with_env(|env|env.with_local_frame(8,|env|{let bytes=env.byte_array_from_slice(data)?;env.call_method(self.bridge.as_obj(),"queue","([BJ)V",&[(&bytes).into(),(pts as i64).into()])?;Ok(())})).ok_or_else(||io::Error::other("MediaCodec queue failed"))
     }
@@ -393,12 +571,14 @@ impl Codec for JavaCodec {
     }
 }
 impl Drop for JavaCodec {fn drop(&mut self){let _=crate::with_env(|env|env.call_method(self.bridge.as_obj(),"close","()V",&[]).map(|_|()));}}
-pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd| {
+pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd,content| {
     let listener=crate::TRANSCODER_BRIDGE.read().clone().ok_or_else(||io::Error::other("no codec provider"))?;
     crate::with_env(|env| {
         let bytes=env.byte_array_from_slice(csd)?;
-        let obj=env.call_method(listener.as_obj(),"createCarWithTranscoder","(ZZIIIII[B)Lio/github/hypercar/core/CarWithHevcTranscoder;",&[(codec == VideoCodec::Hevc).into(),(output == VideoCodec::Hevc).into(),(w as i32).into(),(h as i32).into(),(tw as i32).into(),(th as i32).into(),(fps as i32).into(),(&bytes).into()])?.l()?;
-        let result=env.new_global_ref(&obj)?;env.delete_local_ref(obj)?;env.delete_local_ref(bytes)?;
+        let viewport = env.new_int_array(if content.is_some() { 4 } else { 0 })?;
+        if let Some(rect) = content { env.set_int_array_region(&viewport, 0, &[rect.x, rect.y, rect.w, rect.h])?; }
+        let obj=env.call_method(listener.as_obj(),"createCarWithTranscoder","(ZZIIIII[B[I)Lio/github/hypercar/core/CarWithHevcTranscoder;",&[(codec == VideoCodec::Hevc).into(),(output == VideoCodec::Hevc).into(),(w as i32).into(),(h as i32).into(),(tw as i32).into(),(th as i32).into(),(fps as i32).into(),(&bytes).into(),(&viewport).into()])?.l()?;
+        let result=env.new_global_ref(&obj)?;env.delete_local_ref(obj)?;env.delete_local_ref(bytes)?;env.delete_local_ref(viewport)?;
         Ok(Box::new(JavaCodec{bridge:result,output}) as Box<dyn Codec>)
     }).ok_or_else(||io::Error::other("hardware codec pair unavailable or configure failed"))
 })}
@@ -406,6 +586,23 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
 #[cfg(test)] mod tests {
     use super::*;
     use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+    #[test]
+    fn outback_encoder_gets_the_same_inset_as_touch_mapping() {
+        let projection = OutbackProjection { canvas: (1080, 1920), view: Rect { x: 0, y: 308, w: 1080, h: 1172 } };
+        let fit = projection.content((1920, 1080));
+        let mut router = Router::new(true, 60, Box::new(move |_, output, source, target, _, _, rect| {
+            assert_eq!(source, (1920, 1080));
+            assert_eq!(target, projection.canvas);
+            assert_eq!(rect, Some(fit));
+            Ok(Box::new(Fake { output, fail: false, pending: vec![] }))
+        }));
+        router.set_outback_projection(Some(projection));
+        let _ = router.input(false, 1, avc(true), VideoCodec::H264, FrameOrigin::Live);
+        assert_eq!(router.output_size(), Some(projection.canvas));
+        assert_eq!(router.outback_content(), Some((projection, fit)));
+        router.set_outback_projection(None);
+        assert_eq!(router.outback_content(), None);
+    }
     const SPS:&[u8]=&[0x67,0x42,0xc0,0x28,0xda,0x01,0xe0,0x08,0x9f,0x97,1,1,1,2];
     const SPS_720: &[u8] = &[0x67,0x42,0x0,0x28,0xf4,0x3,0xc0,0x2d,0xc8];
     const SPS_744: &[u8] = &[0x67,0x42,0x0,0x28,0xf4,0x1,0x40,0xb,0xff,0x2a];
@@ -416,8 +613,246 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
         fn queue(&mut self,_:&[u8],pts:u64)->io::Result<()> {if self.fail {return Err(io::Error::other("hardware failed"));}self.pending.push(Unit{pts,data:vec![],codec:self.output,origin:FrameOrigin::Unknown});Ok(())}
         fn drain(&mut self)->io::Result<Vec<Unit>> {Ok(std::mem::take(&mut self.pending))}
     }
-    fn router(enabled:bool,fail:bool)->(Router,Arc<AtomicUsize>) {let n=Arc::new(AtomicUsize::new(0));let count=n.clone();(Router::new(enabled,60,Box::new(move|_,output,source,_,_,_|{assert_eq!(source,(1920,1080));count.fetch_add(1,Ordering::SeqCst);Ok(Box::new(Fake{output,fail,pending:vec![]}))})),n)}
+    fn router(enabled:bool,fail:bool)->(Router,Arc<AtomicUsize>) {let n=Arc::new(AtomicUsize::new(0));let count=n.clone();(Router::new(enabled,60,Box::new(move|_,output,source,_,_,_, _|{assert_eq!(source,(1920,1080));count.fetch_add(1,Ordering::SeqCst);Ok(Box::new(Fake{output,fail,pending:vec![]}))})),n)}
     #[test] fn priority_and_receiver_gate_hardware_creation() {for (on,allowed) in [(false,true),(true,false)] {let(mut r,n)=router(on,false);assert_eq!(r.input(allowed,1,avc(true),VideoCodec::H264,FrameOrigin::Live)[0].codec,VideoCodec::H264);assert_eq!(n.load(Ordering::SeqCst),0);}}
+
+    #[test]
+    fn constrained_carwith_passes_compatible_avc_without_upscaling_or_converting_to_hevc() {
+        let mut router = Router::for_carwith_profile(Some("bmw_id85"), 60,
+            Box::new(|_, _, _, _, _, _, _| panic!("compatible source must bypass the codec")));
+        router.source_max_edge = Some(1920);
+        router.set_target(Some((2736, 800)), Some(60));
+        router.set_source_fps(Some(30));
+        let frame = avc_with_sps(SPS_744, true);
+        for pts in [10, 12, 13] {
+            let output = router.input(true, pts, frame.clone(), VideoCodec::H264, FrameOrigin::Live);
+            assert_eq!(output[0].data, frame);
+            assert_eq!(output[0].codec, VideoCodec::H264);
+        }
+        assert_eq!(router.output_canvas((1280, 720)), (1920, 560));
+    }
+
+    #[test]
+    fn missing_ack_rate_only_requires_immediate_pacing_for_a_receiver_ceiling() {
+        for ceiling in [None, Some(30)] {
+            let (mut router, opens) = router(true, true);
+            router.set_source_budget(Some(CarWithSourceBudget {
+                size: (1920, 1080), fps: 30, limited: true,
+            }));
+            router.set_target(Some((1920, 1080)), ceiling);
+            let start = 1_000_000;
+            for frame in 0..65 {
+                let units = router.input(false, start + frame * 1_000_000 / 30,
+                    avc(frame == 0), VideoCodec::H264, FrameOrigin::Live);
+                assert_eq!(units.len(), usize::from(ceiling.is_none()));
+            }
+            assert_eq!(opens.load(Ordering::SeqCst), usize::from(ceiling.is_some()));
+            if ceiling.is_none() {
+                for frame in 0..100 {
+                    router.input(false, 3_200_000 + frame * 1_000_000 / 60,
+                        avc(false), VideoCodec::H264, FrameOrigin::Live);
+                }
+                assert!(router.needs_rate_conversion());
+                assert!(router.input(false, 4_900_000, avc(true), VideoCodec::H264, FrameOrigin::Live).is_empty());
+                assert_eq!(opens.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn constrained_carwith_does_not_switch_away_from_passthrough_on_tcp_batches() {
+        let mut router = Router::new(true, 30, Box::new(|_, _, _, _, _, _, _|
+            panic!("batched arrivals must not start a transcoder")));
+        router.source_max_edge = Some(1920);
+        router.set_target(Some((1920, 1080)), Some(30));
+        router.set_source_fps(Some(30));
+        let (output, resync) = router.input_for_screen(false, 1, avc(true), VideoCodec::H264, FrameOrigin::Live);
+        assert_eq!(output.len(), 1);
+        assert!(!resync);
+        for batch in 1..=40 {
+            // A single short drain can contain extra arrivals around a window boundary.
+            let frames = if batch == 16 { 24 } else { 2 };
+            for frame in 0..frames {
+                let jitter = [8_000, 0, 4_000, 1_000][batch as usize % 4];
+                let pts = batch * 1_000_000 / 15 + jitter + frame * 50;
+                let (output, resync) = router.input_for_screen(false, pts, avc(false), VideoCodec::H264, FrameOrigin::Live);
+                assert_eq!(output.len(), 1);
+                assert!(!resync);
+            }
+        }
+    }
+
+    #[test]
+    fn decreasing_transport_delay_does_not_rebuild_a_compliant_source() {
+        let mut router = Router::new(true, 30, Box::new(|_, _, _, _, _, _, _|
+            panic!("compliant arrivals must not start a transcoder")));
+        router.source_max_edge = Some(1920);
+        router.set_target(Some((1920, 1080)), Some(30));
+        router.set_source_fps(Some(30));
+        for batch in 0..=40 {
+            let delay_us = 24_000 - (batch / 8).min(2) * 12_000;
+            for packet in 0..2 {
+                let pts = 1_000_000 + batch * 1_000_000 / 15 + delay_us + packet * 50;
+                let idr = batch == 0 && packet == 0;
+                let (units, resync) = router.input_for_screen(false, pts, avc(idr), VideoCodec::H264, FrameOrigin::Live);
+                assert_eq!(units.len(), 1, "the source cadence stayed at 30 fps");
+                assert!(!resync);
+            }
+        }
+    }
+
+    #[test]
+    fn constrained_carwith_paces_sustained_tcp_batches_and_recovers_at_an_idr() {
+        let (mut router, opens) = router(true, true);
+        router.source_max_edge = Some(1920);
+        router.set_target(Some((1920, 1080)), Some(30));
+        router.set_source_fps(Some(30));
+        let codec = VideoCodec::H264;
+        let live = FrameOrigin::Live;
+        let idr = avc(true);
+        router.input(false, 1_000_000, idr.clone(), codec, live);
+
+        let mut resyncs = 0;
+        for batch in 0..35 {
+            for frame in 0..3 {
+                let pts = 1_040_000 + batch * 40_000 + frame * 50;
+                let (_, resync) = router.input_for_screen(false, pts, avc(false), codec, live);
+                resyncs += usize::from(resync);
+            }
+        }
+        assert_eq!(resyncs, 1, "sustained 75 fps needs pacing even when TCP groups the frames");
+        assert_eq!(opens.load(Ordering::SeqCst), 0, "wait for a source IDR before decoding");
+        assert!(router.input(false, 2_450_000, idr.clone(), codec, live).is_empty());
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        for batch in 0..25 {
+            for frame in 0..3 {
+                let pts = 2_550_000 + batch * 100_000 + frame * 50;
+                assert!(router.input(false, pts, avc(false), codec, live).is_empty());
+            }
+        }
+        let resumed = router.input(false, 5_050_000, idr.clone(), codec, live);
+        assert_eq!(resumed.len(), 1, "compliant batched cadence allows passthrough at an IDR");
+        assert_eq!(resumed[0].data, idr);
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn constrained_stretch_and_pacing_use_the_source_and_receiver_rate_budgets() {
+        for (receiver, rate) in [(Some(24), 24), (Some(60), 30), (None, 30)] {
+            let mut router = Router::new(true, 60, Box::new(move |_, output, _, target, fps, _, _| {
+                assert_eq!((target, fps), ((1920, 560), rate));
+                Ok(Box::new(Fake { output, fail: false, pending: vec![] }))
+            }));
+            router.source_max_edge = Some(1920);
+            router.set_target(Some((2736, 800)), receiver);
+            router.set_source_fps(Some(30));
+            let frames = router.input(true, 1_000_000, avc(true), VideoCodec::H264, FrameOrigin::Live);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].codec, VideoCodec::H264);
+        }
+    }
+
+    #[test]
+    fn a_selected_source_mode_can_keep_sixty_fps_at_a_verified_smaller_canvas() {
+        for (receiver, rate) in [(Some(48), 48), (Some(60), 60), (None, 60)] {
+            let mut router = Router::new(true, 60, Box::new(move |_, output, _, target, fps, _, _| {
+                assert_eq!((target, fps), ((1920, 560), rate));
+                Ok(Box::new(Fake { output, fail: false, pending: vec![] }))
+            }));
+            router.source_max_edge = Some(1080);
+            router.set_target(Some((2736, 800)), receiver);
+            router.set_source_budget(Some(CarWithSourceBudget { size: (1920, 560), fps: 60, limited: true }));
+            router.set_source_fps(Some(60));
+            let frames = router.input(true, 1_000_000, avc(true), VideoCodec::H264, FrameOrigin::Live);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].codec, VideoCodec::H264);
+        }
+    }
+
+    #[test]
+    fn constrained_avc_transform_can_try_negotiated_hevc_after_a_factory_failure() {
+        for hevc_allowed in [true, false] {
+            let mut router = Router::new(true, 60, Box::new(|_, output, _, _, _, _, _| {
+                match output {
+                    VideoCodec::H264 => Err(io::Error::other("AVC encoder unavailable")),
+                    VideoCodec::Hevc => Ok(Box::new(Fake { output, fail: false, pending: vec![] })),
+                }
+            }));
+            router.source_max_edge = Some(1920);
+            router.set_target(Some((2736, 800)), Some(30));
+            router.set_source_fps(Some(60));
+            let frames = router.input(hevc_allowed, 1_000_000, avc(true), VideoCodec::H264, FrameOrigin::Live);
+            if hevc_allowed {
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].codec, VideoCodec::Hevc);
+            } else {
+                assert!(frames.is_empty(), "withhold over-limit AVC when HEVC was not negotiated");
+            }
+        }
+    }
+
+    #[test]
+    fn constrained_avc_async_startup_failure_tries_hevc_at_the_next_idr_once() {
+        struct FailingStartup;
+        impl Codec for FailingStartup {
+            fn queue(&mut self, _: &[u8], _: u64) -> io::Result<()> { Ok(()) }
+            fn drain(&mut self) -> io::Result<Vec<Unit>> { Err(io::Error::other("AVC configure failed")) }
+            fn lacks_hardware_codec(&self) -> bool { true }
+        }
+        for hevc_available in [true, false] {
+            let opens = Arc::new(AtomicUsize::new(0));
+            let count = opens.clone();
+            let mut router = Router::new(true, 60, Box::new(move |_, output, _, _, _, _, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                match output {
+                    VideoCodec::H264 => Ok(Box::new(FailingStartup)),
+                    VideoCodec::Hevc if hevc_available => Ok(Box::new(Fake { output, fail: false, pending: vec![] })),
+                    VideoCodec::Hevc => Ok(Box::new(FailingStartup)),
+                }
+            }));
+            router.source_max_edge = Some(1920);
+            router.set_target(Some((2736, 800)), Some(30));
+            router.set_source_fps(Some(60));
+            let codec = VideoCodec::H264;
+            let live = FrameOrigin::Live;
+            assert!(router.input(true, 1_000_000, avc(true), codec, live).is_empty());
+            assert_eq!(opens.load(Ordering::SeqCst), 1);
+            assert!(!router.hardware_capacity_blocks_video(), "the alternate encoder is still eligible");
+            assert!(router.input(true, 1_016_667, avc(false), codec, live).is_empty());
+            assert_eq!(opens.load(Ordering::SeqCst), 1, "the dropped references require a fresh IDR");
+
+            for pts in [1_033_334, 1_050_000, 1_066_667] {
+                let frames = router.input(true, pts, avc(true), codec, live);
+                assert_eq!(frames.len(), usize::from(hevc_available));
+                if hevc_available { assert_eq!(frames[0].codec, VideoCodec::Hevc); }
+            }
+            assert_eq!(opens.load(Ordering::SeqCst), 2, "no loop after exhausting both encoders");
+            assert_eq!(router.hardware_capacity_blocks_video(), !hevc_available);
+        }
+    }
+
+    #[test]
+    fn capacity_warning_requires_missing_hardware_and_no_compliant_passthrough() {
+        struct FailingCodec { missing: bool }
+        impl Codec for FailingCodec {
+            fn queue(&mut self, _: &[u8], _: u64) -> io::Result<()> { Err(io::Error::other("failed")) }
+            fn drain(&mut self) -> io::Result<Vec<Unit>> { Ok(Vec::new()) }
+            fn lacks_hardware_codec(&self) -> bool { self.missing }
+        }
+        for (source_fps, missing, warning) in [(Some(30), true, false), (Some(60), false, false),
+            (Some(60), true, true), (None, true, false)] {
+            let mut router = Router::new(true, 30, Box::new(move |_, _, _, _, _, _, _|
+                Ok(Box::new(FailingCodec { missing }))));
+            router.source_max_edge = Some(1920);
+            // An aspect mismatch tries the codec even for a source allowed to bypass it.
+            router.set_target(Some((2736, 800)), Some(30));
+            router.set_source_fps(source_fps);
+            let output = router.input(false, 10, avc(true), VideoCodec::H264, FrameOrigin::Live);
+            assert_eq!(router.hardware_capacity_blocks_video(), warning);
+            assert_eq!(!output.is_empty(), source_fps == Some(30));
+        }
+    }
     #[tokio::test]
     async fn avc_only_receiver_passes_near_ratio_source_unchanged() {
         use tokio::io::AsyncReadExt;
@@ -456,7 +891,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
     #[test]
     fn unconfirmed_handset_rate_requires_pacing_for_any_declared_ceiling() {
         for ceiling in [30, 60] {
-            let mut router = Router::new(true, 30, Box::new(|_, output, _, _, fps, _| {
+            let mut router = Router::new(true, 30, Box::new(|_, output, _, _, fps, _, _| {
                 assert_eq!(fps, 30);
                 Ok(Box::new(Fake { output, fail: false, pending: vec![] }))
             }));
@@ -551,7 +986,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
     fn compliant_live_rate_resumes_same_source_at_idr_after_pacer_creation_fails() {
         let opened = Arc::new(AtomicUsize::new(0));
         let count = opened.clone();
-        let mut router = Router::new(true, 30, Box::new(move |_, _, _, _, _, _| {
+        let mut router = Router::new(true, 30, Box::new(move |_, _, _, _, _, _, _| {
             count.fetch_add(1, Ordering::SeqCst);
             Err(io::Error::other("hardware unavailable"))
         }));
@@ -590,14 +1025,21 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
 
     #[test]
     fn newly_confirmed_excess_retries_pacing_once_after_live_passthrough_recovers() {
+        struct MissingHardware;
+        impl Codec for MissingHardware {
+            fn queue(&mut self, _: &[u8], _: u64) -> io::Result<()> { Err(io::Error::other("hardware temporarily unavailable")) }
+            fn drain(&mut self) -> io::Result<Vec<Unit>> { Ok(vec![]) }
+            fn lacks_hardware_codec(&self) -> bool { true }
+        }
         let opened = Arc::new(AtomicUsize::new(0));
         let count = opened.clone();
-        let mut router = Router::new(true, 30, Box::new(move |_, output, _, _, _, _| {
+        let mut router = Router::new(true, 30, Box::new(move |_, output, _, _, _, _, _| {
             if count.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Err(io::Error::other("hardware temporarily unavailable"));
+                return Ok(Box::new(MissingHardware));
             }
             Ok(Box::new(Fake { output, fail: false, pending: vec![] }))
         }));
+        router.source_max_edge = Some(1920);
         router.set_target(Some((1920, 1080)), Some(30));
         router.set_source_fps(Some(30));
         let live = FrameOrigin::Live;
@@ -609,6 +1051,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
         }
         assert!(router.input(false, 2_117_000, idr.clone(), codec, live).is_empty());
         assert_eq!(opened.load(Ordering::SeqCst), 1);
+        assert!(router.hardware_capacity_blocks_video());
         for index in 1..=66 {
             assert!(router.input(false, 2_117_000 + index * 1_000_000 / 30, avc(false), codec, live).is_empty());
         }
@@ -625,13 +1068,14 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
         assert_eq!(opened.load(Ordering::SeqCst), 2, "renewed excess warrants one new open");
         assert_eq!(paced.len(), 1);
         assert!(paced[0].data.is_empty(), "output came from the paced converter");
+        assert!(!router.hardware_capacity_blocks_video(), "a recovered encoder restores capacity");
         router.input(false, 5_484_000, idr, codec, live);
         assert_eq!(opened.load(Ordering::SeqCst), 2);
     }
 
     #[test]
     fn repeated_sparse_live_frames_recover_but_separate_bursts_do_not() {
-        let mut router = Router::new(true, 30, Box::new(|_, _, _, _, _, _|
+        let mut router = Router::new(true, 30, Box::new(|_, _, _, _, _, _, _|
             Err(io::Error::other("hardware unavailable"))));
         router.set_target(Some((1920, 1080)), Some(30));
         router.set_source_fps(Some(30));
@@ -669,7 +1113,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
     fn assert_sparse_live_cadence_recovers_at_idr(short_gap: u64, long_gap: u64) {
         let opened = Arc::new(AtomicUsize::new(0));
         let count = opened.clone();
-        let mut router = Router::new(true, 30, Box::new(move |_, _, _, _, _, _| {
+        let mut router = Router::new(true, 30, Box::new(move |_, _, _, _, _, _, _| {
             count.fetch_add(1, Ordering::SeqCst);
             Err(io::Error::other("hardware unavailable"))
         }));
@@ -740,7 +1184,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
     fn fps_cap_without_receiver_dimensions_detects_small_sustained_overshoot() {
         let opened = Arc::new(AtomicUsize::new(0));
         let count = opened.clone();
-        let mut router = Router::new(true, 30, Box::new(move |_, output, source, target, fps, _| {
+        let mut router = Router::new(true, 30, Box::new(move |_, output, source, target, fps, _, _| {
             assert_eq!(source, target);
             assert_eq!(fps, 30);
             count.fetch_add(1, Ordering::SeqCst);
@@ -788,7 +1232,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
         for fps in [12, 30, 60] {
             for hevc_allowed in [false, true] {
                 let codec = if hevc_allowed { VideoCodec::Hevc } else { VideoCodec::H264 };
-                let mut router = Router::new(true, 60, Box::new(move |input, output, source, target, rate, _| {
+                let mut router = Router::new(true, 60, Box::new(move |input, output, source, target, rate, _, _| {
                     assert_eq!((input, output, rate), (VideoCodec::H264, codec, fps));
                     assert_eq!((source, target), ((1920,720), (2736,800)));
                     Ok(Box::new(Fake { output, fail:false, pending:vec![] }))
@@ -805,7 +1249,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
         for profile in ["bmw_id85", "bmw_id9", "bmw_id6", "generic", "winplay",
             "audi_mib3", "volkswagen_mib", "mercedes_mbux", "remote_custom_profile"] {
             let mut router = Router::for_carwith_profile(Some(profile), 60,
-                Box::new(|_, _, _, _, _, _| panic!("canvas negotiation should not start the codec")));
+                Box::new(|_, _, _, _, _, _, _| panic!("canvas negotiation should not start the codec")));
             for (source, display) in [((2560, 748), (2736, 800)), ((2560, 852), (2880, 960)),
                 ((748, 2560), (800, 2736))] {
                 router.set_target(Some(display), None);
@@ -815,7 +1259,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
             assert_eq!(router.output_canvas((2500, 730)), (2500, 730));
         }
         let mut router = Router::for_carwith_profile(None, 60,
-            Box::new(|_, _, _, _, _, _| panic!("canvas negotiation should not start the codec")));
+            Box::new(|_, _, _, _, _, _, _| panic!("canvas negotiation should not start the codec")));
         router.set_target(Some((2736, 800)), None);
         assert_eq!(router.output_canvas((2560, 748)), (2560, 748));
     }
@@ -824,7 +1268,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
         for profile in ["bmw_id85", "bmw_id9", "bmw_id6", "generic", "winplay",
             "audi_mib3", "volkswagen_mib", "mercedes_mbux", "remote_custom_profile"] {
         let mut router = Router::for_carwith_profile(Some(profile), 60,
-            Box::new(|input, output, source, target, _, _| {
+            Box::new(|input, output, source, target, _, _, _| {
                 assert_eq!((input, output), (VideoCodec::H264, VideoCodec::H264));
                 assert_eq!((source, target), ((2560, 744), (2736, 800)));
                 Ok(Box::new(Fake { output, fail: false, pending: vec![] }))
@@ -839,7 +1283,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
     #[test]
     fn self_drawn_source_never_starts_carwith_scaling_on_an_oversize_display() {
         let mut router = Router::for_carwith_profile(None, 60,
-            Box::new(|_, _, _, _, _, _| panic!("self-drawn source must not create a CarWith codec")));
+            Box::new(|_, _, _, _, _, _, _| panic!("self-drawn source must not create a CarWith codec")));
         router.set_target(Some((2736, 800)), None);
         let source = avc_with_sps(SPS_744, true);
         let frames = router.input(false, 91, source.clone(), VideoCodec::H264, FrameOrigin::Cached);
@@ -854,7 +1298,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
             let opened = Arc::new(AtomicUsize::new(0));
             let count = opened.clone();
             let mut router = Router::for_carwith_profile(Some("audi_mib3"), 60,
-                Box::new(move |input, output, source, target, _, _| {
+                Box::new(move |input, output, source, target, _, _, _| {
                     assert_eq!((input, output), (VideoCodec::H264, VideoCodec::H264));
                     assert_eq!((source, target), ((2560, 744), (2736, 800)));
                     count.fetch_add(1, Ordering::SeqCst);
@@ -915,7 +1359,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
         }
         for target in [(1920,1080),(1280,720),(1960,1080),(2400,1080)] {
             let opened=Arc::new(AtomicUsize::new(0)); let count=opened.clone();
-            let mut r=Router::new(true,30,Box::new(move |codec,encoded,source,output,_,_| {
+            let mut r=Router::new(true,30,Box::new(move |codec,encoded,source,output,_,_, _| {
                 assert_eq!((codec,source,output),(VideoCodec::Hevc,(1920,1080),target));
                 count.fetch_add(1,Ordering::SeqCst);
                 Ok(Box::new(Fake{output:encoded,fail:false,pending:vec![]}))
@@ -927,7 +1371,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
     }
     #[test] fn pause_waits_for_keyframe_and_retains_failure_latch() {let(mut r,n)=router(true,true);r.input(true,1,avc(true),VideoCodec::H264,FrameOrigin::Live);r.pause();assert!(r.input(true,2,avc(false),VideoCodec::H264,FrameOrigin::Live).is_empty());assert_eq!(r.input(true,3,avc(true),VideoCodec::H264,FrameOrigin::Live)[0].codec,VideoCodec::H264);assert_eq!(n.load(Ordering::SeqCst),1);r.reset();r.input(true,4,avc(true),VideoCodec::H264,FrameOrigin::Live);assert_eq!(n.load(Ordering::SeqCst),2);}
     #[test] fn output_watchdog_waits_for_idr_before_avc_fallback() {let(mut r,_)=router(true,false);r.input(true,1,avc(true),VideoCodec::H264,FrameOrigin::Live);r.submitted=9;r.progress=std::time::Instant::now()-std::time::Duration::from_secs(3);assert!(r.poll().is_empty());assert!(r.input(true,2,avc(false),VideoCodec::H264,FrameOrigin::Live).is_empty());assert_eq!(r.input(true,3,avc(true),VideoCodec::H264,FrameOrigin::Live)[0].codec,VideoCodec::H264);}
-    #[test] fn unsupported_hardware_falls_back_without_retry_loop() {let count=Arc::new(AtomicUsize::new(0));let n=count.clone();let mut r=Router::new(true,30,Box::new(move|_,_,_,_,_,_|{n.fetch_add(1,Ordering::SeqCst);Err(io::Error::other("unsupported"))}));assert_eq!(r.input(true,1,avc(true),VideoCodec::H264,FrameOrigin::Live)[0].codec,VideoCodec::H264);assert_eq!(r.input(true,2,avc(true),VideoCodec::H264,FrameOrigin::Live)[0].codec,VideoCodec::H264);assert_eq!(count.load(Ordering::SeqCst),1);}
+    #[test] fn unsupported_hardware_falls_back_without_retry_loop() {let count=Arc::new(AtomicUsize::new(0));let n=count.clone();let mut r=Router::new(true,30,Box::new(move|_,_,_,_,_,_, _|{n.fetch_add(1,Ordering::SeqCst);Err(io::Error::other("unsupported"))}));assert_eq!(r.input(true,1,avc(true),VideoCodec::H264,FrameOrigin::Live)[0].codec,VideoCodec::H264);assert_eq!(r.input(true,2,avc(true),VideoCodec::H264,FrameOrigin::Live)[0].codec,VideoCodec::H264);assert_eq!(count.load(Ordering::SeqCst),1);}
     #[test] fn paced_source_idle_is_not_a_false_stall() {let(mut r,_)=router(true,false);r.input(true,1,avc(true),VideoCodec::H264,FrameOrigin::Live);r.submitted=9;r.progress=std::time::Instant::now()-std::time::Duration::from_secs(3);r.last_input=r.progress;assert!(r.poll().is_empty());assert!(!r.failed);}
     #[test] fn cold_start_has_its_own_bounded_first_output_deadline() {
         let (mut router,_) = router(true,false);
@@ -956,7 +1400,7 @@ pub fn hardware_factory()->Factory {Box::new(|codec,output,(w,h),(tw,th),fps,csd
                 Ok(if self.0.len() >= 2 { vec![self.0.remove(0)] } else { vec![] })
             }
         }
-        let mut router = Router::new(true, 30, Box::new(|_, _, _, _, _, _| Ok(Box::new(DelayedCodec(vec![])))));
+        let mut router = Router::new(true, 30, Box::new(|_, _, _, _, _, _, _| Ok(Box::new(DelayedCodec(vec![])))));
         assert!(router.input(true, 10, avc(true), VideoCodec::H264, FrameOrigin::Cached).is_empty());
         let cached = router.input(true, 20, avc(false), VideoCodec::H264, FrameOrigin::Live);
         assert_eq!((cached[0].pts, cached[0].origin), (10, FrameOrigin::Cached));
