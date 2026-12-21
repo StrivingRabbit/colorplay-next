@@ -2,6 +2,7 @@ package io.github.hypercar.carui
 
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
+import android.os.IBinder
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.Surface
@@ -11,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.hypercar.R
+import io.github.hypercar.core.CodecSurfaceBridge
 import io.github.hypercar.core.MainScreenFirstFrame
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.shizuku.ShizukuTools
@@ -25,10 +27,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+private typealias CardTarget = MapCardTargets.Target<SurfaceTexture>
+
 /** The map card and fullscreen output share one navigation task. */
 object MapPreview {
     private var appContext: android.content.Context? = null
-    @Volatile private var activeProvider: MapProvider? = null
+    private val providerState = MutableStateFlow<MapProvider?>(null)
+    internal val projectedProvider: StateFlow<MapProvider?> = providerState
+    private var activeProvider: MapProvider?
+        get() = providerState.value
+        set(value) { providerState.value = value }
     fun init(context: android.content.Context) { appContext = context.applicationContext }
     private var compatProvider: MapProvider? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -45,12 +53,24 @@ object MapPreview {
     }
     // Publish the projection ticket and map display as one snapshot for synchronous retirement.
     // Recreating a display gets a new identity even if Android reuses the numeric ID.
-    internal class ProjectionDisplay(val ticket: Long, val id: Int) {
+    internal class ProjectionDisplay(val ticket: Long, val id: Int, val dpi: Int? = null) {
+        companion object {
+            // A recycled display ID proves nothing about the old display's density.
+            // On reuse the shell owns the metrics. On creation we know the requested DPI.
+            fun fromShell(ticket: Long, result: String, createdDpi: Int? = null): ProjectionDisplay {
+                val id = result.takeIf { it.startsWith("OK id=") }?.substringAfter("OK id=")
+                    ?.substringBefore(' ')?.toIntOrNull()?.takeIf { it > 0 } ?: return ProjectionDisplay(ticket, -1)
+                val density = createdDpi ?: Regex("""(?:^|\s)dpi=(\d+)(?=\s|$)""")
+                    .find(result)?.groupValues?.get(1)?.toIntOrNull()
+                return ProjectionDisplay(ticket, id, density?.takeIf { it > 0 })
+            }
+        }
+
         fun idleAtDisconnect(retiringTicket: Long, routeInProgress: () -> Boolean?): ProjectionDisplay? =
             takeIf { ticket == retiringTicket && id > 0 && routeInProgress() == false }
 
         fun parkedNavigation(idleDisplay: ProjectionDisplay?) =
-            if (idleDisplay === this) ParkedNavigation() else null
+            if (idleDisplay === this) ParkedNavigation(this) else null
     }
     internal class ProjectionOutput(val display: ProjectionDisplay, val mode: MapPresentation,
                                     val attachedAt: Long, val alwaysUnlocked: Boolean,
@@ -79,23 +99,22 @@ object MapPreview {
     private var displayId: Int
         get() = mapDisplay.id
         set(value) { mapDisplay = ProjectionDisplay(mapDisplay.ticket, value) }
+    internal val currentDisplayId: Int get() = displayId
     private var parkedMapCheck: Job? = null
     private var cardSurface: Surface? = null
-    private var width = 0
-    private var height = 0
-    private class CardTarget(val texture: SurfaceTexture) {
-        @Volatile var lastFrameAtMs = 0L
-        @Volatile var firstFrame: CardFirstFrame? = null
-    }
-    @Volatile private var visibleTarget: CardTarget? = null
-    @Volatile private var target: CardTarget? = null
+    private var cardDisplaySurface: Surface? = null
+    @Volatile private var cardBridge: CodecSurfaceBridge? = null
+    @Volatile private var fullscreenGpuBridge: CodecSurfaceBridge? = null
+    private val instrumentMap = InstrumentMapSource()
+    private val cards = MapCardTargets<SurfaceTexture>(instrumentMap)
+    private val visibleTarget get() = cards.visible
+    private val target get() = cards.routed
     private var fullscreen = false
     private var stopped = true
     private var carMode = false
     private var presentation: MapPresentation? = null
     private val cardTrace = MapCardFirstFrameTrace<MainScreenFirstFrame>()
     private val cardInput = MapCardInputState()
-    private val instrumentMap = InstrumentMapSource()
 
     internal fun currentInstrumentMap(): InstrumentMapSource.Binding? = instrumentMap.current
     internal fun pauseInstrumentMapForLock(paused: Boolean) = instrumentMap.setPausedForLock(paused)
@@ -111,7 +130,7 @@ object MapPreview {
         ?.lastFrameAtMs?.takeIf { it > 0L }
 
     internal fun onCardFrame(texture: SurfaceTexture) {
-        val card = visibleTarget?.takeIf { it.texture === texture } ?: return
+        val card = cards.frameTarget(texture) ?: return
         val probe = card.firstFrame
         val now = SystemClock.uptimeMillis()
         card.lastFrameAtMs = now
@@ -147,6 +166,15 @@ object MapPreview {
     internal fun releaseInstrumentMapWrite(stamp: Long) = instrumentMap.release(stamp)
 
     /** Encoder thread. Reject pixels if the map output changed while capture was in flight. */
+    internal fun clusterGpuBridge(binding: InstrumentMapSource.Binding): CodecSurfaceBridge? {
+        if (currentInstrumentMap() !== binding) return null
+        val bridge = when (binding.presentation) {
+            MapPresentation.FULLSCREEN -> fullscreenGpuBridge
+            MapPresentation.CARD -> cardBridge
+        }
+        return bridge?.takeIf { it.hasLiveMapFrame() && currentInstrumentMap() === binding }
+    }
+
     internal fun clusterMap(binding: InstrumentMapSource.Binding, plan: InstrumentMapCapture): android.graphics.Bitmap? {
         if (currentInstrumentMap() !== binding) return null
         val image = SpikeShell.captureInstrumentMap(binding.displayId, binding.width, binding.height, plan)
@@ -156,6 +184,13 @@ object MapPreview {
         return null
     }
     internal class CardGesture(val binding: MapCardInputState.Binding, val page: CarTouchPage.Stamp) {
+        @Volatile var retired = false
+            private set
+        fun retire() {
+            retired = true
+            cancelRetiredCardGesture()
+        }
+
         fun sharesTarget(other: CardGesture): Boolean = binding === other.binding && page == other.page
 
         val admission: IMapCardTouchAdmission by lazy(LazyThreadSafetyMode.NONE) {
@@ -227,15 +262,16 @@ object MapPreview {
         }
     }
 
-    internal fun acquireCardTouch(texture: SurfaceTexture): CardGesture? {
+    internal fun acquireCardTouch(texture: SurfaceTexture, width: Int, height: Int): CardGesture? {
+        if (!cards.readyForTouch(texture, width, height)) return null
         val page = MapController.touchPageStamp()
         return cardInput.acquire(texture)?.takeUnless { page.map || MapController.mapPausedForLock }
             ?.let { CardGesture(it, page) }
     }
 
     internal fun acceptsCardGesture(gesture: CardGesture): Boolean =
-        !MapController.mapPausedForLock && !CarReceiverUi.state.value.limits.blockMapApp &&
-            visibleTarget?.texture === gesture.binding.source &&
+        !gesture.retired && !MapController.mapPausedForLock && !CarReceiverUi.state.value.limits.blockMapApp &&
+            visibleTarget === target && visibleTarget?.texture === gesture.binding.source &&
             cardInput.accepts(gesture.binding, gesture.page, MapController.touchPageStamp())
 
     internal fun cancelRetiredCardGesture() {
@@ -304,13 +340,15 @@ object MapPreview {
         if (activeProvider != null && activeProvider != provider) releaseMapTask()
         val result = SpikeShell.prepareProjection(provider?.let(::displayName).orEmpty())
         check(result.startsWith("OK")) { result }
-        val retainedId = Regex("id=(-?\\d+)").find(result)?.groupValues?.get(1)?.toInt() ?: -1
-        if (retainedId != displayId) {
+        val prepared = ProjectionDisplay.fromShell(ticket, result)
+        val retainedId = prepared.id
+        if (retainedId != displayId || provider == MapProvider.AMAP &&
+            prepared.dpi != null && mapDisplay.dpi != null && prepared.dpi != mapDisplay.dpi) {
             presentation = null
             carMode = retainedId > 0 && provider?.usesCarInterface == true
             displayAlwaysUnlocked = false
         }
-        mapDisplay = ProjectionDisplay(ticket, retainedId)
+        mapDisplay = prepared
         retainedForCardRebind = mapDisplay.takeIf { retainedId > 0 && provider == MapProvider.AMAP }
         activeProvider = provider.takeIf { displayId > 0 }
         cardTrace.reset(trace)
@@ -318,61 +356,109 @@ object MapPreview {
         HyperCarRepo.log("CARUI-PREVIEW: 重连复用检查 $result presentation=$presentation")
     }
 
-    fun attach(texture: SurfaceTexture, w: Int, h: Int) {
-        val card = CardTarget(texture)
-        instrumentMap.cardVisibilityChanged {
-            visibleTarget = card
-            true
+    private fun releaseCardBridgeAndSurface(
+        bridge: CodecSurfaceBridge?,
+        displaySurface: Surface?,
+        surface: Surface?,
+    ) {
+        if (bridge != null) {
+            runCatching { bridge.close() }
+            runCatching { displaySurface?.release() }
+        } else {
+            runCatching { surface?.release() }
         }
+    }
+
+    fun attach(texture: SurfaceTexture, w: Int, h: Int, resize: Boolean = false) {
+        val card = cards.show(texture, w, h, resize) ?: return
         scope.launch {
             lock.withLock {
-                if (visibleTarget !== card) return@withLock
-                val previous = cardSurface
+                val sameTexture = target?.texture === texture
+                if (!cards.install(card)) return@withLock
+                if (!fullscreen) attachedOutput = null
+                val previousBridge = cardBridge
+                val previousDisplaySurface = cardDisplaySurface
+                val previousSurface = cardSurface
                 clearCardRetry()
                 clearCardInput()
-                target = card
-                width = w
-                height = h
-                texture.setDefaultBufferSize(w, h)
-                cardSurface = Surface(texture)
-                if (!fullscreen && !stopped) {
-                    routeCard(cardSurface!!, deferLayout = MapController.mapPausedForLock)
+                // A real in-place TextureView resize must disconnect its old EGL producer
+                // before binding again. Distinct textures can hand off without that gap.
+                if (sameTexture) {
+                    cardBridge = null
+                    cardDisplaySurface = null
+                    cardSurface = null
+                    releaseCardBridgeAndSurface(previousBridge, previousDisplaySurface, previousSurface)
                 }
-                previous?.release()
+                texture.setDefaultBufferSize(w, h)
+                val outSurface = Surface(texture)
+                val nextBridge = runCatching {
+                    CodecSurfaceBridge(
+                        output = outSurface,
+                        sw = w,
+                        sh = h,
+                        tw = w,
+                        th = h,
+                        projectionFps = 60,
+                        projectionFailure = { error ->
+                            HyperCarRepo.log("CARUI-PREVIEW: 卡片 GPU 转发异常 ${error.message}")
+                        },
+                    )
+                }.getOrNull()
+                if (nextBridge != null) {
+                    cardBridge = nextBridge
+                    cardDisplaySurface = outSurface
+                    cardSurface = nextBridge.input
+                } else {
+                    cardBridge = null
+                    cardDisplaySurface = null
+                    cardSurface = outSurface
+                }
+                try {
+                    if (!fullscreen && !stopped) {
+                        routeCard(cardSurface!!, deferLayout = MapController.mapPausedForLock)
+                    }
+                } finally {
+                    if (!sameTexture) releaseCardBridgeAndSurface(previousBridge, previousDisplaySurface, previousSurface)
+                }
             }
         }
     }
 
     fun detach(texture: SurfaceTexture) {
-        instrumentMap.cardVisibilityChanged {
-            if (visibleTarget?.texture !== texture) false
-            else {
-                visibleTarget = null
-                true
-            }
-        }
+        cards.hide(texture)
         scope.launch {
             lock.withLock {
-                if (target?.texture === texture) {
+                if (cards.retire(texture)) {
                     clearCardRetry()
                     clearCardInput()
                     if (!fullscreen && displayId > 0) {
                         // Keep the task/navigation alive while the applications page hides the card.
                         SpikeShell.updateDisplaySurface(displayId, null, 0, 0, 0)
                     }
-                    target = null
-                    cardSurface?.release()
+                    val oldBridge = cardBridge
+                    val oldDisplaySurface = cardDisplaySurface
+                    val oldSurface = cardSurface
+                    cardBridge = null
+                    cardDisplaySurface = null
                     cardSurface = null
+                    releaseCardBridgeAndSurface(oldBridge, oldDisplaySurface, oldSurface)
                 }
                 texture.release()
             }
         }
     }
 
-    internal suspend fun showFullscreen(surface: Surface, w: Int, h: Int, canStart: (() -> Boolean)? = null): Int = lock.withLock {
+    internal suspend fun showFullscreen(
+        surface: Surface,
+        w: Int,
+        h: Int,
+        canStart: (() -> Boolean)? = null,
+        gpuBridge: CodecSurfaceBridge? = null,
+    ): Int = lock.withLock {
         checkMap(!stopped) { CarUiText(R.string.car_map_session_stopped) }
         checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }
         fullscreen = true
+        fullscreenGpuBridge = gpuBridge
         route(surface, w, h, MapPresentation.FULLSCREEN, canStart = canStart)
     }
 
@@ -409,6 +495,7 @@ object MapPreview {
         clearMapOutputs()
         stopped = false
         fullscreen = false
+        fullscreenGpuBridge = null
         val output = cardSurface?.takeIf { visibleTarget?.let { card -> card === target } == true && it.isValid }
         if (output != null) {
             routeCard(output, deferLayout = MapController.mapPausedForLock)
@@ -518,7 +605,7 @@ object MapPreview {
                 checkMap(SpikeShell.isConnected(), result) { CarUiText(R.string.car_map_shizuku_failed) }
             }
             requestedAt = SystemClock.uptimeMillis()
-            route(surface, width, height, MapPresentation.CARD, canStart = ::current,
+            route(surface, card.width, card.height, MapPresentation.CARD, canStart = ::current,
                 recoveringProvider = MapProvider.AMAP, resumeRetainedCard = true)
             val output = currentProjectionOutput()
             scope.launch {
@@ -569,7 +656,7 @@ object MapPreview {
                     displayId = -1
                     presentation = null
                     return@withLock runCatching {
-                        route(output, width, height, MapPresentation.CARD, canStart = ::canRun, recoveringProvider = provider)
+                        route(output, card.width, card.height, MapPresentation.CARD, canStart = ::canRun, recoveringProvider = provider)
                     }.onFailure { if (it is CancellationException) throw it }.isSuccess
                 }
                 if (!attached.startsWith("OK")) return@withLock false
@@ -634,11 +721,18 @@ object MapPreview {
             if (current()) recordDeferredCardOutput(beganAt, probe)
             return current()
         }
-        return runCatching { route(output, width, height, MapPresentation.CARD, canStart = ::current) }.onFailure {
+        val retained = mapDisplay.takeIf {
+            it.id > 0 && carMode && activeProvider == MapProvider.AMAP && presentation == MapPresentation.CARD
+        }
+        return runCatching { route(output, card.width, card.height, MapPresentation.CARD, canStart = ::current) }.onFailure {
             if (it is CancellationException) throw it
             if (!current()) return@onFailure
             if (MapController.mapPausedForLock) HyperCarRepo.log("CARUI-PREVIEW: 解锁后切换地图卡片失败 ${it.message}")
-            else failed(it)
+            else if (retained === mapDisplay) {
+                // A failed card resize must not release the virtual display hosting a live navigation task.
+                offerRetainedCardRetry(card, SystemClock.uptimeMillis())
+                HyperCarRepo.log("CARUI-PREVIEW: 卡片重绑失败，保留高德任务 display=$displayId ${it.message}")
+            } else failed(it)
         }.isSuccess
     }
 
@@ -658,9 +752,15 @@ object MapPreview {
             MapDiagnostics.stop()
             io.github.hypercar.navigation.AmapLinkProbe.stop()
             // The TextureView owns its SurfaceTexture until its destruction callback.
-            cardSurface?.release()
+            val oldBridge = cardBridge
+            val oldDisplaySurface = cardDisplaySurface
+            val oldSurface = cardSurface
+            cardBridge = null
+            cardDisplaySurface = null
             cardSurface = null
-            target = null
+            fullscreenGpuBridge = null
+            releaseCardBridgeAndSurface(oldBridge, oldDisplaySurface, oldSurface)
+            target?.let { cards.retire(it.texture) }
         }
     }
 
@@ -668,25 +768,27 @@ object MapPreview {
         mapDisplay.idleAtDisconnect(ticket, routeInProgress)
 
     /** Called after the home display is released, under the same projection lifecycle lock. */
-    internal suspend fun parkAfterProjection(idleDisplay: ProjectionDisplay, currentRetirement: () -> Boolean) = lock.withLock {
-        parkedMapCheck?.cancel()
+    internal suspend fun parkAfterProjection(idleDisplay: ProjectionDisplay, binder: IBinder,
+                                             currentRetirement: () -> Boolean) = lock.withLock {
         val provider = activeProvider?.takeIf { it == MapProvider.AMAP } ?: return@withLock
-        val parkedDisplay = mapDisplay
-        val retention = parkedDisplay.parkedNavigation(idleDisplay) ?: return@withLock
-        val binder = SpikeShell.userServiceBinder ?: return@withLock
-        val parkedId = parkedDisplay.id
+        val retention = mapDisplay.parkedNavigation(idleDisplay) ?: return@withLock
+        fun current() = retention.isCurrent(mapDisplay, stopped, currentRetirement()) &&
+            SpikeShell.userServiceBinder == binder
+        if (!current()) return@withLock
+        parkedMapCheck?.cancel()
+        val parkedId = idleDisplay.id
         retention.observe(MusicNotificationListener.hasNavigationNotification(provider))
         parkedMapCheck = scope.launch {
             while (true) {
                 delay(10_000)
                 val done = lock.withLock {
-                    if (!currentRetirement() || !stopped || mapDisplay !== parkedDisplay ||
-                        SpikeShell.userServiceBinder != binder) return@withLock true
+                    if (!current()) return@withLock true
                     val notification = MusicNotificationListener.hasNavigationNotification(provider)
                     retention.observe(notification)
-                    if (!retention.idleConfirmed) return@withLock true
+                    // Notification lookup crosses a process boundary and may outlive this retirement.
+                    if (!retention.idleConfirmed || !current()) return@withLock true
                     if (HyperCarRepo.hasCurrentSession || !retention.canRelease(notification)) return@withLock false
-                    if (!SpikeShell.releaseDisplay(parkedId).startsWith("OK")) return@withLock false
+                    if (!SpikeShell.releaseDisplay(parkedId, binder).startsWith("OK")) return@withLock false
                     displayId = -1
                     releaseMapTask(terminateProvider = false)
                     HyperCarRepo.log("CARUI-PREVIEW: 空闲地图虚拟屏已释放 display=$parkedId")
@@ -697,7 +799,10 @@ object MapPreview {
         }
     }
 
-    internal class ParkedNavigation {
+    internal class ParkedNavigation(private val owner: ProjectionDisplay) {
+        fun isCurrent(display: ProjectionDisplay, stopped: Boolean, retired: Boolean) =
+            owner === display && stopped && retired
+
         var idleConfirmed = true
             private set
 
@@ -723,7 +828,8 @@ object MapPreview {
         val beganAt = SystemClock.uptimeMillis()
         val context = appContext ?: throw CarUiTextError(CarUiText(R.string.car_map_uninitialized), null)
         val provider = MapApps.selected(context) ?: throw CarUiTextError(CarUiText(R.string.car_map_install), context)
-        val mapDpi = provider.projectionDensityDpi(CarUiCaster.DPI)
+        val canvas = CarUiCaster.plan
+        val mapDpi = provider.projectionDensityDpi(canvas.densityDpi, canvas.height, mapDisplay.dpi)
         checkMap(recoveringProvider == null || recoveringProvider == provider && activeProvider == provider) { CarUiText(R.string.car_map_source_changed) }
         if (activeProvider != null && activeProvider != provider) releaseMapTask()
         activeProvider = provider
@@ -739,7 +845,7 @@ object MapPreview {
                 cardFirstFrame = probe, surfaceRebind = surfaceRebind)
             publishCardFrame(probe, reused)
         }
-        HyperCarRepo.log("MAP-SCENE: request provider=${provider.id} display=$displayId from=$presentation to=$nextPresentation size=${w}x$h dpi=$mapDpi carMode=$carMode fullscreen=$fullscreen")
+        HyperCarRepo.log("MAP-SCENE: request provider=${provider.id} display=$displayId from=$presentation to=$nextPresentation size=${w}x$h dpi=$mapDpi canvas=${canvas.width}x${canvas.height} carMode=$carMode fullscreen=$fullscreen")
         checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }
         if (displayId > 0) {
             val update = SpikeShell.updateDisplaySurface(displayId, output, w, h, mapDpi)
@@ -782,8 +888,9 @@ object MapPreview {
         }
         checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }
         // Auto-cruise belongs to the map app's own projection settings.
-        val result = SpikeShell.createDisplay(output, w, h, mapDpi, 0, displayName(provider))
-        displayId = Regex("id=(\\d+)").find(result)?.groupValues?.get(1)?.toIntOrNull() ?: -1
+        val newDpi = provider.projectionDensityDpi(canvas.densityDpi, canvas.height)
+        val result = SpikeShell.createDisplay(output, w, h, newDpi, 0, displayName(provider))
+        mapDisplay = ProjectionDisplay.fromShell(mapDisplay.ticket, result, createdDpi = newDpi)
         checkMap(displayId > 0, result) { CarUiText(R.string.car_map_create_failed) }
         displayAlwaysUnlocked = SpikeShell.usedAlwaysUnlockedDisplayFlag(result)
         val id = displayId
@@ -835,7 +942,7 @@ object MapPreview {
         }
         bindMapOutputs(nextPresentation, w, h)
         publishOutput(reused = false)
-        HyperCarRepo.log("CARUI-PREVIEW: ${context.getString(provider.labelRes)}初次启动 display=$displayId carMode=$carMode ${w}x$h dpi=$mapDpi presentation=$presentation")
+        HyperCarRepo.log("CARUI-PREVIEW: ${context.getString(provider.labelRes)}初次启动 display=$displayId carMode=$carMode ${w}x$h dpi=$newDpi presentation=$presentation")
         if (provider.usesCarInterface) HyperCarRepo.log("CARUI-PREVIEW: 自动巡航跟随${context.getString(provider.labelRes)}原生设置")
         if (!resumeRetainedCard) _status.value = null
         return displayId
@@ -873,12 +980,16 @@ object MapPreview {
     }
 }
 
+private class MapTextureView(context: android.content.Context) : TextureView(context) {
+    lateinit var cancelTouches: () -> Unit
+}
+
 @Composable
 fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean = true) {
     val description = carString(R.string.car_map_fullscreen)
     AndroidView(modifier = modifier, factory = { context ->
         MapPreview.init(context)
-        TextureView(context).apply {
+        MapTextureView(context).apply {
             isOpaque = false
             val config = ViewConfiguration.get(context)
             val tap = MapCardTap(config.scaledTouchSlop, ViewConfiguration.getLongPressTimeout())
@@ -898,7 +1009,7 @@ fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean = true) {
             }
             setOnClickListener {
                 val click = confirmedClick
-                if (!CarReceiverUi.state.value.limits.blockMapApp) {
+                if (isEnabled && !CarReceiverUi.state.value.limits.blockMapApp) {
                     if (click == null) MapController.requestEnter()
                     else if (MapPreview.acceptsCardGesture(click)) MapController.requestEnter(click.page)
                 }
@@ -906,10 +1017,18 @@ fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean = true) {
             val confirmTap = Runnable {
                 val pending = pendingGesture
                 clearPending()
-                if (pending != null && surfaceTexture === pending.binding.source && MapPreview.acceptsCardGesture(pending)) {
+                if (isEnabled && pending != null && surfaceTexture === pending.binding.source && MapPreview.acceptsCardGesture(pending)) {
                     confirmedClick = pending
                     try { performClick() } finally { confirmedClick = null }
                 }
+            }
+            cancelTouches = {
+                removeCallbacks(confirmTap)
+                clearPending()
+                firstDown?.recycle()
+                firstDown = null
+                gesture?.retire()
+                gesture = null
             }
             setOnTouchListener { view, event ->
                 val action = event.actionMasked
@@ -918,7 +1037,13 @@ fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean = true) {
                         removeCallbacks(confirmTap)
                         clearPending()
                     }
-                    gesture = surfaceTexture?.let(MapPreview::acquireCardTouch)
+                    gesture = surfaceTexture?.let { MapPreview.acquireCardTouch(it, width, height) }
+                    // A clickable TextureView would otherwise turn an unbound DOWN into
+                    // a default performClick() and open fullscreen after the resize.
+                    if (gesture == null) {
+                        cancelTouches()
+                        return@setOnTouchListener true
+                    }
                     tap.down(event.x, event.y)
                     firstDown?.recycle()
                     firstDown = MotionEvent.obtainNoHistory(event)
@@ -943,7 +1068,7 @@ fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean = true) {
                         confirmTap.run()
                     }
                 }
-                val currentGesture = gesture ?: return@setOnTouchListener false
+                val currentGesture = gesture ?: return@setOnTouchListener true
                 if (action == MotionEvent.ACTION_DOWN) view.parent?.requestDisallowInterceptTouchEvent(true)
                 tap.observe(event.x, event.y, event.pointerCount)
                 if (action == MotionEvent.ACTION_UP && !doubleTap && MapPreview.acceptsCardGesture(currentGesture) &&
@@ -974,14 +1099,10 @@ fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean = true) {
                     MapPreview.attach(texture, width, height)
                 }
                 override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {
-                    MapPreview.attach(texture, width, height)
+                    MapPreview.attach(texture, width, height, resize = true)
                 }
                 override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
-                    removeCallbacks(confirmTap)
-                    clearPending()
-                    firstDown?.recycle()
-                    firstDown = null
-                    gesture = null
+                    cancelTouches()
                     MapPreview.detach(texture)
                     return false
                 }
@@ -989,6 +1110,8 @@ fun MapPreviewView(modifier: Modifier = Modifier, interactive: Boolean = true) {
             }
         }
     }, update = {
+        // A cancelled drag can leave the same texture in place. Never replay its pending tap.
+        if (it.isEnabled && !interactive) it.cancelTouches()
         it.isEnabled = interactive
         it.contentDescription = description
     })

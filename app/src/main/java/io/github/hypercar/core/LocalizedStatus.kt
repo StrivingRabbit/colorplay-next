@@ -104,6 +104,8 @@ private fun String.exactStatus(strings: StatusStrings): String? {
         "解析本机蓝牙身份" -> R.string.status_identity
         "等待车机蓝牙 iAP2 协商" -> R.string.status_bt_wait
         "等待车机开启 CarPlay" -> R.string.status_wait_car
+        io.github.hypercar.session.KnownWifiWaitCopy.BMW_NEW_DEVICE -> R.string.status_bmw_new_device
+        "车机身份校验失败" -> R.string.phone_pairing_proof_failed
         "等车机 CarPlay（保持 iAP2，不拆链）" -> R.string.status_hold
         "静默加入车机热点" -> R.string.status_join
         "查找车机 AirPlay 服务" -> R.string.status_lookup
@@ -111,6 +113,8 @@ private fun String.exactStatus(strings: StatusStrings): String? {
         "Rust 核心层协商 AirPlay 会话" -> R.string.status_airplay
         "等待车机更新 Wi-Fi 凭据" -> R.string.status_wifi_credentials
         "连接车机局域网，首次请确认系统提示" -> R.string.status_lan
+        "未收到车机邀请，请核对高级设置中的手动蓝牙 MAC 与本机地址是否一致" -> R.string.status_bt_manual_unverified
+        "手动蓝牙 MAC 与本机地址不一致，请在高级设置核对后重连" -> R.string.status_bt_manual_mismatch
         "未收到车机邀请，请在高级设置填写本机蓝牙 MAC 后重连" -> R.string.status_no_invite
         "蓝牙已交棒，等待车机 Wi-Fi 邀请" -> R.string.status_handoff
         "车机已回连，等待 CarPlay 邀请" -> R.string.status_reconnected
@@ -197,6 +201,8 @@ private fun String.exactStatus(strings: StatusStrings): String? {
         CarWifiFailure.NOT_WIFI.message -> R.string.status_car_hotspot_not_wifi
         CarWifiFailure.AP_MISMATCH.message -> R.string.status_car_hotspot_ap_mismatch
         CarWifiFailure.UNVERIFIED_NETWORK.message -> R.string.status_car_hotspot_unverified
+        CarWifiFailure.SSID_HIDDEN.message -> R.string.status_car_hotspot_ssid_hidden
+        CarWifiFailure.LOCATION_DISABLED.message -> R.string.status_car_hotspot_location_disabled
         CarWifiFailure.NO_USABLE_ADDRESS.message -> R.string.status_car_hotspot_no_usable_address
         CarWifiFailure.NO_INVITATION_ROUTE.message -> R.string.status_car_hotspot_no_invitation_route
         CarWifiFailure.ACCESS_POINT_NOT_FOUND.message -> R.string.status_car_hotspot_not_found

@@ -36,6 +36,7 @@ internal object CarWithInstrumentMap {
     @Volatile private var published: Binding? = null
     @Volatile private var nextProbe = 0L
     private var nextMapDiagnostic = 0L
+    private var missingSince: Long? = null
 
     init { clock.scheduleWithFixedDelay({ runCatching { probe() } }, 0, 100, TimeUnit.MILLISECONDS) }
 
@@ -58,6 +59,12 @@ internal object CarWithInstrumentMap {
         if (HyperCarRepo.carWithInstrumentMapAllowed) active = true
     }
 
+    fun serviceReady(access: Any) {
+        synchronized(lifecycle) {
+            if (active && access === HyperCarRepo.instrumentMapAccess && published == null) nextProbe = 0L
+        }
+    }
+
     fun invalidate() {
         synchronized(lifecycle) {
             active = false
@@ -70,11 +77,12 @@ internal object CarWithInstrumentMap {
             state.clear()
             nextProbe = 0L
             nextMapDiagnostic = 0L
+            missingSince = null
         }
     }
 
     fun isCurrent(binding: Binding): Boolean = active && published === binding &&
-        state.isCurrent(binding.ticket) && SpikeShell.userServiceBinder === binding.ticket.service &&
+        state.isCurrent(binding.ticket) && SpikeShell.mapServiceBinder === binding.ticket.service &&
         binding.ticket.access === HyperCarRepo.instrumentMapAccess
 
     fun verifyWrite(binding: Binding): Boolean = isCurrent(binding) &&
@@ -113,13 +121,13 @@ internal object CarWithInstrumentMap {
         val now = SystemClock.elapsedRealtime()
         if (!active || now < nextProbe || !probes.available()) return
         val access = HyperCarRepo.verifyInstrumentMapAccess()
-        val binder = SpikeShell.userServiceBinder
+        val binder = SpikeShell.mapServiceBinder
         if (access == null || binder == null) {
             if (access != null && binder == null) HyperCarRepo.restoreMapService(access)
             synchronized(lifecycle) {
                 if (revision != revisions.get() || !active) return
                 // A slower check may have been superseded by a successful reauthorization.
-                if (HyperCarRepo.instrumentMapAccess != null && SpikeShell.userServiceBinder != null) return
+                if (HyperCarRepo.instrumentMapAccess != null && SpikeShell.mapServiceBinder != null) return
                 invalidate()
                 // Keep observing the pinned source through temporary grant or UserService loss.
                 // The next probe must obtain a fresh live grant before any Binder work.
@@ -128,6 +136,7 @@ internal object CarWithInstrumentMap {
             }
             return
         }
+        HyperCarRepo.mapShellReady(access)
         val request = synchronized(lifecycle) {
             if (revision != revisions.get() || !active || !probes.start(revision + 1)) return
             nextProbe = now + 1000L
@@ -139,6 +148,10 @@ internal object CarWithInstrumentMap {
             synchronized(lifecycle) {
                 probes.retire(request)
                 if (revisions.compareAndSet(request, request + 1)) {
+                    if (owner == CarWithSourceProvider.Xiaomi.packageName && now >= nextMapDiagnostic) {
+                        HyperCarRepo.log("CARWITH-MAP: CarWith waiting reason=observer_timeout")
+                        nextMapDiagnostic = now + 30_000
+                    }
                     published = null
                     foreground.observe(null, null)
                     state.clear()
@@ -157,26 +170,34 @@ internal object CarWithInstrumentMap {
                 val source = observation.source
                 if (revisions.get() != request || HyperCarRepo.verifyInstrumentMapAccess() !== access) return@execute
                 synchronized(lifecycle) {
-                    if (revisions.get() != request || !active || SpikeShell.userServiceBinder !== binder ||
+                    if (revisions.get() != request || !active || SpikeShell.mapServiceBinder !== binder ||
                         HyperCarRepo.instrumentMapAccess !== access) return@synchronized
                     // Complete the request so its timeout does not retire a successful observation.
                     revisions.incrementAndGet()
                     foreground.observe(observation.focused, observation.parentId)
                     foregroundAccess = access
                     if (source == null) {
-                        if (owner != CarWithSourceProvider.Xiaomi.packageName && now >= nextMapDiagnostic) {
-                            val reason = fields?.takeIf { it.size == 2 && it[0] == "away" }?.get(1) ?: "observation_failed"
-                            HyperCarRepo.log("CARWITH-MAP: $label waiting reason=$reason")
+                        if (missingSince == null) missingSince = now
+                        if (now >= nextMapDiagnostic || published != null) {
+                            val reason = when {
+                                fields?.size == 2 && fields[0] == "away" -> fields[1]
+                                observation.focused == true -> "parent_focused_without_map"
+                                fields == null -> "observation_failed"
+                                else -> "no_verified_map"
+                            }
+                            HyperCarRepo.log("CARWITH-MAP: $label waiting reason=$reason previousDisplay=${published?.ticket?.source?.id} focused=${observation.focused}")
                             nextMapDiagnostic = now + 30_000
                         }
                         if (published != null) HyperCarRepo.log("CARWITH-MAP: native map display no longer available")
                         published = null
                         state.clear()
                     } else {
+                        val waitMs = missingSince?.let { now - it } ?: 0L
+                        missingSince = null
                         val ticket = state.update(source, binder, access)
                         if (published?.ticket !== ticket) {
                             published = Binding(ticket)
-                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} provider=$label size=${source.width}x${source.height} windowBound=${source.windowToken != null}")
+                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} provider=$label size=${source.width}x${source.height} windowBound=${source.windowToken != null} focused=${observation.focused} waitMs=$waitMs")
                         }
                     }
                 }

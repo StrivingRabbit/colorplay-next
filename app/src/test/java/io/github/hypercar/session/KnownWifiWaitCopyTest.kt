@@ -8,6 +8,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class KnownWifiWaitCopyTest {
+    @Test fun firstPairHintOnlyReplacesGenericWaitAndClearsWhenProgressResumes() {
+        val waiting = "等待车机开启 CarPlay"
+        val hint = KnownWifiWaitCopy.bmwPairingStep(waiting, true)
+        assertTrue(hint.contains("连接新设备"))
+        assertEquals(waiting, KnownWifiWaitCopy.bmwPairingStep(hint, false))
+        for (step in listOf(KnownWifiWaitCopy.HERO, KnownWifiWaitCopy.ENDPOINT_STEP, "正在认证"))
+            assertEquals(step, KnownWifiWaitCopy.bmwPairingStep(step, true))
+    }
+
+    @Test fun manualMacUnknownIsNotAMismatchAndMatchesClearTheHint() {
+        val manual = io.github.hypercar.settings.PhoneMacSource.EXPLICIT
+        val unknown = requireNotNull(KnownWifiWaitCopy.identityHint(manual, "unavailable"))
+        val mismatch = requireNotNull(KnownWifiWaitCopy.identityHint(manual, "mismatch"))
+        assertFalse(unknown.contains("不一致"))
+        assertTrue(mismatch.contains("不一致"))
+        assertTrue(KnownWifiWaitCopy.isIdentityHint(unknown))
+        assertNull(KnownWifiWaitCopy.identityHint(manual, "match"))
+        assertNull(KnownWifiWaitCopy.identityHint(io.github.hypercar.settings.PhoneMacSource.HISTORY, "unavailable"))
+    }
+
     @Test fun id6AclAloneDoesNotClaimCarPlayReconnection() {
         val waiting = "车机已回连，等待 CarPlay 邀请"
         val id6 = HeadUnitProfiles.BMW_ID6.id

@@ -40,7 +40,7 @@ class CarBluetoothReceiver : BroadcastReceiver() {
         }
         val app = context.applicationContext
         // 每次都读开关：进程可能刚被广播冷启动，无内存缓存可依赖
-        val shouldForward = SettingsStore.autoConnect || HyperCarRepo.hasCurrentSession
+        val shouldForward = HyperCarRepo.hasCurrentSession || (SettingsStore.autoConnect && !SettingsStore.standbyPaused)
 
         val device = deviceOf(intent)
         if (device == null) {
@@ -104,6 +104,7 @@ class CarBluetoothReceiver : BroadcastReceiver() {
         CarTargetPolicy.acceptsAcl(
             SettingsStore.targetCarMac, address, name,
             knownCar = SettingsStore.isCarPaired(address),
+            deviceClass = runCatching { device.bluetoothClass?.deviceClass }.getOrNull(),
             hasIap2 = runCatching {
                 device.bondState == BluetoothDevice.BOND_BONDED &&
                     device.uuids?.any { it.uuid == io.github.hypercar.iap2.Iap2Bluetooth.ACCESSORY_IAP2_UUID } == true

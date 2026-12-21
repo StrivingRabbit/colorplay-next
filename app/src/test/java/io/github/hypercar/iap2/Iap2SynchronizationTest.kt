@@ -20,6 +20,33 @@ class Iap2SynchronizationTest {
 
     private fun sequence(frame: ByteArray): Int = frame[5].toInt() and 255
 
+    @Test fun aa01PreservesEveryBlockAcrossReadBoundaries() {
+        val valid = mfi3SignedDataFixture()
+        val repeated = valid.copyOf().apply { copyInto(this, 256, 384, 512) }
+        for (cert in listOf(valid, repeated)) {
+            val csm = Iap2Csm.encode(0xaa01, Iap2Csm.param(0, cert))
+            assertEquals(617, csm.size)
+            for (chunkSize in listOf(1, 127, 128, 129, 256, 627)) {
+                val engine = Iap2LinkEngine()
+                val proposal = offer(Iap2LinkEngine.SessionDescriptor(1, 0, 2)).copy(maxLength = 2048)
+                val ack = sequence(establishPassiveLink(engine, proposal))
+                val packet = frame(0x40, 41, ack, csm, 1)
+                for (i in packet.indices step chunkSize) {
+                    val read = packet.copyOfRange(i, minOf(i + chunkSize, packet.size))
+                    engine.feed(read, 10)
+                    read.fill(0)
+                }
+                val control = (engine.pollEvent() as Iap2LinkEngine.Event.Control).bytes
+                assertArrayEquals(csm, control)
+                val parser = Iap2Csm.Parser()
+                val reply = (parser.offer(control.copyOfRange(0, 266)) +
+                    parser.offer(control.copyOfRange(266, control.size))).single()
+                assertEquals(0xaa01, reply.messageId)
+                assertArrayEquals(cert, Iap2Csm.nonEmptyParameter(reply.body, 0)!!.value)
+            }
+        }
+    }
+
     @Test fun lincolnBootstrapRepliesCarryTheAckAndKeepTheSameSyn() {
         val engine = Iap2LinkEngine(lincolnBootstrapAckDelay = true)
         val proposal = offer(Iap2LinkEngine.SessionDescriptor(1, 0, 2))
@@ -198,6 +225,21 @@ class Iap2SynchronizationTest {
             classicEcho.copyOfRange(9, classicEcho.lastIndex),
         )!!
         assertEquals(proposal.sessions, classicReply.sessions)
+    }
+
+    @Test fun wifiNegotiatesArtworkOnlyWhenItsDescriptorFitsInTheSyncReply() {
+        val control = Iap2LinkEngine.SessionDescriptor(1, 0, 2)
+        for (version in 1..2) for (limit in 24..26) {
+            val file = Iap2LinkEngine.SessionDescriptor(37, 1, version)
+            val peer = offer(control, file).copy(maxLength = limit)
+            val engine = Iap2LinkEngine(reliableTransport = true)
+            val echo = establishPassiveLink(engine, peer)
+            assertTrue("limit=$limit actual=${echo.size}", echo.size <= limit)
+            val reply = Iap2LinkEngine.SynchronizationPayload.decode(echo.copyOfRange(9, echo.lastIndex))!!
+            assertEquals(if (limit == 26) peer.sessions else listOf(control), reply.sessions)
+            assertEquals(if (limit == 26) version else null, engine.fileTransferVersion)
+            assertEquals(limit == 26, engine.sendFileTransfer(byteArrayOf(0x80.toByte(), 2), 3))
+        }
     }
 
     @Test fun wifiEchoOnlyAddsEaWhenTheFullFrameFitsThePeerLimit() {

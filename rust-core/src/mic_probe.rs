@@ -12,7 +12,22 @@ impl ProbeControl {
     #[cfg(test)] pub(crate) fn arm_test(&self){self.armed.store(1,Ordering::Release);}
     pub fn generation(&self)->u64 {*self.tx.borrow()}
     pub(crate) fn subscribe(&self) -> watch::Receiver<u64> { self.tx.subscribe() }
-    pub fn request(&self,active:bool){
+    pub fn request(&self, active: bool) { self.set_request(active, None); }
+
+    pub fn is_self_asr(&self, owner: u64) -> bool { self.self_asr && self.owner == owner }
+
+    pub fn start_asr(&self, token: u64) {
+        if self.self_asr && token != 0 { self.set_request(true, Some(token)); }
+    }
+
+    fn capture_token(&self, generation: u64) -> Option<u64> {
+        // Read token under the generation guard so the next request cannot replace it.
+        let current = self.tx.borrow();
+        (*current == generation && generation & 1 != 0 && self.self_asr)
+            .then(|| self.asr_token.load(Ordering::Acquire)).filter(|&id| id != 0)
+    }
+
+    fn set_request(&self, active: bool, token: Option<u64>) {
         let mut unavailable = false;
         let mut report = None;
         self.tx.send_if_modified(|v| {
@@ -20,11 +35,19 @@ impl ProbeControl {
                 unavailable = true;
                 return false;
             }
-            if (*v&1!=0)==active {return false;}
+            if let Some(id) = token {
+                if *v & 1 != 0 && self.asr_token.load(Ordering::Acquire) == id { return false; }
+                self.asr_token.store(id, Ordering::Release);
+            } else if (*v&1!=0)==active {return false;}
             *v=((*v>>1).wrapping_add(1)<<1)|u64::from(active);
             if let Some(sink)=self.carwith.as_ref(){report = sink.transition(*v);}true
         });
-        if unavailable { crate::emit_log("MIC-PROBE: unavailable/not ready; no assistant or phone microphone started"); }
+        if unavailable {
+            crate::emit_log("MIC-PROBE: unavailable/not ready; no car microphone started");
+            if let Some(id) = token {
+                crate::emit_microphone_pcm(self.owner, id, &[], 0, true);
+            }
+        }
         if let Some(line) = report { crate::emit_log(&line); }
     }
     pub fn cancel_asr(&self,id:u64) {
@@ -33,7 +56,14 @@ impl ProbeControl {
             *v=v.wrapping_add(1);true
         });
     }
-    pub fn toggle(&self){self.request(self.generation()&1==0);}
+    pub fn toggle(&self) {
+        if self.self_asr {
+            // Route the physical button through the same request owner as the screen button.
+            crate::emit_microphone_pcm(self.owner, 0, &[], 0, false);
+        } else {
+            self.request(self.generation() & 1 == 0);
+        }
+    }
     pub(crate) fn finish(&self,generation:u64){
         let mut report = None;
         self.tx.send_if_modified(|v| {if *v!=generation{return false;}*v=v.wrapping_add(1);if let Some(sink)=self.carwith.as_ref(){report = sink.transition(*v);}true});
@@ -64,11 +94,25 @@ impl ProbeControl {
         id
     }
 }
-struct AsrLease(Option<(Arc<ProbeControl>,u64,u32)>);
-impl Drop for AsrLease {fn drop(&mut self){if let Some((control,id,rate))=&self.0 {
-    let _=control.asr_token.compare_exchange(*id,0,Ordering::AcqRel,Ordering::Acquire);
-    crate::emit_microphone_pcm(control.owner,*id,&[],*rate,true);
-}}}
+struct AsrLease {
+    generation: u64,
+    inner: Option<(Arc<ProbeControl>, u64, u32)>,
+    delivered_pcm: bool,
+    session_stopped: bool,
+}
+impl Drop for AsrLease {
+    fn drop(&mut self) {
+        if let Some((control, id, rate)) = &self.inner {
+            if self.session_stopped || control.capture_token(self.generation) != Some(*id) { return; }
+            if self.delivered_pcm {
+                crate::emit_microphone_pcm(control.owner, *id, &[], *rate, true);
+            } else {
+                crate::emit_log("MIC-PROBE: self_asr received 0 car mic packets; falling back to phone mic");
+                crate::emit_microphone_pcm(control.owner, *id, &[], 0, true);
+            }
+        }
+    }
+}
 pub(crate) struct Armed(Arc<ProbeControl>, u64);
 impl Armed {
     pub(crate) fn current(&self) -> bool { self.0.armed.load(Ordering::Acquire) == self.1 }
@@ -158,10 +202,7 @@ fn setup_summary(root:&Value,id:i64)->String {
 fn accepted_stream(root:&Value,id:i64,input:InputStream)->Result<&Value,String> {
     if !matches!(root,Value::Dict(_)){return Err("SETUP root is not a dictionary".into());}
     if root.get("status").is_some_and(|s|s.as_int()!=Some(0)){return Err("SETUP root business rejection/invalid status".into());}
-    let streams=root.get("streams").and_then(Value::as_array).ok_or("SETUP streams absent/not array")?;
-    let mut matches=streams.iter().filter(|s|s.get("type").and_then(Value::as_int)==Some(input.kind()));
-    let stream=matches.next().ok_or_else(|| format!("SETUP omitted type{} stream", input.kind()))?;
-    if matches.next().is_some(){return Err("SETUP contains duplicate input streams".into());}
+    let stream=crate::screen_session::setup_stream::select_audio(root,input.kind(),id,false)?;
     if stream.get("status").is_some_and(|s|s.as_int()!=Some(0)){return Err("SETUP stream business rejection/invalid status".into());}
     if stream.get("streamConnectionID").is_some_and(|s|s.as_int()!=Some(id)){return Err("SETUP connection ID mismatch/invalid type".into());}
     if stream.get("input").is_some_and(|v|v.as_bool()!=Some(true)){return Err("SETUP input direction mismatch".into());}
@@ -340,6 +381,13 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
     tokio::pin!(stop);
     let generation_valid = || trigger.generation() == generation && valid();
     if !generation_valid() { return Err("capture superseded before SETUP".into()); }
+    let capture_token = trigger.capture_token(generation);
+    let mut asr_lease = AsrLease {
+        generation,
+        inner: capture_token.map(|token| (trigger.clone(), token, input.format().rate())),
+        delivered_pcm: false,
+        session_stopped: false,
+    };
     let peer=host.trim_matches(['[',']']).split('%').next().unwrap_or("").parse::<std::net::IpAddr>().map(normalized).map_err(|_|"probe requires numeric car IP")?;
     let mut decoder=Decoder::new(input.format()).map_err(|e|e.to_string())?;
     let data=factory.open_udp(host,0).ok_or("network-bound receive socket unavailable")?;
@@ -354,9 +402,6 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
     if let Some(socket) = &ctrl {
         crate::traffic_qos::configure_audio(socket, "speech_input_rtcp", true, control.trace_id(), id);
     }
-    let _asr_lease=AsrLease(if trigger.self_asr {
-        trigger.asr_token.store(id as u64,Ordering::Release);Some((trigger.clone(),id as u64,input.format().rate()))
-    } else {None});
     let uri=crate::rtsp_uri::audio_uri(host,port);
     let started=std::time::Instant::now();
     crate::emit_log(&format!("MIC-PROBE: RTSP#{} SETUP type{} input=true {:?} mono dataPort={data_port} controlPort={control_port:?}",control.trace_id(),input.kind(),input.format()));
@@ -371,7 +416,7 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
         if matches!(input, InputStream::Independent(_)) && !generation_valid() {
             return Err("capture cancelled during SETUP".into());
         }
-        let parsed=bplist::parse(&reply.body);
+        let parsed=bplist::parse_rtsp(&reply.body);
         crate::emit_log(&format!("MIC-PROBE: RTSP#{} CSeq={:?} SETUP response status={} bytes={} {}; RTSP success alone is not input acceptance",
             control.trace_id(),reply.cseq(),reply.status(),reply.body.len(),parsed.as_ref().map(|root|setup_summary(root,id)).unwrap_or_else(|_|"body=empty-or-invalid-bplist".into())));
         if reply.status()!=200{return Err(format!("input SETUP rejected status={}",reply.status()));}
@@ -383,8 +428,8 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                 if stream.get("streamConnectionID").and_then(Value::as_int) != Some(id) {
                     return Err("shared input SETUP did not confirm streamConnectionID".into());
                 }
-                Some(stream.get("dataPort").and_then(Value::as_int).and_then(|value| u16::try_from(value).ok())
-                    .filter(|&port| port != 0).ok_or("shared input SETUP missing peer dataPort")?)
+                Some(stream.get("dataPort").and_then(crate::airplay::valid_port)
+                    .ok_or("shared input SETUP missing peer dataPort")?)
             }
         };
         // A valid late SETUP still occupies main audio until its scoped cleanup ACK.
@@ -403,8 +448,7 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                 }
                 _ => {}
             }
-            let sync = stream.get("controlPort").and_then(Value::as_int)
-                .and_then(|port| u16::try_from(port).ok()).filter(|&p| p != 0);
+            let sync = stream.get("controlPort").and_then(crate::airplay::valid_port);
             if stream.get("spf").is_some_and(|v| v.as_int() != Some(i64::from(input.format().rate()/50))) {
                 crate::emit_log("CARWITH-VR: shared type100 unexpected spf, defer reply");
                 None
@@ -425,13 +469,14 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
         let mut speech_end = (matches!(input, InputStream::Shared(_)) && trigger.carwith.is_some())
             .then(SharedSpeechEnd::default);
         loop {tokio::select!{biased;
-            _=&mut stop=>{crate::emit_log(&format!("MIC-PROBE: final {}",stats.line(decoder.rate())));return Err("session stopped".into());},
+            _=&mut stop=>{asr_lease.session_stopped=true;crate::emit_log(&format!("MIC-PROBE: final {}",stats.line(decoder.rate())));return Err("session stopped".into());},
             _=rx.changed()=>{rx.borrow_and_update();break;},
             _=tick.tick()=>{
                 crate::emit_log(&format!("MIC-PROBE: {}",stats.line(decoder.rate())));
                 if !generation_valid() { return Err("capture ownership changed".into()); }
                 if started.elapsed()>=limit {break;}
-                if stats.authenticated==0&&started.elapsed()>=Duration::from_secs(5){return Err("no authenticated microphone RTP within 5s".into());}
+                let first_packet_timeout = if trigger.self_asr { Duration::from_secs(2) } else { Duration::from_secs(5) };
+                if stats.authenticated==0&&started.elapsed()>=first_packet_timeout{return Err(format!("no authenticated microphone RTP within {}s", first_packet_timeout.as_secs()));}
                 if stats.authenticated>0&&last_packet.elapsed()>=Duration::from_secs(3){return Err("microphone RTP idle 3s".into());}
             },
             scheduled=reply_tick.tick(), if output.is_some()=>{
@@ -459,9 +504,10 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
                     if stats.samples==0 && !pcm.is_empty(){crate::emit_log("MIC-PROBE: first decoded PCM; assistant recognition and audible output remain unconfirmed");}
                     stats.pcm(&pcm);
                     if !generation_valid() {return Err("capture superseded".into());}
-                    if trigger.self_asr {
+                    if let Some(token) = capture_token.filter(|_| !pcm.is_empty()) {
+                        asr_lease.delivered_pcm = true;
                         let bytes:Vec<u8>=pcm.iter().flat_map(|s|s.to_le_bytes()).collect();
-                        crate::emit_microphone_pcm(trigger.owner,id as u64,&bytes,decoder.rate(),false);
+                        crate::emit_microphone_pcm(trigger.owner,token,&bytes,decoder.rate(),false);
                     }
                     if let Some(target)=trigger.carwith.as_ref(){target.push(generation,&pcm,decoder.rate())?;}
                     if speech_end.as_mut().is_some_and(|end| end.observe(&pcm, decoder.rate()))
@@ -477,13 +523,13 @@ pub(crate) async fn sample(&self,input:InputStream,rx:&mut watch::Receiver<u64>,
 }
 
 pub(crate) async fn close(control: &RtspChannel, input: InputStream, id: i64) -> Result<(), String> {
-    if control.is_closed() { return Err("control closed".into()); }
-    let reply = control.request("TEARDOWN", "/", &teardown(input.kind(), id), "application/x-apple-binary-plist", &[], Duration::from_secs(1)).await?;
-    close_ack(&reply, input, id)
+    close_audio(control, input.kind(), id, "speechRecognition").await
 }
 
-fn close_ack(reply: &RtspMessage, input: InputStream, id: i64) -> Result<(), String> {
-    speech_teardown_ack(reply, input.kind(), id)
+pub(crate) async fn close_audio(control: &RtspChannel, kind: i64, id: i64, role: &str) -> Result<(), String> {
+    if control.is_closed() { return Err("control closed".into()); }
+    let reply = control.request("TEARDOWN", "/", &teardown(kind, id), "application/x-apple-binary-plist", &[], Duration::from_secs(1)).await?;
+    audio_teardown_ack(&reply, kind, id, role)
 }
 
 pub(crate) fn speech_teardown_ack(reply: &RtspMessage, kind: i64, id: i64) -> Result<(), String> {
@@ -491,40 +537,47 @@ pub(crate) fn speech_teardown_ack(reply: &RtspMessage, kind: i64, id: i64) -> Re
 }
 
 pub(crate) fn audio_teardown_ack(reply: &RtspMessage, kind: i64, id: i64, role: &str) -> Result<(), String> {
+    validate_audio_teardown(reply, kind, id, role, true)
+}
+
+pub(crate) fn validate_audio_teardown(reply: &RtspMessage, kind: i64, id: i64, role: &str, require_row_id: bool) -> Result<(), String> {
     const AIRPLAY_NOT_FOUND: i64 = -6727; // R14G17 CommonServices kNotFoundErr.
-    if !reply.first_line.starts_with("RTSP/") { return Err("MICROPHONE_TEARDOWN missing RTSP confirmation".into()); }
+    if !reply.first_line.starts_with("RTSP/") { return Err("AUDIO_TEARDOWN missing RTSP confirmation".into()); }
     let validate_scope = |row: &Value| {
         if row.get("dataPort").is_some() || row.get("controlPort").is_some()
             || row.get("type").is_some_and(|value| value.as_int() != Some(kind))
             || row.get("streamConnectionID").is_some_and(|value| value.as_int() != Some(id))
             || row.get("audioType").is_some_and(|value| value.as_str() != Some(role)) {
-            return Err("MICROPHONE_TEARDOWN result does not describe the requested input");
+            return Err("AUDIO_TEARDOWN result does not describe the requested stream");
         }
         Ok(())
     };
-    if let Ok(root) = bplist::parse(&reply.body) {
+    if let Ok(root) = bplist::parse_rtsp(&reply.body) {
         validate_scope(&root)?;
         if root.get("streams").is_some() {
             let [row] = root.get("streams").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) else {
-                return Err("MICROPHONE_TEARDOWN unscoped stream results".into());
+                return Err("AUDIO_TEARDOWN unscoped stream results".into());
             };
             validate_scope(row)?;
-            if row.get("type").and_then(Value::as_int) != Some(kind) ||
-                row.get("streamConnectionID").and_then(Value::as_int) != Some(id) {
-                return Err("MICROPHONE_TEARDOWN stream result does not identify the requested input".into());
-            }
             let status = row.get("status");
+            // Some media receivers omit an ID in a successful type result. An
+            // explicit mismatch was rejected above. Not-found must name our ID.
+            if row.get("type").and_then(Value::as_int) != Some(kind) ||
+                (require_row_id || status.and_then(Value::as_int) == Some(AIRPLAY_NOT_FOUND))
+                    && row.get("streamConnectionID").is_none() {
+                return Err("AUDIO_TEARDOWN stream result does not identify the requested stream".into());
+            }
             if status.and_then(Value::as_int) == Some(AIRPLAY_NOT_FOUND) && matches!(reply.status(), 200 | 404) &&
                 root.get("status").is_none_or(|value| matches!(value.as_int(), Some(0 | AIRPLAY_NOT_FOUND))) {
-                crate::emit_log("MIC-PROBE: shared microphone stream already absent by connection ID");
+                crate::emit_log(&format!("AUDIO_TEARDOWN: type={kind} role={role} stream already absent by connection ID"));
                 return Ok(());
             }
             if status.is_some_and(|value| value.as_int() != Some(0)) {
-                return Err("MICROPHONE_TEARDOWN rejected the requested input stream".into());
+                return Err("AUDIO_TEARDOWN rejected the requested stream".into());
             }
         }
     }
-    crate::resource_trace::validate_ack("MICROPHONE_TEARDOWN", reply)
+    crate::resource_trace::validate_ack("AUDIO_TEARDOWN", reply)
 }
 
 #[cfg(test)]
@@ -588,6 +641,17 @@ mod tests {
             assert!(accepted_stream(&root,42,InputStream::Independent(InputFormat::Opus16)).is_err());
             let summary=setup_summary(&root,42);
             assert!(summary.contains("streams="));assert!(!summary.contains("id=match"));
+        }
+    }
+    #[test] fn audio_setup_multistream_input_checks_direction_on_the_current_id() {
+        for input in [InputStream::Independent(InputFormat::Opus16), InputStream::Shared(InputFormat::Opus16)] {
+            let row = |id, direction| Value::dict(vec![
+                ("type", Value::int(input.kind())), ("streamConnectionID", Value::int(id)),
+                ("input", Value::bool(direction)),
+            ]);
+            let reply = |direction| Value::dict(vec![("streams", Value::array(vec![row(41, true), row(42, direction)]))]);
+            assert_eq!(accepted_stream(&reply(true), 42, input).unwrap().get("streamConnectionID").and_then(Value::as_int), Some(42));
+            assert!(accepted_stream(&reply(false), 42, input).is_err());
         }
     }
     #[test] fn input_reply_checks_business_direction_format_and_id() {
@@ -664,6 +728,25 @@ mod tests {
         assert!(Stats::default().open(107,&extended,&key).is_err());
         let mut padded=fixed;padded[0]|=0x20;
         assert!(Stats::default().open(107,&padded,&key).is_err());
+    }
+    #[test]
+    fn self_asr_cancel_before_setup_and_late_cleanup_are_request_scoped() {
+        let control = ProbeControl::for_self_asr(7);
+        control.arm_test();
+        control.start_asr(41);
+        let first = control.generation();
+        control.cancel_asr(41);
+        assert_eq!(control.generation() & 1, 0);
+        assert_eq!(control.capture_token(first), None);
+        control.start_asr(42);
+        let second = control.generation();
+        control.cancel_asr(41);
+        control.finish(first);
+        assert_eq!(control.capture_token(first), None);
+        assert_eq!(control.capture_token(second), Some(42));
+        control.start_asr(43);
+        assert_eq!(control.capture_token(second), None);
+        assert_eq!(control.capture_token(control.generation()), Some(43));
     }
     #[test] fn self_asr_cancellation_is_capture_scoped_and_separate_from_carwith() {
         let control=ProbeControl::for_self_asr(0);control.arm_test();control.request(true);

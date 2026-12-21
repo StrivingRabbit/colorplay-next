@@ -108,8 +108,35 @@ impl SetupReceiver {
     /// never to the rejected transcript from the retired connection.
     pub(crate) fn verify<T: TlvTransport>(&self, identity: &ControllerIdentity, transport: &mut T,
         log: &dyn Fn(&str)) -> Result<ControlKeys, String> {
-        PairVerifyClient::exchange(identity, transport, Some(&self.key), Some(&self.identifier), log)
+        PairVerifyClient::exchange(identity, transport, Some(&self.key), Some(&self.identifier), log, |_| {})
     }
+}
+
+// R14G17 PairingUtils sends Error, RetryDelay, State in that order. Parse
+// only a complete error response; decode() deliberately tolerates truncated
+// tails and duplicate tags and cannot safely authorize another setup attempt.
+pub(crate) fn setup_retry_delay(mut reply: &[u8]) -> Option<(u8, std::time::Duration)> {
+    let (mut state, mut code, mut seconds) = (false, None, None);
+    while !reply.is_empty() {
+        let &[tag, len, ref rest @ ..] = reply else { return None };
+        let (value, tail) = rest.split_at_checked(usize::from(len))?;
+        match (tag, value) {
+            (tlv8::TYPE_STATE, [2]) if !state => state = true,
+            (tlv8::TYPE_ERROR, [error @ (3 | 6 | 7)]) if code.is_none() => code = Some(*error),
+            (tlv8::TYPE_RETRY_DELAY, bytes) if seconds.is_none() && matches!(len, 1 | 2 | 4 | 8) => {
+                let mut le = [0; 8];
+                le[..bytes.len()].copy_from_slice(bytes);
+                seconds = Some(u64::from_le_bytes(le));
+            }
+            _ => return None,
+        }
+        reply = tail;
+    }
+    // Bound the extra wait to one pairing transaction timeout. A longer
+    // receiver delay must never be clamped into an early retry.
+    let delay = seconds.unwrap_or(5);
+    if !state || !(1..=10).contains(&delay) { return None; }
+    Some((code?, std::time::Duration::from_secs(delay)))
 }
 
 impl PairSetupClient {
@@ -119,8 +146,13 @@ impl PairSetupClient {
         transport: &mut T,
         log: &dyn Fn(&str),
     ) -> Result<SetupReceiver, String> {
+        let reply = transport.exchange("/pair-setup", &Self::initial_request())?;
+        Self::finish(identity, transport, log, &reply)
+    }
+
+    pub(crate) fn initial_request() -> Vec<u8> {
         // M1: 请求 SRP 参数（Method=None + State=1，对照 catplay PairSetup::start）
-        let request = tlv8::encode(&[
+        tlv8::encode(&[
             Item {
                 t: tlv8::TYPE_METHOD,
                 v: vec![0],
@@ -129,8 +161,16 @@ impl PairSetupClient {
                 t: tlv8::TYPE_STATE,
                 v: vec![1],
             },
-        ]);
-        let m2 = tlv8::decode(&transport.exchange("/pair-setup", &request)?);
+        ])
+    }
+
+    pub(crate) fn finish<T: TlvTransport>(
+        identity: &ControllerIdentity,
+        transport: &mut T,
+        log: &dyn Fn(&str),
+        reply: &[u8],
+    ) -> Result<SetupReceiver, String> {
+        let m2 = tlv8::decode(reply);
         validate_pair_reply("pair-setup", &m2, 2)?;
         let salt = m2
             .get(&tlv8::TYPE_SALT)
@@ -317,6 +357,10 @@ pub struct ReceiverProof {
 }
 
 impl ReceiverProof {
+    pub(crate) fn identifier_fingerprint(&self) -> String {
+        bytes_to_hex(&crypto::sha512(&[&self.identifier])[..8])
+    }
+
     pub(crate) fn new(identifier: Vec<u8>, signed: Vec<u8>, signature: Vec<u8>) -> Self {
         Self { identifier, signed, signature }
     }
@@ -337,7 +381,16 @@ impl PairVerifyClient {
         log: &dyn Fn(&str),
     ) -> Result<ControlKeys, String> {
         let key = receiver_static_public.ok_or("pair-verify: no authenticated receiver key")?;
-        Self::exchange(identity, transport, Some(key), None, log)
+        Self::verify_pin(identity, transport, key, log, &mut None)
+    }
+
+    /// Keep the rejected transcript only in this connection attempt. Never send M3 on mismatch.
+    pub(crate) fn verify_pin<T: TlvTransport>(
+        identity: &ControllerIdentity, transport: &mut T, key: &[u8; 32], log: &dyn Fn(&str),
+        rejected: &mut Option<ReceiverProof>,
+    ) -> Result<ControlKeys, String> {
+        *rejected = None;
+        Self::exchange(identity, transport, Some(key), None, log, |proof| *rejected = Some(proof))
     }
 
     /// An old pairing record can defer M2 verification until encrypted session /info.
@@ -345,12 +398,12 @@ impl PairVerifyClient {
     pub(crate) fn begin_legacy_migration<T: TlvTransport>(
         identity: &ControllerIdentity, transport: &mut T, log: &dyn Fn(&str),
     ) -> Result<ControlKeys, String> {
-        Self::exchange(identity, transport, None, None, log)
+        Self::exchange(identity, transport, None, None, log, |_| {})
     }
 
     fn exchange<T: TlvTransport>(
         identity: &ControllerIdentity, transport: &mut T, receiver_static_public: Option<&[u8; 32]>,
-        setup_identifier: Option<&[u8]>, log: &dyn Fn(&str),
+        setup_identifier: Option<&[u8]>, log: &dyn Fn(&str), on_mismatch: impl FnOnce(ReceiverProof),
     ) -> Result<ControlKeys, String> {
         // M1: 临时 X25519 公钥
         let ephemeral = X25519KeyPair::generate();
@@ -418,6 +471,7 @@ impl PairVerifyClient {
         if let Some(static_public) = receiver_static_public {
             if !receiver.verifies(static_public) {
                 log("pair-verify M2: receiver proof rejected category=signature_invalid reason=receiver_signature_mismatch");
+                on_mismatch(receiver);
                 return Err(M2_SIGNATURE_MISMATCH.into());
             }
             if setup_identifier.is_some_and(|id| id != receiver.identifier.as_slice()) {
@@ -532,6 +586,40 @@ fn validate_pair_reply(operation: &str, reply: &std::collections::HashMap<u8, Ve
 }
 
 #[cfg(test)]
+mod setup_retry_tests {
+    use super::*;
+
+    #[test]
+    fn only_complete_unambiguous_temporary_m2_can_request_backoff() {
+        for code in 0..=255 {
+            let delay = setup_retry_delay(&[6, 1, 2, 7, 1, code]);
+            assert_eq!(delay, matches!(code, 3 | 6 | 7).then_some((code, std::time::Duration::from_secs(5))));
+        }
+        for malformed in [
+            &[7, 1, 7][..], &[6, 1, 4, 7, 1, 3], &[6, 2, 2, 0, 7, 1, 7], &[6, 1, 2, 7, 2, 3, 0],
+            &[6, 1, 2, 7, 1, 2, 7, 1, 3], &[6, 1, 2, 7, 1, 3, 6, 1, 2],
+            &[6, 1, 2, 7, 1, 3, 2, 1, 1], &[6, 1, 2, 7, 1, 3, 8], &[6, 1, 2, 7, 1, 3, 8, 2, 1],
+            &[6, 1, 2, 7, 1, 3, 8, 1, 3, 8, 1, 7],
+        ] {
+            assert_eq!(setup_retry_delay(malformed), None, "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn retry_delay_is_little_endian_seconds_and_never_shortened() {
+        for size in [1, 2, 4, 8] {
+            let mut reply = vec![7, 1, 3, 8, size, 7];
+            reply.resize(5 + size as usize, 0);
+            reply.extend([6, 1, 2]);
+            assert_eq!(setup_retry_delay(&reply), Some((3, std::time::Duration::from_secs(7))));
+        }
+        for delay in [&[0][..], &[1, 0], &[1, 11], &[2, 0, 1], &[3, 1, 0, 0], &[8, 1, 0, 0, 0, 0, 0, 0, 1]] {
+            assert_eq!(setup_retry_delay(&[&[6, 1, 2, 7, 1, 3, 8], delay].concat()), None);
+        }
+    }
+}
+
+#[cfg(test)]
 mod verify_tests {
     use super::*;
     use std::cell::RefCell;
@@ -609,6 +697,21 @@ mod verify_tests {
         let mut receiver = Receiver::new();
         assert!(PairVerifyClient::run(&identity, &mut receiver, None, &|_| {}).is_err());
         assert!(receiver.shared.is_none());
+    }
+
+    #[test]
+    fn rejected_m2_only_binds_the_same_key_and_does_not_send_m3() {
+        let pair = Ed25519KeyPair::generate();
+        let identity = ControllerIdentity { pairing_id: "controller".into(), private_key: pair.private, public_key: pair.public };
+        let mut receiver = Receiver::new();
+        let mut rejected = None;
+        let result = PairVerifyClient::verify_pin(&identity, &mut receiver, &pair.public, &|_| {}, &mut rejected);
+        assert_eq!(result.unwrap_err(), M2_SIGNATURE_MISMATCH);
+        assert!(!receiver.saw_m3);
+        let proof = rejected.unwrap();
+        assert!(proof.verifies(&receiver.signing.public));
+        assert!(!proof.verifies(&pair.public));
+        assert_eq!(proof.identifier_fingerprint().len(), 16);
     }
 
     #[test]

@@ -64,6 +64,22 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     private val hostContext = ShellHostContext(context?.takeIf { it.packageName == BuildConfig.APPLICATION_ID },
         { it.applicationInfo.uid }, ::packageContextForCaller)
     private val appContext: Context? get() = hostContext.context
+
+    override fun divertedPlaybackCounts(): IntArray {
+        val context = appContext ?: return intArrayOf()
+        val uid = context.applicationInfo.uid
+        if (android.os.Binder.getCallingUid() != uid) return intArrayOf()
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try {
+            val audio = checkNotNull(context.getSystemService(android.media.AudioManager::class.java))
+            io.github.hypercar.yadea.HeadsetPlayback.divertedCounts(audio, uid)
+        } catch (_: Exception) {
+            intArrayOf()
+        } finally {
+            android.os.Binder.restoreCallingIdentity(identity)
+        }
+    }
+
     private val callAudioLifetime = CallAudioServiceLifetime()
     private val idle = ShellServiceIdle(SystemClock.elapsedRealtime(), IDLE_TIMEOUT_MS)
     private val idleExecutor = Executors.newSingleThreadScheduledExecutor { task ->
@@ -520,14 +536,15 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     override fun updateDisplaySurface(displayId: Int, surface: Surface?, width: Int, height: Int, dpi: Int): String = synchronized(lock) {
         val vd = displays[displayId] ?: return@synchronized "ERR display=$displayId missing"
         runCatching {
-            val size = Triple(width, height, dpi)
-            if (width > 0 && height > 0 && dpi > 0 && displaySizes[displayId] != size) {
-                vd.resize(width, height, dpi)
+            val name = if (surface != null || width > 0 && height > 0 && dpi > 0) vd.display.name else ""
+            val size = ShellDisplayWindow.resizeTarget(name, displaySizes[displayId], width, height, dpi)
+            if (size != null) {
+                vd.resize(width, height, size.third)
                 displaySizes[displayId] = size
             }
             vd.surface = surface
             // A resized or reused map display can return to the ROM's default keyboard policy.
-            val ime = if (surface != null && vd.display.name.startsWith("hypercar-map-")) {
+            val ime = if (surface != null && name.startsWith("hypercar-map-")) {
                 val grantedFlags = runCatching { vd.display.flags }.getOrNull()
                 " ime=${ShellDisplayWindow.configureIme(vd.display, grantedFlags, checkFirst = true)}"
             } else ""

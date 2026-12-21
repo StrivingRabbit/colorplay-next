@@ -18,7 +18,7 @@ internal object CarWithStartupDiagnostics {
         }.distinct().take(8).joinToString(",").ifEmpty { "no_entry" }
     }
 
-    suspend fun collect(sinceMillis: Long, provider: CarWithSourceProvider?, emit: (String) -> Unit) {
+    suspend fun collect(sinceMillis: Long, provider: CarWithSourceProvider?, jovi: Boolean, emit: (String) -> Unit) {
         if (!ShizukuTools.isReady) {
             emit("7240 系统监听表与车联引擎系统日志不可读（Shizuku 未就绪）；已建立 CMD 与协议选择日志仍有效")
             return
@@ -28,11 +28,13 @@ internal object CarWithStartupDiagnostics {
             val rows = ShizukuTools.exec("awk '\$2 ~ /:1C48$/ { print \$2, \$4 }' /proc/net/$table")
             emit("$table port=7240 ${socketState(rows)}")
         }
+        // Jovi collects its own package-scoped diagnostics, without copying system log lines.
+        if (jovi) return
         val runtimeCommand = if (provider == CarWithSourceProvider.Oppo) {
             """echo "carplus.pid=$(pidof com.oplus.ocar)"
                dumpsys -t 2 activity activities com.oplus.ocar | grep -F 'com.oplus.ocar/.CarlifeActivity' | head -n 2""".trimIndent()
         } else {
-            """echo "CarWith.enable=$(settings get global ex_func_carWith) carlink.pid=$(pidof com.miui.carlink) carlife.pid=$(pidof com.baidu.carlife.xiaomi) samsung.link.pid=$(pidof com.samsung.android.carlink) samsung.life.pid=$(pidof com.baidu.carlife.samsung) honor.life.pid=$(pidof com.baidu.carlife.honor)"
+            """echo "CarWith.enable=$(settings get global ex_func_carWith) carlink.pid=$(pidof com.miui.carlink) carlife.pid=$(pidof com.baidu.carlife.xiaomi) samsung.link.pid=$(pidof com.samsung.android.carlink) samsung.life.pid=$(pidof com.baidu.carlife.samsung) honor.host.pid=$(pidof com.hihonor.auto) honor.life.pid=$(pidof com.baidu.carlife.honor) baidu.life.pid=$(pidof com.baidu.carlife)"
                dumpsys -t 2 activity services com.miui.carlink | grep -iE 'ServiceRecord.*CarlinkService' | head -n 2""".trimIndent()
         }
         val runtime = ShizukuTools.exec(runtimeCommand)

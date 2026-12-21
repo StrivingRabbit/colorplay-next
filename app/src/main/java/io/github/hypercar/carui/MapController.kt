@@ -40,6 +40,50 @@ object MapController {
     private var mapDisplayId = -1
     internal val fullscreenDisplayId: Int get() = if (mapActive) mapDisplayId else -1
     internal val lastFullscreenFrameAtMs: Long? get() = mapOverlay?.lastFrameAtMs
+    internal val fullscreenEncoder get() = mapCaster.takeIf { fullscreenInputActive }
+    // The request changes before switchingVideoSource or the visible page can change.
+    internal fun stablePageRequest(page: CarTouchPage.Stamp): Any? =
+        pageRequest.get().takeIf { it.fullscreen == page.map && touchPage.snapshot() == page && !switchingVideoSource }
+
+    internal fun redrawIdleMap(current: () -> Boolean) {
+        val overlay = mapOverlay ?: return
+        overlay.refreshFrame { current() && fullscreenInputActive && mapOverlay === overlay }
+    }
+
+    internal suspend fun refreshLockedProjection(
+        target: LockedProjectionProbe.Target, service: android.os.IBinder, probe: LockedProjectionProbe,
+        current: () -> Boolean,
+    ): Boolean = transitions.withLock {
+        if (!current() || switchingVideoSource || target.page != touchPage.snapshot()) return@withLock false
+        val encoder = target.encoder
+        if (target.page.map) {
+            val overlay = mapOverlay ?: return@withLock false
+            val output = target.output ?: return@withLock false
+            if (encoder !== fullscreenEncoder || output.mode != MapPresentation.FULLSCREEN ||
+                output !== MapPreview.currentProjectionOutput() || output.display.id != fullscreenDisplayId) return@withLock false
+            if (!probe.claim(target, current)) return@withLock false
+            if (!SpikeShell.refreshProjectionSurface(service, fullscreenDisplayId, overlay.inputSurface, current)) return@withLock false
+            if (!current() || !encoder.requestProjectionSync(target.binding)) return@withLock false
+            overlay.refreshFrame { current() && fullscreenInputActive && mapOverlay === overlay && mapCaster === encoder }
+        } else {
+            val window = target.home ?: return@withLock false
+            val surface = encoder.encoderSurface ?: return@withLock false
+            if (encoder !== homeCaster || window !== CarHomeWindow.current) return@withLock false
+            if (!probe.claim(target, current)) return@withLock false
+            // A private Presentation owns its Surface locally. Only invalidate its content.
+            if (target.presentation == null) {
+                if (!SpikeShell.refreshProjectionSurface(service, window.displayId, surface, current)) return@withLock false
+            } else if (!target.presentation.active) return@withLock false
+            if (!current() || !encoder.requestProjectionSync(target.binding)) return@withLock false
+            window.root.post {
+                if (current()) {
+                    window.root.invalidate()
+                    window.refreshFrame()
+                }
+            }
+        }
+        true
+    }
 
     internal suspend fun rebindVideoEngine(home: SpikeCaster, engineToken: Long,
                                           trace: MainScreenFirstFrame?, current: () -> Boolean): Boolean =
@@ -164,6 +208,157 @@ object MapController {
         finishExitRequest(expectedHome, request)
     }
 
+    /** Launch or stop navigation from the built-in CarUI voice assistant on the map virtual display. */
+    suspend fun navigateFromVoice(
+        context: Context,
+        destination: String? = null,
+        homeOrWork: String? = null,
+        stop: Boolean = false,
+    ): Boolean {
+        val appCtx = context.applicationContext
+        val provider = MapApps.selected(appCtx) ?: return false
+        if (stop) {
+            if (provider == MapProvider.AMAP) {
+                runCatching {
+                    appCtx.sendBroadcast(android.content.Intent("AUTONAVI_STANDARD_BROADCAST_RECV").apply {
+                        setPackage(provider.packageName)
+                        putExtra("KEY_TYPE", 10010)
+                    })
+                }
+            }
+            requestExit()
+            return true
+        }
+        val query = destination?.trim().orEmpty()
+        val targetDisplayId = mapDisplayId.takeIf { it > 0 } ?: MapPreview.currentDisplayId.takeIf { it > 0 } ?: -1
+        val uri = buildNavigationUri(provider, query, homeOrWork) ?: return false
+        val launched = if (targetDisplayId > 0 && io.github.hypercar.shizuku.ShizukuTools.isReady) {
+            val cmd = if (provider == MapProvider.AMAP) {
+                val ucarUri = uri.replaceFirst("androidamap://", "amapuriucar://")
+                "am start --display $targetDisplayId -a com.ucar.intent.action.UCAR " +
+                    "-c com.ucar.intent.category.UCAR " +
+                    "-n ${provider.packageName}/com.autonavi.map.activity.UcarSplashActivity " +
+                    "--ez isUcarMode true --ei screenMode 1 --ei displayId $targetDisplayId " +
+                    "--ez isUCarNaviUseVerticalScreenLayout false " +
+                    "-d ${io.github.hypercar.shizuku.shellQuote(ucarUri)}"
+            } else {
+                "am start --display $targetDisplayId -a android.intent.action.VIEW " +
+                    "-p ${provider.packageName} -d ${io.github.hypercar.shizuku.shellQuote(uri)}"
+            }
+            runCatching { io.github.hypercar.shizuku.ShizukuTools.exec(cmd).ok }.getOrDefault(false)
+        } else false
+        val ok = launched || runCatching {
+            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(uri)).apply {
+                setPackage(provider.packageName)
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            appCtx.startActivity(intent)
+            true
+        }.getOrDefault(false)
+        if (ok) {
+            val targetKind = when {
+                !homeOrWork.isNullOrBlank() -> homeOrWork
+                query.isNotBlank() -> "destination"
+                else -> "none"
+            }
+            HyperCarRepo.log("CARUI-VOICE: 导航已触发 provider=${provider.id} display=$targetDisplayId target=$targetKind")
+            requestEnter()
+        }
+        return ok
+    }
+
+    @Volatile private var cachedAmapVoiceButton: Triple<Int, Int, Pair<Int, Int>>? = null
+
+    /** Directly wake AMap's built-in voice assistant (小德) by tapping its voice button on the map virtual display. */
+    fun wakeAmapVoice(context: Context) {
+        val wasFullscreen = mapActive
+        requestEnter()
+        scope.launch {
+            if (!wasFullscreen) kotlinx.coroutines.delay(450)
+            val targetDisplayId = mapDisplayId.takeIf { it > 0 } ?: MapPreview.currentDisplayId.takeIf { it > 0 } ?: -1
+            if (targetDisplayId <= 0 || !io.github.hypercar.shizuku.ShizukuTools.isReady) {
+                HyperCarRepo.log("CARUI-VOICE: 唤醒小德失败 display=$targetDisplayId shizukuReady=${io.github.hypercar.shizuku.ShizukuTools.isReady}")
+                return@launch
+            }
+            val cached = cachedAmapVoiceButton?.takeIf { it.first == W && it.second == H }?.third
+            val point = cached ?: findAmapVoiceButtonViaUiDump()?.also {
+                cachedAmapVoiceButton = Triple(W, H, it)
+            }
+            if (point != null) {
+                val (cx, cy) = point
+                val tapRes = SpikeShell.tap(targetDisplayId, cx, cy)
+                val ok = !tapRes.startsWith("ERR")
+                if (!ok) {
+                    runCatching { io.github.hypercar.shizuku.ShizukuTools.exec("input -d $targetDisplayId tap $cx $cy") }
+                }
+                HyperCarRepo.log("CARUI-VOICE: 唤醒高德小德语音 display=$targetDisplayId tap=($cx,$cy) cached=${cached != null} res=$tapRes")
+            } else {
+                HyperCarRepo.log("CARUI-VOICE: 未在高德地图页面找到小德语音图标 display=$targetDisplayId")
+            }
+        }
+    }
+
+    private suspend fun findAmapVoiceButtonViaUiDump(): Pair<Int, Int>? {
+        val dumpPath = "/data/local/tmp/hc_amap_voice.xml"
+        val res = runCatching {
+            io.github.hypercar.shizuku.ShizukuTools.exec(
+                "uiautomator dump $dumpPath >/dev/null 2>&1 && cat $dumpPath && rm -f $dumpPath",
+                timeoutMs = 5_000,
+            )
+        }.getOrNull() ?: return null
+        val xml = res.out
+        if (xml.isBlank()) return null
+        return parseAmapVoiceButtonCenter(xml)
+    }
+
+    internal fun parseAmapVoiceButtonCenter(xml: String): Pair<Int, Int>? {
+        val nodeRegex = Regex("<node\\s+[^>]+>")
+        val boundsRegex = Regex("""bounds="\[(\d+),(\d+)]\[(\d+),(\d+)]"""")
+        var fallback: Pair<Int, Int>? = null
+        for (match in nodeRegex.findAll(xml)) {
+            val tag = match.value
+            if (!tag.contains("""package="com.autonavi.minimap"""")) continue
+            val isPrimary = tag.contains("语音对话")
+            val isFallback = tag.contains("语音输入")
+            if (!isPrimary && !isFallback) continue
+            val b = boundsRegex.find(tag) ?: continue
+            val x1 = b.groupValues[1].toIntOrNull() ?: continue
+            val y1 = b.groupValues[2].toIntOrNull() ?: continue
+            val x2 = b.groupValues[3].toIntOrNull() ?: continue
+            val y2 = b.groupValues[4].toIntOrNull() ?: continue
+            val center = ((x1 + x2) / 2) to ((y1 + y2) / 2)
+            if (isPrimary) return center
+            if (fallback == null) fallback = center
+        }
+        return fallback
+    }
+
+    internal fun buildNavigationUri(provider: MapProvider, destination: String, homeOrWork: String?): String? {
+        if (homeOrWork != null) {
+            return when (provider) {
+                MapProvider.AMAP -> {
+                    val dest = if (homeOrWork == "home") "home" else "corp"
+                    "androidamap://navi?sourceApplication=hypercar&poiname=${android.net.Uri.encode(if (dest == "home") "家" else "公司")}&dev=0&style=2"
+                }
+                MapProvider.BAIDU -> {
+                    val label = if (homeOrWork == "home") "家" else "公司"
+                    "baidumap://map/navi?query=${android.net.Uri.encode(label)}&src=hypercar"
+                }
+                MapProvider.GOOGLE -> {
+                    val label = if (homeOrWork == "home") "home" else "work"
+                    "google.navigation:q=${android.net.Uri.encode(label)}"
+                }
+            }
+        }
+        if (destination.isBlank()) return null
+        val encoded = android.net.Uri.encode(destination)
+        return when (provider) {
+            MapProvider.AMAP -> "androidamap://keywordNavi?sourceApplication=hypercar&keyword=$encoded&style=2"
+            MapProvider.BAIDU -> "baidumap://map/navi?query=$encoded&src=hypercar"
+            MapProvider.GOOGLE -> "google.navigation:q=$encoded"
+        }
+    }
+
     private fun finishExitRequest(expectedHome: SpikeCaster, request: PageRequest) {
         scope.launch {
             transitions.withLock {
@@ -286,7 +481,7 @@ object MapController {
 
         val plan = CarUiCaster.plan
         val c = SpikeCaster(width = W, height = H, fps = plan.fps, bitrate = plan.bitrate, tag = "CARUI-MAP", preferredCodec = home.actualCodec, receiverRateLimited = home.receiverRateLimited,
-            independentOutput = if (CarUiCaster.isYadeaSource) CarUiCaster::offerYadeaVideo else null,
+            independentOutput = CarUiCaster.independentOutput(),
             encoderMode = home.encoderMode, engineToken = home.videoEngineToken, projectionTimestamps = true)
         mapCaster = c
         val trace = home.firstFrameTrace?.fullscreen()
@@ -313,7 +508,7 @@ object MapController {
             }
             mapOverlay = overlay
             observedOverlay = overlay
-            val id = MapPreview.showFullscreen(overlay.inputSurface, W, H, canStart = current)
+            val id = MapPreview.showFullscreen(overlay.inputSurface, W, H, canStart = current, gpuBridge = overlay.gpuBridge)
             attachedDisplay = id
             mapDisplayId = id
             pressedControl = null
@@ -336,7 +531,7 @@ object MapController {
             if (provider == MapProvider.AMAP) imeDiagnostics = MapImeDiagnostics(id)
             home.setPushing(false)
             home.setSuspended(true)
-            CarUiCaster.yadeaVideoPageChanged()
+            CarUiCaster.independentVideoPageChanged()
             c.reportVideoSize()
             c.setPushing(true)
             overlay.startPerformanceSampling()
@@ -395,7 +590,7 @@ object MapController {
         mapDisplayId = -1
         mapOverlay?.stopPerformanceSampling()
         mapCaster?.setPushing(false)
-        if (mapActive) CarUiCaster.yadeaVideoPageChanged()
+        if (mapActive) CarUiCaster.independentVideoPageChanged()
         // Publish the home touch canvas before releasing the home encoder.
         homeCaster?.reportVideoSize()
         homeCaster?.setSuspended(false)
@@ -677,7 +872,7 @@ object MapController {
     }
 
     private fun receiverBlocksMap(): Boolean =
-        !CarUiCaster.isYadeaSource && CarReceiverUi.state.value.limits.blockMapApp
+        !CarUiCaster.usesIndependentOutput && CarReceiverUi.state.value.limits.blockMapApp
 
     private fun inject(displayId: Int, action: Int, x: Int, y: Int, downTimeMs: Long,
                        frame: CarTouchFrame? = null, admission: IMapCardTouchAdmission) {

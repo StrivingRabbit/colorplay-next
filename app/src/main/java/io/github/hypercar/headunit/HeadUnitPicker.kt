@@ -28,6 +28,7 @@ internal enum class ElectricVehicleProfile(
 }
 
 internal object HeadUnitPicker {
+    const val BROWSER_BADGE = "browser_projection"
     const val ELECTRIC_VEHICLE_GROUP = "electric_vehicle"
     const val ELECTRIC_VEHICLE_LABEL = "电动车"
     private val specialGroups = linkedMapOf(
@@ -35,9 +36,12 @@ internal object HeadUnitPicker {
         ELECTRIC_VEHICLE_GROUP to ELECTRIC_VEHICLE_LABEL,
         "general" to "通用",
         "receiver" to "桌面接收端",
+        BROWSER_BADGE to ProjectionTarget.Browser.label,
         "uncategorized" to "未分类",
     )
-    private val groupOrder = listOf("brand:toyota", "brand:lincoln", "brand:honda", "brand:cadillac") + specialGroups.keys
+    private val groupOrder = listOf(
+        "brand:toyota", "brand:lincoln", "brand:honda", "brand:hyundai", "brand:cadillac", "brand:lantonda",
+    ) + specialGroups.keys
     // Volkswagen ID.7 and BMW ID7 are different models.
     private val punctuation = Regex("[^\\p{L}\\p{N}.]+")
     private val wordSeparator = Regex("\\s+")
@@ -60,7 +64,8 @@ internal object HeadUnitPicker {
             else "uncategorized"
         }.map { (id, members) ->
             Group(id, specialGroups[id] ?: members.first().listing.brandName, members)
-        } + Group(ELECTRIC_VEHICLE_GROUP, ELECTRIC_VEHICLE_LABEL, electricVehicles = electricVehicles()))
+        } + Group(ELECTRIC_VEHICLE_GROUP, ELECTRIC_VEHICLE_LABEL, electricVehicles = electricVehicles()) +
+            Group(BROWSER_BADGE, ProjectionTarget.Browser.label))
             .sortedBy { groupOrder.indexOf(it.id) }
 
     fun search(profiles: List<HeadUnitProfile>, query: String, languages: List<ProfileLanguage> = emptyList()): List<HeadUnitProfile> {
@@ -86,6 +91,13 @@ internal object HeadUnitPicker {
             val searchable = (fields + languages.flatMap { fields.map(it::text) }).map(::normalize)
             words.all { word -> searchable.any { word in it } }
         }
+    }
+
+    fun browserMatches(query: String, languages: List<ProfileLanguage> = emptyList()): Boolean {
+        val fields = listOf(ProjectionTarget.Browser.label, "浏览器", "Web browser",
+            "Browser projection", "网页投屏", "WebCast", "Edge", "Chrome")
+        val names = (fields + languages.flatMap { fields.map(it::text) }).map(::normalize)
+        return searchWords(query).all { term -> names.any { term in it } }
     }
 
     private fun searchWords(query: String) =

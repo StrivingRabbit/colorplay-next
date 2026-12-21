@@ -12,6 +12,7 @@ use crate::pipeline::PendingAacReplacement;
 use crate::shutdown::EngineShutdown;
 pub(crate) mod duplex;
 pub(crate) mod ringtone;
+mod ccnc;
 
 #[derive(Clone, Copy)]
 pub(crate) enum RealtimeReplacement {
@@ -26,6 +27,7 @@ pub enum MainCommand {
         hold_mixed_voice: bool,
     },
     Install(Option<AudioOut>),
+    InstallCcnc(ccnc::Install),
     ObserveNavigationTeardown(NavigationTeardown),
     RetireRejectedRealtime {
         target: ClockTarget,
@@ -193,7 +195,7 @@ impl Input {
     }
 
     pub(crate) fn for_session(reuse_carwith_navigation: bool, box_navigation: bool) -> Self {
-        Self { retain_navigation: true, reuse_carwith_navigation, box_navigation, ..Self::default() }
+        Self { retain_navigation: !box_navigation, reuse_carwith_navigation, box_navigation, ..Self::default() }
     }
 
     fn without_aux_audio<T>(&self, allocated: &[AtomicBool; 2], run: impl FnOnce() -> T) -> Option<T> {
@@ -207,7 +209,7 @@ impl Input {
             };
         let active = |lane: &Pending| lane.format.is_some() && (!lane.ended || !lane.samples.is_empty());
         // INIT followed only by zero fill has no pending prompt or overlay.
-        let awaiting_sound = self.retain_navigation && self.route(Kind::Navigation, &navigation) == Route::Independent
+        let awaiting_sound = (self.retain_navigation || self.box_navigation) && self.route(Kind::Navigation, &navigation) == Route::Independent
             && navigation.samples.is_empty() && navigation.last_navigation_signal.is_none();
         let input_active = active(&speech) || active(&navigation) && !idle_navigation && !awaiting_sound;
         if input_active || allocated[index(Kind::Speech)].load(Ordering::Acquire)
@@ -261,16 +263,21 @@ impl Input {
         let mut pending=self.lanes[index(kind)].lock();
         let format = Some((rate, channels));
         if data.len() % (usize::from(channels.max(1))*2) != 0 { return Route::Drop; }
-        let retained_navigation = kind == Kind::Navigation && self.retain_navigation && self.route(kind, &pending) == Route::Independent;
-        let navigation_signal = retained_navigation && data.iter().any(|&byte| byte != 0);
-        if navigation_signal && !pending.route_closed &&
+        let independent_navigation = kind == Kind::Navigation && self.route(kind, &pending) == Route::Independent;
+        let retained_navigation = independent_navigation && self.retain_navigation;
+        let box_navigation_gate = independent_navigation && !self.retain_navigation && self.box_navigation;
+        let navigation_signal = (retained_navigation || box_navigation_gate) && data.iter().any(|&byte| byte != 0);
+        if retained_navigation && navigation_signal && !pending.route_closed &&
             (pending.route_ended && pending.format == format || pending.retired_navigation_format == format) {
             // A new route can reuse the source format without another INIT. The new
             // epoch queues its PCM while the old type 101 is being retired.
             self.replace_input(kind, &mut pending, format);
         }
+        if box_navigation_gate && navigation_signal && !pending.route_closed && pending.retired_navigation_format == format {
+            self.replace_input(kind, &mut pending, format);
+        }
         if pending.format != format { return Route::Drop; }
-        if retained_navigation && !navigation_signal {
+        if (retained_navigation || box_navigation_gate) && !navigation_signal {
             let Some(last) = pending.last_navigation_signal else { return Route::Drop; };
             if pending.ended || data.is_empty() { return Route::Drop; }
             let already_quiet = std::mem::replace(&mut pending.navigation_quiet, true);
@@ -285,7 +292,7 @@ impl Input {
         if pending.ended {
             if pending.route_ended { return Route::Drop; }
             let retain = kind == Kind::Navigation && self.retain_navigation && self.route(kind, &pending) == Route::Independent;
-            let Some(stopped) = pending.navigation_stop.as_ref().filter(|stop| (retain || stop.next_init) && !data.is_empty())
+            let Some(stopped) = pending.navigation_stop.as_ref().filter(|stop| (retain || box_navigation_gate || stop.next_init) && !data.is_empty())
                 else { return Route::Drop; };
             if (pending.installed_navigation.is_some() || retain) && stopped.can_resume() {
                 pending.navigation_stop = None;
@@ -313,7 +320,7 @@ impl Input {
             remain.push(data,rate,channels,48000,samples);
             let overflow=samples.len().saturating_sub(cap);
             if overflow>0 {
-                if retained_navigation && !navigation_signal { samples.truncate(cap); }
+                if (retained_navigation || box_navigation_gate) && !navigation_signal { samples.truncate(cap); }
                 else if retained_navigation { trim_navigation_queue(samples, cap); }
                 else { samples.drain(..overflow); }
             }
@@ -345,7 +352,7 @@ impl Input {
     pub fn stop(&self, kind: Kind) {
         let mut pending = self.lanes[index(kind)].lock();
         let retain = self.retain_navigation && self.route(kind, &pending) == Route::Independent;
-        if kind == Kind::Navigation && (retain || self.reuse_carwith_navigation && !self.box_navigation) {
+        if kind == Kind::Navigation && (retain || self.box_navigation || self.reuse_carwith_navigation) {
             if let Some(stopped) = &mut pending.navigation_stop {
                 // A STOP for an INIT without data cannot extend the current deadline.
                 stopped.next_init = false;
@@ -576,6 +583,7 @@ struct MainAudioTransition {
 #[derive(Default)]
 struct Stop {
     requested:AtomicBool,
+    ccnc_pending_setup: AtomicU8,
     wake:Notify,
     call_media_restore: Notify,
     // R14G17 type100/102 SETUP and TEARDOWN share a receiver slot. Serialize
@@ -751,10 +759,9 @@ impl Controller {
                     result.is_err(), borrow.is_some()));
                 if let Some(id) = call_id {
                     session.control.udp_media.set(100, false);
-                    let input = InputStream::Shared(InputFormat::Pcm16);
                     let mut closed = false;
                     for _ in 0..2 {
-                        if mic_probe::close(&session.control, input, id).await.is_ok() { closed = true; break; }
+                        if crate::call_audio::close(&session.control, id).await.is_ok() { closed = true; break; }
                     }
                     if !closed {
                         crate::emit_log("CALL-AUDIO: telephony cleanup unconfirmed; close session before restoring media");
@@ -910,8 +917,8 @@ impl Controller {
                 }
             }));
         }
-        if session.realtime_media_rebuild && matches!(*session.media_codec.lock(),
-            Some(AudioCodec::Aac | AudioCodec::Aac441 | AudioCodec::BufferedAac)) {
+        if session.realtime_media_rebuild && (session.params.ccnc_startup() || matches!(*session.media_codec.lock(),
+            Some(AudioCodec::Aac | AudioCodec::Aac441 | AudioCodec::BufferedAac))) {
             let recovery = session.clone();
             let stopping = stop.clone();
             let commands = commands.clone();
@@ -948,6 +955,8 @@ impl Controller {
         let mut pending: Vec<_> = [Kind::Speech,Kind::Navigation].into_iter()
             .filter(|k|self.allocated[index(*k)].load(Ordering::Acquire)).map(Kind::stream_type).collect();
         if self.call_allocated.load(Ordering::Acquire) && !pending.contains(&100) { pending.push(100); }
+        let kind = self.stop.ccnc_pending_setup.load(Ordering::Acquire) as i64;
+        if kind != 0 && !pending.contains(&kind) { pending.push(kind); }
         pending
     }
 }
@@ -1813,10 +1822,7 @@ impl Session {
         }
         let Some(codec)=codec else {return Ok(());};
         if codec.stream_type() == 102 { return self.teardown_paused_aac(None).await; }
-        let body=crate::bplist::encode(&Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![("type",Value::int(codec.stream_type()))])]))]));
-        self.control.udp_media.set(codec.stream_type(), false);
-        let reply=self.control.request("TEARDOWN","/",&body,"application/x-apple-binary-plist",&[],Duration::from_secs(2)).await?;
-        crate::resource_trace::validate_ack("AUX_MEDIA_PAUSE",&reply)
+        crate::airplay::retire_buffered_audio(&self.control).await
     }
     async fn pause_main(&self, commands: &mpsc::UnboundedSender<MainCommand>, cleanup: &mut Cleanup,
         hold_mixed_voice: bool) -> Result<(), String> {
@@ -2338,8 +2344,8 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Input,epoch:u64,stop:&Arc<
         .with_retained_navigation(retained_navigation)
         .with_phone_gain(cleanup.phone_handles_gain);
     match crate::aux_setup::open(&session.control,&session.factory,&session.params,&session.shared,&session.info,kind,checks,restore,cancel).await {
-        Ok((mut output, stream_id, pending_duck))=>{
-            cleanup.close_state.speech_id = tail.map(|_| stream_id);
+        Ok(crate::aux_setup::OpenedStream { mut output, stream_id, pending_duck, close_state }) => {
+            cleanup.close_state = close_state;
             if !lease.valid(session) {
                 drop(output);cleanup.close=true;
                 cleanup.run(kind,session,commands,allocated,false).await;
@@ -2437,12 +2443,12 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
             _=sync.tick()=>{if let Some(a)=active.as_mut() {let _=a.output.send_sync_now(crate::timing::monotonic_nanos()).await;} false},
             scheduled=tick.tick()=>{
                 if let Some(a)=active.as_mut() {
-                    let period_ms = tick.period().as_millis();
-                    let missed = (tokio::time::Instant::now().saturating_duration_since(scheduled).as_millis() /
-                        period_ms * period_ms * 48) as u64;
-                    if missed>0 && !awaiting_native_take() {
+                    let late = tokio::time::Instant::now().saturating_duration_since(scheduled);
+                    let missed_packets = (late.as_nanos() / tick.period().as_nanos()) as u64;
+                    if missed_packets > 0 && !awaiting_native_take() {
+                        let missed = a.output.aux_source_frames(missed_packets);
                         if !a.navigation_pcm_ready() || input.retire_late(kind,handled,missed) {
-                            if !keep_opus_clock(a) { a.output.skip_source_frames(missed); }
+                            if !keep_opus_clock(a) { a.output.skip_aux_packets(missed_packets); }
                             skipped += missed;
                         }
                     }
@@ -2528,10 +2534,15 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                     }
                     true
                 } else if drained && !stale {
+                    let hold = if kind == Kind::Navigation && session.box_navigation {
+                        NAVIGATION_RELEASE_DELAY
+                    } else {
+                        CARWITH_NAVIGATION_HOLD
+                    };
                     lane.navigation_stop.as_mut().is_some_and(|stop| {
                         // Give the next prompt a short interval after the old tail drains.
                         let now = tokio::time::Instant::now();
-                        now < *stop.deadline.get_or_insert(now + CARWITH_NAVIGATION_HOLD)
+                        now < *stop.deadline.get_or_insert(now + hold)
                     })
                 } else { false };
                 let late_rejected = !stale && late_duck == Some(true);
@@ -2539,7 +2550,12 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                 let end_drained = retain_navigation && lane.route_ended && tail_empty &&
                     (lane.ended || last_data.elapsed() >= Duration::from_secs(1));
                 let retire_route = end_drained && !stale && !gain_failed && !late_rejected;
-                let close = stale || idle || gain_failed || late_rejected || retire_route || (drained && !waiting);
+                let box_silence_expired = !retain_navigation && kind == Kind::Navigation && session.box_navigation
+                    && !lane.ended && tail_empty && lane.last_navigation_signal.is_some_and(|at| {
+                        let timeout = if lane.navigation_quiet { NAVIGATION_QUIET_TAIL } else { NAVIGATION_SILENCE_RELEASE };
+                        at.elapsed() >= timeout
+                    });
+                let close = stale || idle || gain_failed || late_rejected || retire_route || box_silence_expired || (drained && !waiting);
                 let epoch = lane.epoch;
                 if close && lane.epoch == handled {
                     // Commit the close under the same lock that admits new PCM.
@@ -2549,11 +2565,16 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                             stopped.deadline = Some(tokio::time::Instant::now());
                         }
                     }
-                    if retire_route {
+                    let box_drained = !retain_navigation && kind == Kind::Navigation && session.box_navigation && drained && !waiting;
+                    if retire_route || box_silence_expired || box_drained {
                         let retired_format = lane.format;
                         input.replace_input(kind, &mut lane, None);
                         lane.retired_navigation_format = retired_format;
-                        crate::emit_log("AUX-AUDIO: route ended; drained type 101");
+                        if retire_route {
+                            crate::emit_log("AUX-AUDIO: route ended; drained type 101");
+                        } else if box_silence_expired {
+                            crate::emit_log("AUX-AUDIO: bmw_id85 box_navigation silence timeout; retiring type 101");
+                        }
                     }
                 }
                 (epoch, stale, idle, late_rejected || gain_failed && (!lane.ended || !tail_empty), close, silence_prompt)
@@ -2597,7 +2618,7 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                     let samples = output.output.samples_per_packet();
                     let rate = output.output.sample_rate();
                     let codec = output.output.codec_name();
-                    tick = tokio::time::interval(Duration::from_micros(samples as u64 * 1_000_000 / u64::from(rate)));
+                    tick = tokio::time::interval(Duration::from_nanos(samples as u64 * 1_000_000_000 / u64::from(rate)));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     active=Some(output);tick.reset();sync.reset();last_data=tokio::time::Instant::now();
                     input.set_navigation_output_installed(kind, epoch, navigation);
@@ -2627,13 +2648,12 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                 let mut frame={let mut p=input.lanes[index(kind)].lock();
                     if p.epoch!=handled || (kind == Kind::Speech && input.route(kind, &p) != Route::Independent) {continue;}
                     if a.navigation_pcm_ready() {
-                        let count=p.samples.len().min(tick.period().as_millis() as usize * 48 * 2);
-                        p.samples.drain(..count).collect::<Vec<_>>()
+                        a.output.take_aux_frame(&mut p.samples)
                     } else if keep_clock {
                         // Carry only silence while the replacement duck is still queued.
                         Vec::new()
                     } else {
-                        a.output.skip_source_frames(a.output.samples_per_packet() as u64);
+                        a.output.skip_aux_packets(1);
                         continue;
                     }
                 };
@@ -2641,7 +2661,7 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                     && !a.output.navigation_eld.as_ref().is_some_and(|eld| eld.overlap_pending()) {
                     // Keep the receiver's RTP clock moving between prompts with
                     // no silent audio packets or encoder work.
-                    a.output.skip_source_frames(a.output.samples_per_packet() as u64);
+                    a.output.skip_aux_packets(1);
                     continue;
                 }
                 if !frame.is_empty() {last_data=tokio::time::Instant::now();}
@@ -2744,7 +2764,7 @@ mod tests {
             let at = tokio::time::Instant::now();
             let sound = 1i16.to_le_bytes().repeat(1920);
             assert_eq!(input.push(kind, 48_000, 2, &sound), Route::Independent);
-            for _ in 0..32 { input.push(kind, 48_000, 2, &quiet); }
+            for _ in 0..64 { input.push(kind, 48_000, 2, &quiet); }
             assert!(input.without_aux_audio(&allocated, || ()).is_none());
             {
                 let mut lane = input.lanes[index(kind)].lock();
@@ -2754,7 +2774,12 @@ mod tests {
             tokio::time::advance(NAVIGATION_QUIET_TAIL).await;
             assert_eq!(input.push(kind, 48_000, 2, &quiet), Route::Drop);
             input.stop(kind);
-            assert_eq!(input.navigation_playback.borrow().release_at, Some(at + NAVIGATION_QUIET_TAIL));
+            if bmw {
+                // AltAudio restores on teardown, without a retained playback phase.
+                assert!(input.navigation_playback.borrow().release_at.is_none());
+            } else {
+                assert_eq!(input.navigation_playback.borrow().release_at, Some(at + NAVIGATION_QUIET_TAIL));
+            }
             input.init(kind, 48_000, 2);
             assert_eq!(input.push(kind, 48_000, 2, &quiet), Route::Drop);
             assert_eq!(input.push(kind, 48_000, 2, &sound), Route::Independent);

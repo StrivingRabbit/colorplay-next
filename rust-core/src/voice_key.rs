@@ -2,6 +2,20 @@
 pub mod system;
 pub const HID_UP: u32 = 0x100cf;
 pub const RESET: u32 = 0x20000;
+
+pub(crate) fn siri_action(command: &crate::bplist::Value) -> Option<i64> {
+    // A present params.siriAction is authoritative even if malformed. Never
+    // turn an invalid nested release into a top-level button press.
+    let value = command.get("params").and_then(|p| p.get("siriAction"))
+        .or_else(|| command.get("siriAction"))?;
+    match value.as_str().map(str::trim) {
+        Some("1") => Some(1),
+        Some("2") => Some(2),
+        Some("3") => Some(3),
+        _ => value.as_int().filter(|action| (1..=3).contains(action)),
+    }
+}
+
 pub fn message(action: i64) -> Option<u32> { match action {1..=3=>Some(0x20000+action as u32),_=>None} }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Source { RequestSiri, AirPlayHid, BluetoothIap2, WifiIap2 }
@@ -172,6 +186,15 @@ impl Input {
         token == self.token && matches!(action, 2 | 3) &&
             self.sender.send((base + action as u32).into()).is_ok()
     }
+    /// Generation-scoped CarWith-only phone control fallback (e.g. BMW ID8.5 iAP2 AcceptCall/EndCall).
+    pub fn send_carwith_phone(&self, token: u64, usage: u32) -> bool {
+        let key = match usage {
+            crate::consumer_hid::PHONE_HOOK => crate::consumer_hid::CARWITH_PHONE_HOOK,
+            crate::consumer_hid::PHONE_DROP => crate::consumer_hid::CARWITH_PHONE_DROP,
+            _ => return false,
+        };
+        token == self.token && self.sender.send(key.into()).is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -218,5 +241,19 @@ mod input_tests {
         let accepted: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().and_then(|key| event(key.usage)))
             .enumerate().map(|(i, edge)| voice.receive(edge, i as u64)).collect();
         assert_eq!(accepted, [true, false, false, false, true]);
+    }
+
+    #[test]
+    fn carwith_phone_fallback_checks_token_and_usage() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let input = Input::new(tx.clone());
+        let other = Input::new(tx);
+        assert!(!other.send_carwith_phone(input.token, crate::consumer_hid::PHONE_HOOK));
+        assert!(!input.send_carwith_phone(input.token, 0xb5));
+        assert!(rx.try_recv().is_err());
+        assert!(input.send_carwith_phone(input.token, crate::consumer_hid::PHONE_HOOK));
+        assert!(input.send_carwith_phone(input.token, crate::consumer_hid::PHONE_DROP));
+        assert_eq!(rx.try_recv().unwrap().usage, crate::consumer_hid::CARWITH_PHONE_HOOK);
+        assert_eq!(rx.try_recv().unwrap().usage, crate::consumer_hid::CARWITH_PHONE_DROP);
     }
 }

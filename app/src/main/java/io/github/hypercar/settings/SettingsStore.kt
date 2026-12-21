@@ -3,6 +3,7 @@
 import android.content.Context
 import android.content.SharedPreferences
 import io.github.hypercar.bluetooth.CarTargetPolicy
+import io.github.hypercar.headunit.Hcp3Trial
 import io.github.hypercar.net.PhoneIdentitySnapshot
 import io.github.hypercar.yadea.YadeaSettings
 
@@ -147,10 +148,13 @@ object SettingsStore {
             SettingsRevision.bump()
         }
 
-    /** Manual-stop cooldown; one atomic preference retains the deadline across process restarts. */
+    /** Either the manual-stop deadline or an explicit notification pause, persisted across restarts. */
     var automaticPause: String
         get() = p().getString("automatic_connection_pause", "").orEmpty()
         set(value) = p().edit().putString("automatic_connection_pause", value).apply()
+
+    val standbyPaused: Boolean
+        get() = automaticPause == io.github.hypercar.session.AutomaticConnectionPause.UNTIL_RESUMED
 
     /** 默认开启，启动条件满足后开始监听。 */
     var autoConnect: Boolean
@@ -180,6 +184,13 @@ object SettingsStore {
     var headUnitProfileId: String
         get() = p().getString(KEY_HEAD_UNIT, "bmw_id85") ?: "bmw_id85"
         set(v) = p().edit().putString(KEY_HEAD_UNIT, v).apply()
+
+    var hcp3Trial: Hcp3Trial
+        get() {
+            val key = p().getString("audi_hcp3_trial", null)
+            return Hcp3Trial.entries.firstOrNull { it.name == key } ?: Hcp3Trial.AUTO
+        }
+        set(v) = p().edit().putString("audi_hcp3_trial", v.name).apply()
 
     /**
      * 远程车机档案（GitHub 下发的 JSON 原文）。空 = 只用内置档案。
@@ -235,6 +246,16 @@ object SettingsStore {
     internal fun carHotspotAp(receiver: String?, ssid: String): io.github.hypercar.net.CarWifiApMemory.AccessPoint? {
         val key = io.github.hypercar.net.CarWifiApMemory.key(receiver, ssid) ?: return null
         return io.github.hypercar.net.CarWifiApMemory.decode(p().getString(key, null))
+    }
+
+    internal fun fullScanChannel(receiver: String, ssid: String): Int? {
+        val key = io.github.hypercar.net.CarWifiApMemory.key(receiver, ssid) ?: return null
+        return p().getInt("$key.full_scan_channel", 0).takeIf { it > 0 }
+    }
+
+    internal fun rememberFullScanChannel(receiver: String, ssid: String, channel: Int) {
+        val key = io.github.hypercar.net.CarWifiApMemory.key(receiver, ssid) ?: return
+        p().edit().putInt("$key.full_scan_channel", channel).apply()
     }
 
     internal fun rememberCarHotspotAp(receiver: String, ssid: String, ap: io.github.hypercar.net.CarWifiApMemory.AccessPoint) {
@@ -430,7 +451,10 @@ object SettingsStore {
         set(v) = p().edit().putInt(KEY_FPS, v.coerceIn(20, 60)).apply()
 
     internal var projectionTarget: ProjectionTarget
-        get() = if (p().getString("projection_target", null) == "yadea") ProjectionTarget.Yadea else ProjectionTarget.CarPlay
+        get() {
+            val key = p().getString("projection_target", null)
+            return ProjectionTarget.entries.firstOrNull { it.key == key } ?: ProjectionTarget.CarPlay
+        }
         set(value) = p().edit().putString("projection_target", value.key).apply()
 
     internal val yadea = YadeaSettings(::p)
@@ -470,8 +494,39 @@ object SettingsStore {
         get() = p().getBoolean("bmw_id85_self_call_audio", false)
         set(value) = p().edit().putBoolean("bmw_id85_self_call_audio", value).apply()
 
-    // The retired self-rendered speech experiment also gates incoming native callbacks.
-    val carVoiceRecognition: Boolean get() = false
+    /** 自绘 UI 语音助手模式："system" = 手机麦克风（系统默认助手）；"amap" = 唤醒高德小德；"builtin" = 内置车机语音（车机麦优先）。 */
+    var selfVoiceAssistantMode: String
+        get() = p().getString("self_voice_assistant_mode", "system")?.takeIf { it in setOf("system", "amap", "builtin") } ?: "system"
+        set(value) = p().edit().putString(
+            "self_voice_assistant_mode",
+            when (value) {
+                "builtin", "amap" -> value
+                else -> "system"
+            },
+        ).apply()
+
+    val carVoiceRecognition: Boolean get() = selfVoiceAssistantMode == "builtin"
+
+    // Read and write each URL/key pair together, including during provider changes.
+    internal fun voiceCloud(): VoiceCloud {
+        val snapshot = p().all
+        fun field(name: String) = (snapshot[name] as? String)?.trim().orEmpty()
+        val llm = VoiceEndpoint(field("voice_llm_base_url"), field("voice_llm_api_key"), field("voice_llm_model"))
+        val asr = VoiceEndpoint(field("voice_cloud_asr_base_url"), field("voice_cloud_asr_api_key"),
+            field("voice_cloud_asr_model").ifBlank { "FunAudioLLM/SenseVoiceSmall" })
+        return VoiceCloud(llm, asr.withFallback(llm))
+    }
+
+    internal fun saveVoiceCloud(url: String, key: String, llm: String, asr: String) {
+        p().edit()
+            .putString("voice_llm_base_url", url.trim())
+            .putString("voice_llm_api_key", key.trim())
+            .putString("voice_llm_model", llm.trim())
+            .putString("voice_cloud_asr_base_url", url.trim())
+            .putString("voice_cloud_asr_api_key", key.trim())
+            .putString("voice_cloud_asr_model", asr.trim())
+            .apply()
+    }
 
     var audioCodec: String
         get() = p().getString("audio_codec", "auto")?.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto"
@@ -651,9 +706,9 @@ object SettingsStore {
             append("\"touch_display_h\":").append(tdH).append(",")
             append("\"fps\":").append(plan.fps).append(",")
             append("\"enable_audio\":").append(profile.airplayAudioEnabled).append(",")
-            // Public CarLife+ keeps its phone microphone, as in the reference.
-            // The existing Xiaomi car-microphone bridge remains unchanged.
-            append("\"carwith_microphone\":").append(profile.airplayAudioEnabled && carWithSource && !systemCarLifeSource).append(",")
+            // Encrypted 4.1 CarWith/CarLife+ sessions automatically arm the car microphone
+            // bridge; plaintext 3.0/3.2 System CarLife rounds stay on the phone microphone in Rust.
+            append("\"carwith_microphone\":").append(profile.airplayAudioEnabled && carWithSource).append(",")
             append("\"video_codec\":\"").append(VideoCodecPolicy.forHardware(videoCodec, VideoHardwareCapabilities.hevcEncoderAvailable)).append("\",")
             append("\"bmw_capabilities\":").append(profile.protocolProfileId.startsWith("bmw_")).append(",")
             append("\"audio_codec\":\"").append(audioCodec).append("\",")

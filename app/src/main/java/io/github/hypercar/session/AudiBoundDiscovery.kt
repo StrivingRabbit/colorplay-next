@@ -11,6 +11,25 @@ import kotlinx.coroutines.supervisorScope
 
 /** Each connection round gets a small budget, even if its network or credentials change. */
 internal class AudiBoundDiscovery<N> {
+    class Dial(private val preferred: AirplayTarget) {
+        @Volatile private var startedIpv4 = false
+
+        fun begin(target: AirplayTarget): Boolean {
+            startedIpv4 = target.dualStack != null && preferred.sameRoute(target)
+            return true
+        }
+
+        fun allowsCtrl(verifiedHost: String?): Boolean {
+            val service = preferred.dualStack ?: return false
+            if (!preferred.sourceIsCurrent || preferred.verifiedNetworkHandle != service.network ||
+                preferred.host != service.ipv4 || preferred.port != service.port) return false
+            // The independently verified dial owns its socket once started. An ACK
+            // without current local-address proof cannot redirect or retire it.
+            if (verifiedHost == null) return startedIpv4
+            return preferred.acceptsCtrlRoute(verifiedHost, null, null)
+        }
+    }
+
     class Binding<N>(val network: N, val credentials: CarPlayEndpoint)
     private class Query(val job: Job) {
         var cancelled = false
@@ -31,6 +50,22 @@ internal class AudiBoundDiscovery<N> {
 
     fun isCurrent(expected: Binding<N>): Boolean =
         binding === expected && expected.credentials.sourceIsCurrent
+
+    private fun CarPlayEndpoint.live5703() = legacyWifiConfiguration && sourceGeneration != null && sourceIsCurrent
+
+    fun needsRebind(network: N?, credentials: CarPlayEndpoint, wait: EndpointWait): Boolean =
+        binding?.let {
+            it.network != network || !isCurrent(it) ||
+                // A preceding AP-only 0x4301 may have already advertised the same SSID.
+                wait == EndpointWait.CACHE_MISS && !it.credentials.live5703() && credentials.live5703() &&
+                    credentials.ipAddresses.isEmpty() && credentials.airPlayPort <= 0
+        } == true
+
+    fun bindingFor(network: N?, wait: EndpointWait, profileRequiresActivation: Boolean): Binding<N>? =
+        binding?.takeIf {
+            !profileRequiresActivation && it.network == network && isCurrent(it) &&
+                (wait.allowProbes || wait == EndpointWait.CACHE_MISS && it.credentials.live5703())
+        }
 
     fun mayProbe(expected: Binding<N>): Boolean =
         isCurrent(expected) && remaining > 0 && setupFailed !== expected
@@ -65,10 +100,14 @@ internal class AudiBoundDiscovery<N> {
         query = Query(job)
         check(activeQuery.compareAndSet(null, query))
         try {
-            job.await().also {
+            val result = job.await()
+            if (!current() || !isCurrent(expected)) return@supervisorScope null
+            synchronized(query) {
+                if (query.cancelled) return@supervisorScope null
                 // A failed socket setup must not cause unlimited unsent probes on the same binding.
-                if (current() && synchronized(query) { !query.started && !query.cancelled }) setupFailed = expected
+                if (!query.started) setupFailed = expected
             }
+            result
         } catch (cancelled: CancellationException) {
             coroutineContext.ensureActive()
             if (!job.isCancelled) throw cancelled

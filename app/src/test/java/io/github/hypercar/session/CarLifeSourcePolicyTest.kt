@@ -1,11 +1,20 @@
 package io.github.hypercar.session
 
+import io.github.hypercar.headunit.HeadUnitProfile
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.settings.CarWithDisplay
 import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
+    @Test fun receiverThemeOnlyTargetsXiaomiAndTheSystemCarLifeEngine() {
+        assertTrue(CarLifeSourcePolicy.receiverTheme("carwith", CarWithSourceProvider.Xiaomi))
+        assertTrue(CarLifeSourcePolicy.receiverTheme("system_carlife", null))
+        assertFalse(CarLifeSourcePolicy.receiverTheme("carwith", CarWithSourceProvider.Oppo))
+        assertFalse(CarLifeSourcePolicy.receiverTheme("carwith", null))
+        assertFalse(CarLifeSourcePolicy.receiverTheme("car_ui", CarWithSourceProvider.Xiaomi))
+    }
+
     @Test fun mapNeedsTheSelectedSourceItsOwnSettingAndShizuku() {
         val vendor = CarWithSourceProvider.Xiaomi
         val pkg = "com.baidu.carlife.vivo"
@@ -99,7 +108,8 @@ class CarLifeSourcePolicyTest {
         assertFalse(CarLifeSourcePolicy.isSystem("carwith"))
         assertFalse(CarLifeSourcePolicy.shouldReopen("carplus", false))
         assertFalse(CarLifeSourcePolicy.shouldReopen("carplus", true))
-        assertFalse(CarLifeSourcePolicy.allowsCallAudio("carplus", true))
+        assertFalse(CarLifeSourcePolicy.allowsCallAudio("carplus", true, shizukuReady = true))
+        assertFalse(CarLifeSourcePolicy.allowsCallAudio("carplus", true, shizukuReady = false))
     }
 
     @Test fun liveSystemEngineIsNeverRelaunchedForALateDisplay() {
@@ -118,6 +128,19 @@ class CarLifeSourcePolicyTest {
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", HeadUnitProfiles.BMW_ID85, xiaomi))
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", generic, CarWithSourceProvider.Oppo))
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("system_carlife", generic, xiaomi))
+    }
+
+    @Test fun honorWatchdogRequiresId9AndTheSystemEngine() {
+        fun enabled(source: String = "system_carlife", profile: HeadUnitProfile = HeadUnitProfiles.BMW_ID9,
+                    maker: String = "Honor", engine: String? = HonorCarLifeShortcut.ENGINE) =
+            CarLifeSourcePolicy.recoverHonorFirstFrame(source, profile, maker, engine)
+        assertTrue(enabled())
+        assertFalse(enabled(source = "carwith"))
+        assertFalse(enabled(profile = HeadUnitProfiles.BMW_ID85))
+        assertFalse(enabled(profile = HeadUnitProfiles.GENERIC))
+        assertFalse(enabled(maker = "vivo"))
+        assertFalse(enabled(engine = HonorCarLifeShortcut.BAIDU))
+        assertFalse(enabled(engine = null))
     }
     @Test fun carWithPrewarmUsesTheReceiverCacheOrTheDefaultCanvas() {
         val manual = 2880 to 900

@@ -13,8 +13,52 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AudiBoundDiscoveryTest {
+    @Test fun lateQueryCannotReturnAfterRebindingEvenOnSameNetwork() = runBlocking {
+        for (network in listOf(1, 2)) {
+            val discovery = AudiBoundDiscovery<Int>()
+            val original = discovery.bind("audi_mib3", 1, credentials)!!
+            assertNull(discovery.query(original, current = { true }) { start ->
+                assertTrue(start())
+                discovery.bind("audi_mib3", network, credentials)
+                "old"
+            })
+            val replacement = discovery.binding!!
+            assertEquals("fresh", discovery.query(replacement, current = { true }) { start ->
+                assertTrue(start())
+                "fresh"
+            })
+        }
+    }
+
     private val credentials = CarPlayEndpoint("Audi", "test-password", 0, null, null, null, emptyList(), null,
         bluetoothHotspot = BluetoothHotspot.fromPeer("12:34:56:78:9A:BC", "Audi"))
+
+    @Test fun cacheMissAllowsLate5703DiscoveryWithoutReopeningCacheOrScan() = runBlocking {
+        val discovery = AudiBoundDiscovery<Int>()
+        val source = Iap2EndpointGeneration(42)
+        val live = credentials.copy(sourceGeneration = source, legacyWifiConfiguration = true)
+        val waiting = EndpointWait.CACHE_MISS
+        assertFalse(waiting.allowProbes)
+        assertNull(discovery.bindingFor(1, waiting, profileRequiresActivation = false))
+        val early = credentials.copy(sourceGeneration = source)
+        discovery.bind("audi_mib3", 1, early)
+        assertNull(discovery.bindingFor(1, waiting, profileRequiresActivation = false))
+        // An AP-only 0x4301 may have already advertised this same SSID. Recheck
+        // the binding when 0x5703 arrives, even if its password did not change.
+        assertFalse(discovery.needsRebind(1, early, waiting))
+        assertFalse(discovery.needsRebind(1, live, EndpointWait.INVITATION_ONLY))
+        assertTrue(discovery.needsRebind(1, live, waiting))
+        val late = checkNotNull(discovery.bind("audi_mib3", 1, live))
+        assertFalse(discovery.needsRebind(1, live, waiting))
+        assertNull(discovery.bindingFor(2, waiting, profileRequiresActivation = false))
+        assertNull(discovery.bindingFor(1, waiting, profileRequiresActivation = true))
+        assertNull(discovery.bindingFor(1, EndpointWait.INVITATION_ONLY, profileRequiresActivation = false))
+        val ready = checkNotNull(discovery.bindingFor(1, waiting, profileRequiresActivation = false))
+        assertSame(late, ready)
+        assertEquals(7100, discovery.query(ready, current = { true }) { start -> if (start()) 7100 else null })
+        source.retire()
+        assertNull(discovery.bindingFor(1, waiting, profileRequiresActivation = false))
+    }
 
     @Test fun onlyAudiCanProbeAndTheBudgetSurvivesRebinding() = runBlocking {
         val discovery = AudiBoundDiscovery<Int>()

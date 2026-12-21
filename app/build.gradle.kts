@@ -117,6 +117,7 @@ android {
 }
 
 dependencies {
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
     val composeBom = platform("androidx.compose:compose-bom:2025.11.00")
     implementation(composeBom)
     // 最低稳定版已具备背景采样、RenderEffect 模糊与 AGSL 镜头折射。

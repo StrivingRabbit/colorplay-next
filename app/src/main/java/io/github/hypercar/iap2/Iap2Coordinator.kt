@@ -54,6 +54,8 @@ data class CarPlayEndpoint(
     val partialWirelessApReport: Boolean = false,
     /** The hotspot credentials in this report were received on Bluetooth in 0x5703. */
     val legacyWifiConfiguration: Boolean = false,
+    /** A matching 0x4301 may carry 0x5703 evidence for pairing, never for legacy discovery. */
+    val matchesLive5703: Boolean = false,
 ) {
     val verifiedAirplayNetworkHandle: Long? get() = airplayRouteBinding?.networkHandle
     internal fun matchesHotspotRequest(next: CarPlayEndpoint, associated: Boolean = false): Boolean =
@@ -179,8 +181,10 @@ class Iap2Coordinator(
     private val log: (String) -> Unit,
     private val onInboundSession: (String?, RfcommStamp, RfcommStamp) -> Unit = { _, _, _ -> },
     private val captureRfcommStamp: (Long) -> RfcommStamp = { RfcommStamp(0L, it) },
+    private val onBluetoothStep: (RfcommStamp, BluetoothStep) -> Unit = { _, _ -> },
     private val carSelectionProvider: (() -> RfcommCarSelection?)? = null,
     private val wifiCredentialHistory: () -> Iap2WifiCredentialHistory = { Iap2WifiCredentialHistory() },
+    private val onMfiResult: (Long, Boolean, () -> Boolean) -> Unit = { _, _, _ -> },
 ) {
 
     private val appContext = context.applicationContext
@@ -201,6 +205,7 @@ class Iap2Coordinator(
 
     val isRunning: Boolean get() = bluetooth?.isRunning == true
     internal val activeRegistration: Long? get() = bluetooth?.activeRegistration
+    internal val activeEndpointSource get() = bluetooth?.activeEndpointSource
     internal val endedRegistration: Long? get() = bluetooth?.endedRegistration
     val activePeerAddress: String? get() = bluetooth?.activePeerAddress
     val isSessionActive: Boolean get() = bluetooth?.isSessionActive == true
@@ -239,6 +244,10 @@ class Iap2Coordinator(
     fun keepIdentityOnly() = startTransport(false, null)
 
     internal fun prepareInbound(attempt: Long, peer: String?) { bluetooth?.prepareInbound(attempt, peer) }
+
+    internal fun claimStandbySteps(stamp: RfcommStamp, target: String?) {
+        bluetooth?.claimStandbySteps(stamp, target)
+    }
 
     internal fun cancelPreparedInbound(attempt: Long) { bluetooth?.cancelPreparedInbound(attempt) }
 
@@ -288,8 +297,10 @@ class Iap2Coordinator(
                     onEndpoint = { proposed -> endpointCallback?.invoke(proposed) == true },
                     onInboundSession = onInboundSession,
                     captureRfcommStamp = captureRfcommStamp,
+                    onBluetoothStep = onBluetoothStep,
                     carSelectionProvider = carSelectionProvider,
                     wifiCredentialHistory = wifiCredentialHistory,
+                    onMfiResult = onMfiResult,
                     onSessionEnded = { reason -> log("IAP2: 会话结束（$reason），继续监听/出站等待重连") },
                 )
             bluetooth = bt

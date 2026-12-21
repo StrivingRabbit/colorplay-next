@@ -103,6 +103,7 @@
         <package android:name="cn.kuwo.player" />
         <package android:name="com.spotify.music" />
         <package android:name="com.apple.android.music" />
+        <package android:name="com.google.android.apps.youtube.music" />
         <package android:name="cmccwm.mobilemusic" />
         <package android:name="com.huawei.music" />
         <package android:name="com.ss.android.ugc.aweme" />
@@ -181,6 +182,10 @@
             android:name=".autowake.HyperCarService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice|mediaPlayback|microphone" />
+        <service
+            android:name=".webcast.BrowserProjectionService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
         <service
             android:name=".yadea.YadeaProjectionService"
             android:exported="false"

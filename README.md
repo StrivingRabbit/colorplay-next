@@ -94,15 +94,16 @@ Alpha 用于提前体验自动合入的 HyperCar 新底座，可能存在连接�
 
 HyperCar 让 Android 手机连接无线 CarPlay 车机或雅迪仪表。你可以使用自绘车机界面，也可以投出手机自带的车联界面，包括小米 CarWith、OPPO / 真我 Car+ 和系统 CarLife+。
 
-[下载 APK](https://github.com/fw867/hypercar/releases/latest) · [Wiki 使用指南](https://github.com/fw867/hypercar/wiki) · [使用与开发文档](docs/README.md) · [验证范围](docs/VALIDATION.md) · [反馈问题](https://github.com/fw867/hypercar/issues)
+[官网](https://hypercar.cc/) · [下载 APK](https://github.com/fw867/hypercar/releases/latest) · [Wiki 使用指南](https://github.com/fw867/hypercar/wiki) · [使用与开发文档](docs/README.md) · [验证范围](docs/VALIDATION.md) · [反馈问题](https://github.com/fw867/hypercar/issues)
+
+![HyperCar 自绘车机首页，左侧为应用栏，中间为地图，右侧为音乐播放卡片](docs/images/carui-home-redacted.png)
+
+自绘车机首页（v0.1.0.699） · 地图已替换为示意图 · [更多界面示例](#界面示例)
+
+在「关于」页或启动更新提示中，可选「后台下载」或「浏览器下载」。后台下载时可以退出页面，在通知栏或「关于」页查看进度、取消下载。下载任务运行期间，断网后会持续自动重试，间隔逐步延长至 60 秒。服务器支持且能确认文件一致时从断点继续，否则重新下载。安装包校验通过后需手动确认安装，建议先断开投屏。
 
 [选择画面来源](#手机要求与画面来源) · [首次连接 CarPlay](#首次连接-carplay) · [雅迪仪表投屏](#雅迪仪表投屏) · [仪表地图与 HUD](#仪表地图与-hud) · [通话与语音](#通话与语音)
 
-## 近期进展
-
-- [0.1.0.689](https://github.com/fw867/hypercar/releases/tag/v0.1.0.689) 已加入液态玻璃界面和自绘模式下的微信通话实验。前几个版本还恢复了音乐卡片投屏，加入 Car+ 仪表地图和固定来电铃声。
-- **自绘 UI 动态帧率**会随画面变化调整实际输出。静止时减少重复编码，拖动地图时优先显示最新画面。[了解帧率策略](#显示与声音)
-- **0.1.0.690 开发版**增加仪表地图开关和 Shizuku 授权提示，改进 Car+ 过路口后的转向更新、虚拟屏识别和音频卡顿诊断。突破者 M2PRO 的主屏兼容方案仍待实车确认。下文按当前源码说明，安装包所含功能以[发布记录](https://github.com/fw867/hypercar/releases)为准。
 
 ## 注意事项
 
@@ -120,11 +121,11 @@ HyperCar 让 Android 手机连接无线 CarPlay 车机或雅迪仪表。你可�
 - **音乐控制**支持播放、暂停、切歌、播放器允许的收藏操作和连接时自动播放。车机订阅 iAP2 媒体信息并请求播放进度后，播放中每秒更新一次。
 - **音乐卡片投屏**支持在大窗口和首页之间续播。在手机「设置 → 自定义投屏应用」选择应用后，可从车机「更多应用」打开，返回首页在音乐卡片中继续使用，点卡片标题栏的放大按钮回到大窗口。关闭播放器投屏后恢复音乐卡片，音乐可继续播放。
 - **声音与通话**支持「自动」「PCM」「AAC 优先」和独立导航声道。支持的车机可播放固定来电铃声，使用车机麦克风和扬声器通话。详见[通话与语音](#通话与语音)。
-- **自动连接与诊断**支持指定目标车机、增强发现、待机通知和断线重连。诊断页可查看连接阶段、推流参数并导出日志。
+- **自动连接与诊断**支持指定目标车机、增强发现、待机通知和断线重连。待机时可在常驻通知中暂停或恢复监听，手动连接也会解除暂停。诊断页可查看连接阶段、推流参数并导出日志。
 
 ## 车机档案
 
-在「设置 → 我的车机」选择档案及目标设备。内置的 14 个档案离线可用，也可在 App 中更新远程档案。**档案列出的是参考平台，具体适配情况请查看[验证记录](docs/VALIDATION.md)。**
+在「设置 → 我的车机」选择档案及目标设备。内置的 16 个档案离线可用，也可在 App 中更新远程档案。**档案列出的是参考平台，具体适配情况请查看[验证记录](docs/VALIDATION.md)。**
 
 | 设置中的档案 | 适配对象 | 连接特点 |
 |---|---|---|
@@ -133,14 +134,17 @@ HyperCar 让 Android 手机连接无线 CarPlay 车机或雅迪仪表。你可�
 | **BMW ID6** | NBT Evo | 音频与主屏就绪后激活会话。已配对的目标车机声明 iAP2 时可尝试一次主动连接 |
 | **大众 Volkswagen** | VW4131 / VW4211，参考 ID.7、帕萨特 2025 | 保持蓝牙与车机 Wi-Fi，等待本轮 CarPlay 邀请 |
 | **Audi MIB3** | MMI 6318 / 9310 / 3315 | 支持 mDNS 发现和晚到的 `0x4301` 端点 |
+| **Audi HCP3** | A5L / E3 1.2、保时捷 Macan Electric | 用户反馈 Galaxy S24+ 搭配 Macan Electric 在 0.1.0.699 连接成功，A5L 仍待验证。默认关闭主动 EA 会话，控制连接建立后保留蓝牙音频，支持三档对照。 |
 | **奔驰 Mercedes-Benz** | MBUX（MB_D-PP / MB_E-P） | 保留蓝牙，画面和音频按车机声明协商 |
 | **雪铁龙 Citroën 通用** | 参考凡尔赛 C5 X（Marelli） | 保留蓝牙，等待车机发起 CarPlay |
+| **雪铁龙 Citroën Visteon** | Crony 1.2（`CITROEN_CAR`） | 由车机发起蓝牙连接，iAP2 v1 先完成 MFi 认证再识别 |
 | **丰田 Toyota** | 威兰达（航盛 T1-5500） | 等待车机发来本轮 CarPlay 端点或连接邀请 |
 | **林肯 Lincoln 通用** | 以航海家延锋伟世通 SYNC4 为蓝本 | 由车机主动拨入，等待本轮 CarPlay 端点或连接邀请 |
 | **本田通用** | 阿尔派 HFT1（8A250-30A） | 以该平台为参考，首次连接按车机提示配对，兼容性待实车确认 |
 | **凯迪拉克 Cadillac 通用** | 2024 款 CT4（GM / Cinemo） | 保留蓝牙通话与媒体连接，由手机主动建立 iAP2。先启动 HyperCar 连接，再在车机添加新设备 |
 | **通用（0.27）** | 未单独适配的接收端 | 优先通过 mDNS 找端点，找不到时尝试 7000 端口 |
-| **通用摩托车** | 突破者 M2PRO | 使用 H.264，暂不转发音频。开发版仅对已确认身份的 M2PRO 预建主屏连接，等待车机请求关键帧后发画面。[实车验证进展](https://github.com/fw867/hypercar/issues/320) |
+| **无线 CarPlay Box** | 无线转接盒 | 在「通用」中选择，配对盒子的蓝牙。针对黑屏和触摸无响应，使用 H.264 和实时音频。[待实车验证](https://github.com/fw867/hypercar/issues/340) |
+| **通用摩托车** | 突破者 M2PRO | 使用 H.264，不向车机转发音频。CarWith 优先使用手机蓝牙耳机，支持耳机本地回放。开发版仅对已确认身份的 M2PRO 预建主屏连接，等待车机请求关键帧后发画面。[实车验证进展](https://github.com/fw867/hypercar/issues/320) |
 | **WinPlay** | WinPlay、DiPlay | 按接收端实际声明协商画面、触摸及副屏能力 |
 
 按车机硬件平台选择档案，IDC23 使用 BMW ID9，NBT Evo 使用 BMW ID6。未知车型可从「通用（0.27）」开始。各档案的适配情况和实际验证结果见[车机档案](docs/HEADUNIT-PROFILES.md)和[验证记录](docs/VALIDATION.md)。
@@ -241,12 +245,8 @@ P2P 组网、手机预览触控、车辆蓝牙音频和息屏续连仍需按仪�
 
 ## 界面示例
 
-以下为自绘界面示例，部分样式随版本更新。首页地图已替换为占位图，隐藏真实位置、地名和导航路线。
-
-![自绘首页示例](docs/images/carui-home-redacted.png)
-
 <details>
-<summary>更多界面示例</summary>
+<summary>查看导航与音乐设置、车机主题和更多应用</summary>
 
 ![自绘 UI 导航与音乐设置](docs/images/carui-settings.png)
 
@@ -282,6 +282,8 @@ pwsh -File tools\build-local.ps1 -SkipRust
 ## 文档与反馈
 
 从[文档索引](docs/README.md)进入完整说明；排查连接看[连接诊断](docs/HANDSHAKE-DIAGNOSTICS.md)，实际通过范围看[验证记录](docs/VALIDATION.md)，参考项目见[参考资料](docs/REFERENCE-REVIEW.md)。
+
+排查 MFi 证书失败时，请开启日志记录，复现后在同一次运行中点「诊断 → 导出 → 附带证书导出」。TXT 末尾的 `MFI-CERT` 段包含原始公开证书，可能带有车机唯一标识，建议将导出的 TXT 文件作为邮件附件发送至 [fw867@163.com](mailto:fw867@163.com)，请勿公开上传。普通导出、复制和一键反馈不附带该段。清空日志或进程退出后，内存中的证书会清除。
 
 [提交问题](https://github.com/fw867/hypercar/issues)时请注明 App 版本、手机型号与系统版本、车机型号与档案、画面来源、首连或重连、复现步骤和故障时间。请附「诊断」页导出的完整 TXT 日志，分享前移除设备标识、Wi-Fi 信息、路线和认证内容。
 

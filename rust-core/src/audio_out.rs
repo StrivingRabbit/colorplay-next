@@ -345,6 +345,9 @@ pub struct AudioOut {
     media_recovery_fade: Option<MediaRecoveryFade>,
     pub(crate) scheduled_main_clock: bool,
     nbt_synced_generation: Option<u64>,
+    last_feedback_resync_sample_ns: u64,
+    last_feedback_resync_at: Option<Instant>,
+    feedback_resync_pending: bool,
     pub(crate) realtime_flush_enabled: bool,
     pub(crate) main_playback_generation: Option<u64>,
     media_timestamp_floor: Option<u32>,
@@ -396,6 +399,9 @@ pub struct AudioOut {
     pub(crate) aac_queue_dropped_frames: u64,
     opus: Option<crate::opus_encode::OpusEncoder>,
     speech_pcm: bool,
+    // Position of the next type 101 PCM sample within a 48 kHz source frame,
+    // expressed in units of 1 / sample_rate. No audio is retained between prompts.
+    navigation_pcm_phase: Option<u32>,
     pub(crate) navigation_eld: Option<crate::navigation_eld::NavigationEncoder>,
     aac_needs_reset: bool,
     sample_rate: u32,
@@ -435,6 +441,9 @@ impl AudioOut {
             media_recovery_fade: None,
             scheduled_main_clock: false,
             nbt_synced_generation: None,
+            last_feedback_resync_sample_ns: 0,
+            last_feedback_resync_at: None,
+            feedback_resync_pending: false,
             realtime_flush_enabled: false,
             main_playback_generation: None,
             media_timestamp_floor: None,
@@ -478,6 +487,7 @@ impl AudioOut {
             aac_queue_dropped_frames: 0,
             opus: None,
             speech_pcm: false,
+            navigation_pcm_phase: None,
             navigation_eld: None,
             aac_needs_reset: false,
             sample_rate: 48000,
@@ -546,6 +556,12 @@ impl AudioOut {
     pub(crate) fn install_speech_pcm(&mut self) {
         self.sample_rate = 24_000;
         self.speech_pcm = true;
+    }
+    pub(crate) fn install_navigation_pcm(&mut self, rate: u32) {
+        debug_assert_eq!(self.pt, 101);
+        debug_assert!(matches!(rate, 48_000 | 44_100));
+        self.sample_rate = rate;
+        self.navigation_pcm_phase = Some(0);
     }
     pub(crate) fn set_resend_active(&self, active: bool) {
         if let Some(observer) = &self.control_observer { observer.set_resend_active(active); }
@@ -687,9 +703,15 @@ impl AudioOut {
         self.rtp_position = Some((Arc::default(), ownership.subscribe()));
     }
 
+    pub(crate) fn trace_box_sync(&self) {
+        if let Some((position, _)) = &self.rtp_position {
+            position.box_sync.get_or_init(Default::default);
+        }
+    }
+
     pub(crate) fn enable_nbt_media_resume(&mut self) {
         self.nbt_synced_generation = self.rtp_ownership().map(|state| {
-            if !state.owned && state.lost_at.is_some() { state.losses.wrapping_sub(1) } else { state.losses }
+            if !state.owned { state.losses.wrapping_sub(1) } else { state.losses }
         });
     }
 
@@ -757,7 +779,7 @@ impl AudioOut {
     }
 
     fn is_aac(&self) -> bool { matches!(self.pt, 102 | 103) && self.opus.is_none() }
-    pub fn codec_name(&self) -> &'static str { if self.opus.is_some() { "OPUS" } else if self.navigation_eld.is_some() { "AAC-ELD" } else if self.is_aac() { "AAC" } else if self.pt==100 { "PCM" } else { "" } }
+    pub fn codec_name(&self) -> &'static str { if self.opus.is_some() { "OPUS" } else if self.navigation_eld.is_some() { "AAC-ELD" } else if self.is_aac() { "AAC" } else if self.pt==100 || self.navigation_pcm_phase.is_some() { "PCM" } else { "" } }
     pub fn payload_bytes_sent(&self) -> u64 {
         match &self.transport {
             AudioTransport::Buffered(link) => link.payload_bytes,
@@ -934,10 +956,60 @@ impl AudioOut {
         true
     }
 
+    // Input queues are always 48 kHz stereo. At 44.1 kHz a 352-sample packet
+    // consumes 383 or 384 frames. Count by samples, even when skipping late ticks.
+    pub(crate) fn aux_source_frames(&self, packets: u64) -> u64 {
+        let phase = u128::from(self.navigation_pcm_phase.unwrap_or(0));
+        ((phase + u128::from(packets) * self.samples_per_packet() as u128 * 48_000)
+            / u128::from(self.sample_rate)) as u64
+    }
+
+    pub(crate) fn take_aux_frame(&self, queue: &mut VecDeque<i16>) -> Vec<i16> {
+        if queue.is_empty() { return Vec::new(); }
+        let count = (self.aux_source_frames(1) as usize * CHANNELS).min(queue.len());
+        let lookahead = self.navigation_pcm_phase.is_some() && self.sample_rate != 48_000;
+        let mut frame = Vec::with_capacity(count + if lookahead { CHANNELS } else { 0 });
+        frame.extend(queue.drain(..count));
+        if lookahead {
+            // Interpolate across packet boundaries, without consuming the next frame twice.
+            frame.extend(queue.iter().take(CHANNELS).copied());
+        }
+        frame
+    }
+
+    pub(crate) fn skip_aux_packets(&mut self, packets: u64) {
+        let samples = packets * self.samples_per_packet() as u64;
+        if let Some(phase) = &mut self.navigation_pcm_phase {
+            *phase = ((u128::from(*phase) + u128::from(samples) * 48_000) % u128::from(self.sample_rate)) as u32;
+        }
+        self.skip_source_frames(if self.opus.is_some() { self.aux_source_frames(packets) } else { samples });
+    }
+
     pub(crate) async fn send_aux_pcm(&mut self, frames: &mut Vec<i16>) -> std::io::Result<()> {
         if let Some(eld) = self.navigation_eld.as_mut() {
             let au = eld.encode(frames)?;
             self.send_payload(&au, crate::call_aac_eld::SAMPLES_PER_AU as u32, None).await
+        } else if let Some(phase) = &mut self.navigation_pcm_phase {
+            let stereo_sum = |index: usize| {
+                let start = index * CHANNELS;
+                frames.get(start..start + CHANNELS).map_or(0, |pair| i64::from(pair[0]) + i64::from(pair[1]))
+            };
+            let rate = self.sample_rate;
+            let mut payload = [0; SAMPLES_PER_PACKET * 2];
+            for sample in payload.chunks_exact_mut(2) {
+                let index = (*phase / rate) as usize;
+                let fraction = *phase % rate;
+                let sum = if fraction == 0 {
+                    stereo_sum(index) / 2
+                } else {
+                    (stereo_sum(index) * i64::from(rate - fraction) + stereo_sum(index + 1) * i64::from(fraction))
+                        / (2 * i64::from(rate))
+                };
+                sample.copy_from_slice(&(sum as i16).to_be_bytes());
+                *phase += 48_000;
+            }
+            *phase %= rate;
+            self.send_payload(&payload, SAMPLES_PER_PACKET as u32, None).await
         } else if self.speech_pcm {
             let samples = self.samples_per_packet();
             // Each 24 kHz mono sample covers two stereo frames from the 48 kHz mixer.
@@ -1002,9 +1074,47 @@ impl AudioOut {
         self.uses_realtime_pcm() || self.uses_realtime_aac_worker()
     }
 
+    fn resync_realtime_audio_from_feedback(&mut self, rtp_generation: Option<u64>) {
+        let is_aac = self.uses_realtime_aac_worker();
+        if (!self.uses_realtime_pcm() && !is_aac) || !self.owns_audio() { return; }
+        let Some(generation) = rtp_generation else { return; };
+        if self.last_feedback_resync_at.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) { return; }
+        let Some(reading) = self.rtp_position.as_ref().and_then(|(pos, _)| pos.receiver_reading(generation)) else { return; };
+        if reading.mono_ns <= self.last_feedback_resync_sample_ns { return; }
+        let now_ns = crate::timing::monotonic_nanos();
+        let age_ns = now_ns.saturating_sub(reading.mono_ns);
+        if age_ns > 2_000_000_000 { return; }
+        let elapsed_frames = (age_ns as u128 * u128::from(self.sample_rate) / 1_000_000_000) as u32;
+        let receiver_now = reading.sample.wrapping_add(elapsed_frames);
+        let current_ts = if is_aac { self.aac_input_ts } else { self.ts };
+        let ahead = current_ts.wrapping_sub(receiver_now) as i32;
+        let lag_threshold = -(self.sample_rate as i32 / 10);
+        if ahead >= lag_threshold { return; }
+        let target_ts = receiver_now.wrapping_add(self.sample_rate / 2);
+        if is_aac {
+            self.aac_input_ts = target_ts;
+            self.media_timestamp_floor = Some(target_ts);
+        } else {
+            self.ts = target_ts;
+        }
+        self.marker_pending = true;
+        if self.nbt_synced_generation.is_some() {
+            self.nbt_synced_generation = Some(generation.wrapping_sub(1));
+        } else {
+            self.feedback_resync_pending = true;
+        }
+        self.last_feedback_resync_sample_ns = reading.mono_ns;
+        self.last_feedback_resync_at = Some(Instant::now());
+        crate::emit_log(&format!(
+            "AUDIO-RESYNC: receiver sampleTime ahead of RTP type={} (ahead={ahead} frames, receiver_now={receiver_now}); jumping ts {current_ts} -> {target_ts}",
+            self.pt
+        ));
+    }
+
     pub(crate) async fn send_main_tick_with_recovery(&mut self, frames: &[i16], generation: Option<u64>,
         recover_until: Option<Instant>, due: Instant, rtp_generation: Option<u64>,
         mix: Option<MainAudioMix<'_>>) -> std::io::Result<()> {
+        self.resync_realtime_audio_from_feedback(rtp_generation);
         // The mixer has already advanced missed slots. Each frame presented here
         // consumes source time even if the grant is lost before the UDP syscall or
         // AAC admission. For AAC the wire clock follows the actual encoded AU.
@@ -1591,9 +1701,11 @@ impl AudioOut {
             return Ok(true);
         }
         let nbt_resume = self.nbt_synced_generation.zip(rtp_generation).is_some_and(|(synced, current)| synced != current);
+        let feedback_resync = self.feedback_resync_pending;
+        let immediate_sync = nbt_resume || feedback_resync;
         let mut header = [0u8; RTP_HEADER_LEN];
         header[0] = 0x80;
-        header[1] = (self.pt & 0x7f) | if self.marker_pending || nbt_resume { 0x80 } else { 0 };
+        header[1] = (self.pt & 0x7f) | if self.marker_pending || immediate_sync { 0x80 } else { 0 };
         header[2..4].copy_from_slice(&self.seq.to_be_bytes());
         header[4..8].copy_from_slice(&self.ts.to_be_bytes());
         let rtp = RtpHeader { marker: header[1] & 0x80 != 0, seq: self.seq, rtp_ts: self.ts };
@@ -1623,7 +1735,7 @@ impl AudioOut {
             // The mixer or encoder may have met the deadline before waiting on ownership
             // or sealing RTP. Expiration here must not consume a sequence or AEAD nonce.
             if deadline.is_some_and(|at| Instant::now() >= at) { return Ok(false); }
-            if nbt_resume {
+            if immediate_sync {
                 // Use the first current PCM packet or encoded AU as the new anchor.
                 // The grant stays locked through both datagrams, so a stale packet
                 // cannot announce a new anchor after another take or return.
@@ -1669,6 +1781,9 @@ impl AudioOut {
         }
         if sent.as_ref().is_ok_and(|bytes| *bytes == wire.len()) {
             self.record_media_rtp(rtp_generation, rtp.rtp_ts);
+            if feedback_resync && resume_sync.as_ref().is_none_or(|result| result.is_ok()) {
+                self.feedback_resync_pending = false;
+            }
             if nbt_resume && resume_sync.as_ref().is_none_or(|result| result.is_ok()) {
                 self.nbt_synced_generation = rtp_generation;
                 crate::emit_log(&format!("AUDIO-RESUME: NBT retained={:?} type={} generation={rtp_generation:?} rate={} rtp={} sync={}",
@@ -1784,6 +1899,12 @@ impl AudioOut {
             result
         } else { write() };
         drop(owner);
+        if let (Some((position, _)), Some(generation)) = (&self.rtp_position, rtp_generation) {
+            if let Some(mut slot) = position.box_sync.get().and_then(|sync| sync.try_lock()) {
+                *slot = Some(crate::audio_diagnostics::BoxSync { generation, rtp: rtp_ts, ntp_ns: ntp_nanos,
+                    sent: result.as_ref().is_ok_and(|n| *n == packet.len()) });
+            }
+        }
         if let Some(d4) = &mut self.d4 { d4.written(&result, packet.len()); }
         if let (Some(trace), Some(generation)) = (&mut self.resume_trace, generation) {
             trace.observe_unborrow(generation, true);
@@ -1835,6 +1956,48 @@ impl AudioOut {
 mod opus_output_tests {
     use super::*;
     use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+    #[tokio::test]
+    async fn navigation_pcm_downmix_resampling_and_skips_keep_the_declared_rtp_clock() {
+        for rate in [48_000u32, 44_100] {
+            let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            data.connect(receiver.local_addr().unwrap()).await.unwrap();
+            let key = [3; 32];
+            let mut output = AudioOut::new(data, None, key, 101);
+            output.install_navigation_pcm(rate);
+            assert_eq!(output.codec_name(), "PCM");
+            assert_eq!(output.samples_per_packet(), 352);
+            assert_eq!(output.sample_rate(), rate);
+            let mut queue = (0i16..5000).flat_map(|n| [n - 1000, n + 1000]).collect::<VecDeque<_>>();
+            for (seq, slot) in [(0, 0), (1, 1), (2, 2), (3, 6)] {
+                if slot == 6 {
+                    queue.drain(..output.aux_source_frames(3) as usize * 2);
+                    output.skip_aux_packets(3);
+                }
+                let mut frame = output.take_aux_frame(&mut queue);
+                output.send_aux_pcm(&mut frame).await.unwrap();
+                let mut packet = [0; 1024];
+                let n = tokio::time::timeout(Duration::from_secs(1), receiver.recv(&mut packet)).await.unwrap().unwrap();
+                assert_eq!(packet[1] & 127, 101);
+                assert_eq!(packet[1] >> 7, u8::from(slot == 0 || slot == 6));
+                assert_eq!(u32::from_be_bytes(packet[4..8].try_into().unwrap()), slot * 352);
+                let plain = crate::crypto::chacha_open(&key, &nonce64(seq), &packet[12..n-8], &packet[4..12]).unwrap();
+                assert_eq!(plain.len(), 704);
+                for (index, sample) in plain.chunks_exact(2).enumerate() {
+                    let expected = (slot * 352 + index as u32) * 48_000 / rate;
+                    assert_eq!(i16::from_be_bytes(sample.try_into().unwrap()), expected as i16);
+                }
+                assert_eq!(queue.len() / 2, 5000 - ((slot + 1) * 352 * 48_000 / rate) as usize);
+            }
+            let remaining = 147 - 7;
+            assert_eq!(5000 - queue.len() / 2 + output.aux_source_frames(remaining) as usize,
+                147 * 352 * 48_000 / rate as usize);
+            output.skip_aux_packets(remaining);
+            assert_eq!(output.next_rtp_timestamp(), 147 * 352);
+            assert_eq!(output.navigation_pcm_phase, Some(0));
+        }
+    }
+
     #[tokio::test]
     async fn opus_rtp_uses_negotiated_rate_spf_payload_type_aead_and_sync() {
         for (rate,frames,pt) in [(24000,480,100),(48000,960,101)] {

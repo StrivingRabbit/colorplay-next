@@ -55,6 +55,12 @@ import io.github.hypercar.settings.VideoReceiverTarget
 import io.github.hypercar.session.CarWithSourceProvider
 import io.github.hypercar.session.PairingEvidence
 import io.github.hypercar.session.StartupReadiness
+import android.provider.Settings
+import android.content.Intent
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.ui.components.CapsuleButton
 import io.github.hypercar.ui.components.GlassPanel
 import io.github.hypercar.ui.components.floatingChromeTopPadding
 import io.github.hypercar.ui.components.PermissionChecklistCard
@@ -131,9 +137,12 @@ fun HomeScreen(
                     snapshot.link is io.github.hypercar.core.LinkState.Negotiating)
             val ctx = androidx.compose.ui.platform.LocalContext.current
             if (!startup.bluetoothEnabled || !startup.wifiEnabled) {
-                io.github.hypercar.ui.components.CapsuleButton(stringResource(R.string.phone_turn_on_bluetooth_wi_fi), onClick = {
-                    ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS))
-                }, modifier = Modifier.fillMaxWidth(), filled = false)
+                for ((label, action) in startup.radioSettingsEntries()) {
+                    CapsuleButton(stringResource(label), onClick = {
+                        runCatching { ctx.startActivity(Intent(action)) }
+                            .recoverCatching { ctx.startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                    }, modifier = Modifier.fillMaxWidth(), filled = false)
+                }
             }
         }
     }
@@ -168,7 +177,7 @@ fun HomeScreen(
                     StatusHeroCard(
                         startEnabled = startup.manualReady && selection.profile != null,
                         startBlockReason = startBlockReason,
-                        link = snapshot.link,
+                        link = snapshot.homeLink,
                         connectionAttemptId = snapshot.connectionAttemptId,
                         autoConnectEnabled = autoConnect,
                         onStartClick = onStart,
@@ -179,6 +188,8 @@ fun HomeScreen(
                         profileLabel = profileLabel,
                         badgeKey = badgeKey,
                     )
+                    CarLifeHelpCard(snapshot)
+                    ReceiverPairingRecoveryCard(snapshot, onStop)
                     StatGrid(
                         snapshot = snapshot,
                         onOpenShizuku = onOpenShizukuSettings,
@@ -215,7 +226,7 @@ fun HomeScreen(
                 StatusHeroCard(
                     startEnabled = startup.manualReady && selection.profile != null,
                     startBlockReason = startBlockReason,
-                    link = snapshot.link,
+                    link = snapshot.homeLink,
                     connectionAttemptId = snapshot.connectionAttemptId,
                     autoConnectEnabled = autoConnect,
                     onStartClick = onStart,
@@ -226,6 +237,8 @@ fun HomeScreen(
                     profileLabel = profileLabel,
                     badgeKey = badgeKey,
                 )
+                CarLifeHelpCard(snapshot)
+                ReceiverPairingRecoveryCard(snapshot, onStop)
                 // 四枚状态芯片改成 2×2：原来单行横滑，Shizuku 在窄屏上被挤出屏幕
                 StatGrid(
                     snapshot = snapshot,
@@ -241,6 +254,65 @@ fun HomeScreen(
                 Spacer(modifier = Modifier.height(8.dp))
             }
         }
+    }
+}
+
+@Composable
+private fun CarLifeHelpCard(snapshot: SessionSnapshot) {
+    val jovi = snapshot.showJoviHelp
+    if (!jovi && !snapshot.showCarLifeHelp) return
+    GlassPanel(modifier = Modifier.fillMaxWidth()) {
+        Text(stringResource(if (jovi) R.string.phone_jovi_waiting_desktop else R.string.phone_carlife_waiting_video),
+            style = MaterialTheme.typography.titleMedium,
+            color = AmberWarning)
+        Text(stringResource(if (jovi) R.string.phone_jovi_check_desktop else R.string.phone_carlife_wireless_instructions),
+            style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary, modifier = Modifier.padding(vertical = 8.dp))
+        SystemCarLifeSettingsShortcut(enabled = true, showFallback = true, filled = false, showJoviGuide = true)
+    }
+}
+
+@Composable
+private fun ReceiverPairingRecoveryCard(snapshot: SessionSnapshot, onStop: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val recovery = snapshot.receiverPairingRecovery ?: return
+    if (recovery.attempt != snapshot.connectionAttemptId || snapshot.link is LinkState.Connected) return
+    val context = LocalContext.current
+    val canReset = snapshot.canResetPairing(recovery)
+    var confirm by remember(recovery) { mutableStateOf(false) }
+    var resetting by remember(recovery) { mutableStateOf(false) }
+    val name = recovery.name ?: recovery.receiver ?: stringResource(R.string.phone_unnamed_device)
+    GlassPanel(modifier = Modifier.fillMaxWidth()) {
+        Text(stringResource(R.string.phone_pairing_proof_failed), style = MaterialTheme.typography.titleMedium,
+            color = AmberWarning)
+        val detail = when {
+            recovery.receiver == null -> stringResource(R.string.phone_pairing_recovery_unknown)
+            canReset -> stringResource(R.string.phone_pairing_recovery_ready, name)
+            else -> stringResource(R.string.phone_pairing_recovery_stop_first, name)
+        }
+        Text(detail, style = MaterialTheme.typography.bodySmall, color = TextSecondary,
+            modifier = Modifier.padding(top = 6.dp))
+        if (recovery.receiver != null && (canReset || snapshot.link is LinkState.Negotiating)) {
+            CapsuleButton(
+                text = stringResource(if (canReset) R.string.phone_reset_head_unit_pairing else R.string.phone_stop),
+                onClick = { if (canReset) confirm = true else onStop() },
+                enabled = !resetting,
+                modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                filled = false,
+            )
+        }
+    }
+    if (confirm && canReset) {
+        ResetPairingDialog(targetName = name, onDismiss = { confirm = false }, onConfirm = {
+            confirm = false
+            resetting = true
+            scope.launch {
+                try {
+                    val result = HyperCarRepo.resetPairingFromFailure(recovery)
+                    android.widget.Toast.makeText(context, result.localizedStatus(context), android.widget.Toast.LENGTH_LONG).show()
+                } finally { resetting = false }
+            }
+        })
     }
 }
 
@@ -424,3 +496,8 @@ private fun PairingGuideStep(title: String, description: String) {
 
 
 
+
+internal fun StartupReadiness.radioSettingsEntries(): List<Pair<Int, String>> = buildList {
+    if (!bluetoothEnabled) add(R.string.phone_open_bluetooth_settings to Settings.ACTION_BLUETOOTH_SETTINGS)
+    if (!wifiEnabled) add(R.string.phone_open_wifi_settings to Settings.ACTION_WIFI_SETTINGS)
+}

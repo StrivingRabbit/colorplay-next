@@ -28,6 +28,7 @@ object RustCoreBridge {
     interface SocketProvider {
         fun pairingRecoveryPending(): Boolean = false
         fun pairingRecoveryAllowed(begin: Boolean, wifiIapId: Long): Boolean = false
+        fun pairingRecoveryBluetooth(): Boolean = false
         fun openTcpFd(host: String, port: Int, timeoutMs: Int): Int
         /** port=0 binds an ephemeral, network-scoped receive socket without connecting a peer. */
         fun openUdpFd(host: String, port: Int): Int
@@ -45,9 +46,12 @@ object RustCoreBridge {
 
         fun onLog(line: String)
         fun onQueuedMediaDiagnostic(line: String, eventWallMs: Long) = onLog(line)
-        fun onCarWithReopen(attempt: Long, startup: Boolean, ticket: Long) {}
+        fun onCarWithReopen(attempt: Long, startup: Boolean, ticket: Long) =
+            onCarWithReopenForEngine(attempt, startup, ticket, 0L)
+        fun onCarWithReopenForEngine(attempt: Long, startup: Boolean, ticket: Long, hintOwner: Long) {}
         fun onPipeline(json: String) {}
         fun onEventChannel(rtsp: Long, uptime: Long, cause: String, videoTcp: String) {}
+        fun onCarLifeMedia(json: String) {}
         fun onCarWithNavigation(token: Long, json: String) {
             io.github.hypercar.navigation.CarWithNavigation.receive(token, json)
         }
@@ -64,6 +68,8 @@ object RustCoreBridge {
         /** Called at native receipt, before the input queue; running the result delivers it later. */
         fun prepareMediaKeyInput(usage: Int): Runnable = prepareMediaKey(usage).let { action -> Runnable { action() } }
         fun onReceiverAudioTake(taken: Boolean) {}
+        /** CarWith PCM16. An empty buffer clears the lane, except channels=1 drains TTS. */
+        fun onM2ProAudio(tts: Boolean, rate: Int, channels: Int, pcm: ByteArray) {}
         /** Voice button routed to the phone assistant only for the self-rendered source. */
         fun onVoiceAssistant() {}
         /** Authenticated type107 PCM16 mono, scoped to one capture; empty/end closes its pipe. */
@@ -83,8 +89,10 @@ object RustCoreBridge {
             io.github.hypercar.iap2.WifiIap2Bridge.start(id, deviceId, deviceName, profileId)
         }
         fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long = 0,
-            receivedAtMillis: Long = System.nanoTime() / 1_000_000, eventChannel: Boolean = true): Boolean =
-            io.github.hypercar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck, receivedAtMillis, eventChannel)
+            receivedAtMillis: Long = System.nanoTime() / 1_000_000, eventChannel: Boolean = true,
+            standalone: Boolean = false, replyGeneration: Long = -1L): Boolean =
+            io.github.hypercar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck, receivedAtMillis,
+                eventChannel, standalone, replyGeneration)
         fun acquireHudIap2Write(id: Long, generation: Long, ticket: Long): Long =
             io.github.hypercar.navigation.HudSourceWrites.acquireIfCurrent {
                 io.github.hypercar.iap2.WifiIap2Bridge.canStartHudWrite(id, generation, ticket)
@@ -167,6 +175,7 @@ object RustCoreBridge {
     external fun nativeCarWithInitialLaunchFinished(owner: Long)
     external fun nativeCarWithNeedsInitialEntry(owner: Long): Boolean
     external fun nativeCarWithReopenCurrent(owner: Long, ticket: Long): Boolean
+    external fun nativeSystemListenerRefused(owner: Long, ticket: Long): Boolean
     external fun nativeCarWithSubmitReopen(owner: Long, ticket: Long): Boolean
     external fun nativeCarWithFinishReopen(owner: Long, ticket: Long)
 
@@ -205,8 +214,14 @@ object RustCoreBridge {
     /** Capture the native engine generation; zero means no input receiver. */
     external fun nativeVoiceKeyToken(): Long
     external fun nativeCancelMicrophone(token: Long): Boolean
+    external fun nativeStartSelfVoice(owner: Long, token: Long): Boolean
+    external fun nativeStartVoiceAudio(owner: Long, rate: Int, channels: Int): Boolean
+    external fun nativePushVoiceAudioPcm(owner: Long, pcm: ShortArray, rate: Int, channels: Int): Boolean
+    external fun nativeStopVoiceAudio(owner: Long): Boolean
     /** iAP2 voice edges share the AirPlay requestSiri/HID state machine. */
     external fun nativeSendVoiceKey(token: Long, action: Int, wifiIap2: Boolean): Boolean
+    /** CarWith-only phone control fallback (e.g. BMW ID8.5 iAP2 AcceptCall/EndCall). */
+    external fun nativeSendPhoneKey(token: Long, usage: Int): Boolean
 
     external fun nativeStop()
     /** 主动退出：有界等待 TEARDOWN 和旧引擎资源释放，不用于网络丢失或蓝牙交接。 */

@@ -27,10 +27,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
@@ -58,11 +60,14 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
         "toyota" in identity || "丰田" in identity -> "Toyota"
         "lincoln" in identity || "林肯" in identity -> "Lincoln"
         "honda" in identity || "本田" in identity -> "Honda"
+        "hyundai" in identity || "现代" in identity -> "Hyundai"
         "cadillac" in identity || "凯迪拉克" in identity -> "Cadillac"
+        "lantonda" in identity || "联安通达" in identity -> "Lantonda"
         "winplay" in identity || "diplay" in identity -> "desktop"
         else -> "generic"
     }
     val icon = when {
+        badgeKey == HeadUnitPicker.BROWSER_BADGE -> ImageVector.vectorResource(R.drawable.ic_browser_projection)
         badgeKey == HeadUnitPicker.ELECTRIC_VEHICLE_GROUP -> Icons.Rounded.ElectricScooter
         badgeKey == HeadUnitProfiles.MOTORCYCLE_ID -> Icons.Rounded.TwoWheeler
         brand == "desktop" -> Icons.Rounded.DesktopWindows
@@ -72,7 +77,8 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
     val dark = LocalAppPalette.current.dark
     val frame = if (framed) Modifier.background(
         if (icon != null) SurfaceInset else Color(0xFF17202C), RoundedCornerShape(12.dp))
-        .border(1.dp, StrokeGlass.copy(alpha = 0.65f), RoundedCornerShape(12.dp)).padding(6.dp) else Modifier
+        .border(1.dp, StrokeGlass.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+        .padding(if (brand == "Lantonda") 3.dp else 6.dp) else Modifier
     val description = if (icon != null) label else stringResource(
         R.string.phone_brand_logo, if (brand == "Yadea") stringResource(R.string.phone_brand_yadea) else brand,
     )
@@ -95,6 +101,10 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
             Image(painterResource(R.drawable.ic_brand_cadillac), contentDescription = null,
                 modifier = Modifier.size(size * 0.78f),
                 colorFilter = ColorFilter.tint(if (framed || dark) Color.White else Color.Black))
+        } else if (brand == "Lantonda") {
+            Image(painterResource(R.drawable.ic_brand_lantonda), contentDescription = null,
+                modifier = Modifier.size(size),
+                colorFilter = if (framed || dark) ColorFilter.tint(Color(0xFF9FCFFF)) else null)
         } else {
             Canvas(Modifier.size(size)) {
                 val chrome = if (framed || dark) listOf(Color(0xFFF9FAFC), Color(0xFF8E9AA9), Color(0xFFE6EBF2))
@@ -204,6 +214,30 @@ fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier
                             }
                             drawPath(outline, silver, style = Stroke(2.5f))
                             drawPath(h, silver)
+                        }
+                        "Hyundai" -> {
+                            val oval = Path().apply { addOval(Rect(4f, 14f, 60f, 50f)) }
+                            clipPath(oval) {
+                                // Iconic slanted italic H inside horizontal oval (180-degree symmetric).
+                                val h = Path().apply {
+                                    moveTo(23.5f, 13f)
+                                    lineTo(31f, 13f)
+                                    quadraticTo(27.5f, 22f, 26f, 28.5f)
+                                    quadraticTo(33.5f, 27.5f, 40.5f, 22f)
+                                    lineTo(44.5f, 13f)
+                                    lineTo(52f, 13f)
+                                    quadraticTo(45f, 32f, 40.5f, 51f)
+                                    lineTo(33f, 51f)
+                                    quadraticTo(36.5f, 42f, 38f, 35.5f)
+                                    quadraticTo(30.5f, 36.5f, 23.5f, 42f)
+                                    lineTo(19.5f, 51f)
+                                    lineTo(12f, 51f)
+                                    quadraticTo(19f, 32f, 23.5f, 13f)
+                                    close()
+                                }
+                                drawPath(h, silver)
+                            }
+                            drawOval(silver, Offset(4f, 14f), Size(56f, 36f), style = Stroke(3f))
                         }
                     }
                 }

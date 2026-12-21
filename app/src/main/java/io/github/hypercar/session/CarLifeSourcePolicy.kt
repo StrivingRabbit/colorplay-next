@@ -11,6 +11,8 @@ import io.github.hypercar.settings.SettingsStore
 internal object CarLifeSourcePolicy {
     fun isSystem(source: String) = source == "system_carlife" || io.github.hypercar.carplus.CarPlusSource.matches(source)
     fun isGateway(source: String) = source == "carwith" || isSystem(source)
+    fun receiverTheme(source: String, provider: CarWithSourceProvider?) =
+        source == "system_carlife" || source == "carwith" && provider == CarWithSourceProvider.Xiaomi
     fun allowsInstrumentMap(source: String, provider: CarWithSourceProvider?) =
         source == "carwith" && (provider == CarWithSourceProvider.Xiaomi || provider == CarWithSourceProvider.Oppo)
 
@@ -39,6 +41,10 @@ internal object CarLifeSourcePolicy {
 
     fun recoverMissingFirstFrame(source: String, profile: HeadUnitProfile, provider: CarWithSourceProvider?) =
         source == "carwith" && profile.id == HeadUnitProfiles.GENERIC.id && provider == CarWithSourceProvider.Xiaomi
+
+    fun recoverHonorFirstFrame(source: String, profile: HeadUnitProfile, manufacturer: String, engine: String?) =
+        source == "system_carlife" && profile.id == HeadUnitProfiles.BMW_ID9.id &&
+            manufacturer.equals("HONOR", true) && engine == HonorCarLifeShortcut.ENGINE
 
     fun prewarmSize(systemCarLife: Boolean, cached: CarWithDisplay?, manualSize: Pair<Int, Int>): Pair<Int, Int> =
         cached?.let { it.width to it.height } ?: if (systemCarLife) manualSize else

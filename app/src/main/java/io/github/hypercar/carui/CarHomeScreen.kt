@@ -30,14 +30,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
@@ -47,14 +52,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -67,6 +73,7 @@ import io.github.hypercar.navigation.AmapNavigation
 import io.github.hypercar.navigation.NavigationCue
 import io.github.hypercar.navigation.withDisplayInstruction
 import io.github.hypercar.core.StatusStrings
+import io.github.hypercar.shizuku.ShizukuTools
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.delay
@@ -80,6 +87,9 @@ private val DockSideWidth = 88.dp
 private val DockBottomHeight = 72.dp
 private val DockButtonSize = 60.dp
 private val DockIconSize = 48.dp
+private val DockStatusIconWidth = 28.dp
+private val DockStatusIconHeight = 14.dp
+private val DockStatusLabelGap = 4.dp
 
 @Composable
 fun CarHomeScreen(overlays: @Composable BoxScope.() -> Unit = {}) {
@@ -124,7 +134,6 @@ private fun CarHomeContent(
     val limits = receiver.limits
     val destination = receiver.destination
     val density = LocalDensity.current
-    val musicCardWidth = with(density) { (safe.width * .25f).toDp() }
     val cardVerticalInset = 22.dp
     val homeFooterHeight = 15.dp
     fun bounds(rect: DisplayRect): Modifier = with(density) {
@@ -336,6 +345,7 @@ private fun CarHomeContent(
         ))
       }
       Box(bounds(safe)) {
+        val lightPhase = rememberCarLightPhase()
         val bottomDock = drivingArrangement.dockEdge == CarDockEdge.BOTTOM
         val dockOnRight = drivingArrangement.dockEdge == CarDockEdge.RIGHT
         val dockWidth = with(density) { safe.width.toDp() }
@@ -347,12 +357,19 @@ private fun CarHomeContent(
             DockItems(bottomDock,
                 dockPosition
                     .carGlass(if (bottomDock) 24.dp else 30.dp, CarGlass.Dock)
-                    .dockLight(horizontal = bottomDock)
+                    .dockLight(horizontal = bottomDock, phase = lightPhase)
                     .padding(horizontal = if (bottomDock) 12.dp else 0.dp, vertical = if (bottomDock) 0.dp else 12.dp)
-                    .then(if (bottomDock && dockWidth < 520.dp)
-                        Modifier.horizontalScroll(rememberScrollState()) else Modifier),
+                    // Keep the trailing action at the far edge when everything fits.
+                    // On narrower receivers scroll only the content, never the glass.
+                    .then(if (bottomDock) Modifier.horizontalScroll(rememberScrollState())
+                        .widthIn(min = (dockWidth - 24.dp).coerceAtLeast(0.dp)) else Modifier),
             ) { flexibleSpace ->
-                CarDockStatus()
+                // The fixed 88dp rail must fit HH:mm and the full 100% indicator.
+                if (!bottomDock && density.fontScale > 1f) {
+                    CompositionLocalProvider(LocalDensity provides Density(density.density, 1f)) {
+                        CarDockStatus(horizontal = false)
+                    }
+                } else CarDockStatus(horizontal = bottomDock)
                 Spacer(Modifier.size(16.dp))
                 DockItems(bottomDock, spacing = 10.dp) {
                     // **地图/音乐用当前 App 的真实图标**（2026-10-31）：
@@ -406,12 +423,49 @@ private fun CarHomeContent(
                             }
                         }
                     }
-                    if (!limits.nonMusicLists) DockButton(Icons.Rounded.Settings, carString(R.string.car_settings), Color(0xFF5B5675)) {
-                        MapController.cancelPendingFullscreen()
-                        CarReceiverUi.showDestination(null)
-                        selectProjection(null)
-                        settings = true
-                        apps = false
+                    val voiceMode = io.github.hypercar.settings.SettingsStore.selfVoiceAssistantMode
+                    if (voiceMode == "builtin" || voiceMode == "amap") {
+                        val voiceState by io.github.hypercar.voice.VoiceAssistantController.state.collectAsStateWithLifecycle()
+                        val voiceActive = voiceMode == "builtin" && voiceState.visible
+                        DockAction(onClick = {
+                            if (voiceMode == "amap") {
+                                MapController.wakeAmapVoice(context)
+                            } else {
+                                io.github.hypercar.voice.VoiceAssistantController.triggerFromUi(context)
+                            }
+                        }) { press ->
+                            val visual = press.size(DockIconSize)
+                            Box(
+                                modifier = if (voiceActive) {
+                                    visual.carGlassFrame(13.dp, gloss = true).background(
+                                        Brush.linearGradient(
+                                            listOf(
+                                                CarAccent,
+                                                if (CarDark) Color(0xFF4F46E5) else Color(0xFF2563EB),
+                                            ),
+                                        ),
+                                    )
+                                } else {
+                                    visual.carGlass(13.dp, CarGlass.Control)
+                                },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Mic,
+                                    contentDescription = carString(R.string.car_voice_assistant),
+                                    tint = if (voiceActive) White else if (dark) CarAccent else DayDockAccent,
+                                    modifier = Modifier.size(26.dp),
+                                )
+                            }
+                        }
+                    } else if (!limits.nonMusicLists) {
+                        DockButton(Icons.Rounded.Settings, carString(R.string.car_settings), Color(0xFF5B5675)) {
+                            MapController.cancelPendingFullscreen()
+                            CarReceiverUi.showDestination(null)
+                            selectProjection(null)
+                            settings = true
+                            apps = false
+                        }
                     }
                 }
                 Spacer(flexibleSpace)
@@ -451,7 +505,7 @@ private fun CarHomeContent(
                     ReceiverPhonePage(Modifier.weight(1f).fillMaxWidth(), dialer, limits.blockPhoneApp) { CarReceiverUi.showDestination(null) }
                 } else if (destination == CarUiDestination.MUSIC || destination == CarUiDestination.NOW_PLAYING) {
                     MusicCard(music, musicApps, displayedPackage, musicLabel, musicIcon, Modifier.weight(1f).fillMaxWidth(),
-                        musicPicker, ::openMusicPicker, { musicPicker = false }, limits, onSelectApp = ::selectMusicSource)
+                        musicPicker, ::openMusicPicker, { musicPicker = false }, limits, lightPhase, onSelectApp = ::selectMusicSource)
                 } else if (settings && !limits.nonMusicLists) {
                     CarSettingsPage(Modifier.weight(1f), musicListsAllowed = !limits.musicLists) { settings = false }
                 } else if (about && !limits.nonMusicLists) {
@@ -473,32 +527,27 @@ private fun CarHomeContent(
                         }
                     }
                 } else {
-                    val contentDirection = LocalLayoutDirection.current
-                    val cardOrder = if (drivingArrangement.mapOnRight) LayoutDirection.Rtl else LayoutDirection.Ltr
-                    // Keep both card compositions and their surfaces at the same slots when changing sides.
-                    CompositionLocalProvider(LocalLayoutDirection provides cardOrder) {
-                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                            CompositionLocalProvider(LocalLayoutDirection provides contentDirection) {
-                                MapCard(Modifier.weight(1f).fillMaxHeight(), limits.blockMapApp)
-                                MusicCard(music, musicCardApps, displayedPackage, musicLabel, musicIcon,
-                                    Modifier.width(musicCardWidth).fillMaxHeight(), musicPicker, ::openMusicPicker,
-                                    onClosePicker = { musicPicker = false }, limits = limits,
-                                    projectedApp = projectedApp.takeIf { projectionInMusicCard && projectionInteractive },
-                                    projection = projection.takeIf { projectionInMusicCard && projectionInteractive },
-                                    onCloseProjection = ::closeMusicCard,
-                                    onExpandProjection = ::expandMusicCard,
-                                    onOpenApp = displayedApp?.takeIf { !limits.blockMusicApp }?.let { app ->
-                                        { if (ownsMusicCard()) openMediaApp(app, inMusicCard = true) }
-                                    },
-                                    onSelectApp = { app ->
-                                        if (ownsMusicCard()) {
-                                            if (ShortVideoApps.isSupported(app.packageName)) openMediaApp(app, inMusicCard = true)
-                                            else selectMusicSource(app)
-                                        }
-                                    })
-                            }
-                        }
-                    }
+                    HomeSplitRow(Modifier.weight(1f), safe.width, drivingArrangement.mapOnRight,
+                        map = { modifier, interactive -> MapCard(modifier, limits.blockMapApp, interactive) },
+                        music = { modifier ->
+                            MusicCard(music, musicCardApps, displayedPackage, musicLabel, musicIcon,
+                                modifier, musicPicker, ::openMusicPicker,
+                                onClosePicker = { musicPicker = false }, limits = limits, lightPhase = lightPhase,
+                                projectedApp = projectedApp.takeIf { projectionInMusicCard && projectionInteractive },
+                                projection = projection.takeIf { projectionInMusicCard && projectionInteractive },
+                                onCloseProjection = ::closeMusicCard,
+                                onExpandProjection = ::expandMusicCard,
+                                onOpenApp = displayedApp?.takeIf { !limits.blockMusicApp }?.let { app ->
+                                    { if (ownsMusicCard()) openMediaApp(app, inMusicCard = true) }
+                                },
+                                onSelectApp = { app ->
+                                    if (ownsMusicCard()) {
+                                        if (ShortVideoApps.isSupported(app.packageName)) openMediaApp(app, inMusicCard = true)
+                                        else selectMusicSource(app)
+                                    }
+                                })
+                        },
+                    )
                 }
                 if (!expandedPane) {
                     Row(Modifier.fillMaxWidth().height(homeFooterHeight), horizontalArrangement = Arrangement.Center,
@@ -517,7 +566,7 @@ private fun CarHomeContent(
 private val DockClockFormat = DateTimeFormatter.ofPattern("HH:mm")
 
 @Composable
-private fun CarDockStatus() {
+private fun CarDockStatus(horizontal: Boolean) {
     val context = LocalContext.current.applicationContext
     var time by remember { mutableStateOf(LocalTime.now().format(DockClockFormat)) }
     var battery by remember { mutableIntStateOf(0) }
@@ -546,50 +595,34 @@ private fun CarDockStatus() {
     }
     // **蜂窝信号**（2026-10-31）：Dock 顶部只显示「信号柱 + 制式(4G/5G)」，不显示 Wi-Fi。
     // 电平与制式都靠 Shizuku 读 telephony.registry，避开 READ_PHONE_STATE 权限。
-    var cellLevel by remember { mutableIntStateOf(0) }      // 0..4
-    var cellKnown by remember { mutableStateOf(false) }
-    var cellLabel by remember { mutableStateOf("") }        // 5G / 4G / 3G / 2G
+    var signal by remember { mutableStateOf(DockSignal.Unavailable) }
     LaunchedEffect(Unit) {
         while (true) {
-            if (io.github.hypercar.shizuku.ShizukuTools.isReady) {
-                // **必须切到 IO 线程**：ShizukuTools.exec 有主线程保护，在 Compose 的
-                // LaunchedEffect（Main）里直接调会被拒绝（日志："调用 shell（第 N 次）…
-                // ——必须切到后台线程"），于是信号永远读不到、指示器不显示（2026-10-31）。
-                val r = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    runCatching {
-                        io.github.hypercar.shizuku.ShizukuTools.exec(
-                            "dumpsys telephony.registry | grep -m1 mSignalStrength; " +
-                            "dumpsys telephony.registry | grep -m1 mNetworkType", 4_000)
-                    }.getOrNull()
-                }
-                val raw = r?.out.orEmpty()
-                if (raw.isNotBlank()) {
-                    // MIUI 用 miuiLevel，AOSP 用 level；两者都试
-                    val m = Regex("miuiLevel = (\\d+)").find(raw)
-                        ?: Regex("level = (\\d+)").find(raw)
-                    m?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
-                        cellLevel = it.coerceIn(0, 4); cellKnown = true
-                    }
-                    // 制式 → 显示文本（mNetworkType=NR / LTE / HSPA / GSM …）
-                    Regex("mNetworkType=([A-Z_]+)").find(raw)?.groupValues?.getOrNull(1)?.let { rat ->
-                        cellLabel = when (rat) {
-                            "NR" -> "5G"
-                            "LTE" -> "4G"
-                            "HSPAP", "HSPA", "HSDPA", "HSUPA", "UMTS", "TD_SCDMA", "EVDO" -> "3G"
-                            "EDGE", "GPRS", "GSM", "CDMA" -> "2G"
-                            else -> ""
-                        }
-                    }
-                }
+            val grant = ShizukuTools.currentGrant
+            val sample = if (grant == null) null else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val result = runCatching {
+                    ShizukuTools.exec(
+                        "dumpsys telephony.registry | grep -m 4 -E 'mSignalStrength|mNetworkType'", 4_000)
+                }.getOrNull()
+                parseDockSignal(result?.out.orEmpty())
             }
+            signal = sample?.takeIf { grant === ShizukuTools.currentGrant } ?: DockSignal.Unavailable
             delay(15_000)
         }
     }
+    DockStatusIndicators(horizontal, time, signal, battery, charging)
+}
+
+@Composable
+private fun DockStatusIndicators(horizontal: Boolean, time: String, signal: DockSignal, battery: Int, charging: Boolean) {
     Text(time, color = CarInk, fontSize = 25.sp, fontWeight = FontWeight.Medium)
+    // Centre the common two-digit readout on the launcher column. Leave room on the
+    // trailing side for the third digit without shifting the icons or labels.
+    val item = if (horizontal) Modifier else Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp)
     Spacer(Modifier.size(6.dp))
-    NetworkIndicator(cellLevel = cellLevel, cellKnown = cellKnown, label = cellLabel)
+    NetworkIndicator(item, signal)
     Spacer(Modifier.size(6.dp))
-    BatteryIndicator(battery, charging)
+    BatteryIndicator(item, battery, charging)
 }
 
 @Composable
@@ -605,40 +638,48 @@ private fun DockItems(horizontal: Boolean, modifier: Modifier = Modifier, spacin
 }
 
 @Composable
-private fun BatteryIndicator(level: Int, charging: Boolean) {
-    val pct = level.coerceIn(0, 100)
-    val color = when {
-        charging -> Color(0xFF34D399)
-        pct <= 15 -> Color(0xFFEF4444)
-        pct <= 40 -> Color(0xFFF59E0B)
-        else -> Color(0xFF34D399)
+private fun DockStatusItem(modifier: Modifier, label: String, labelWidth: TextUnit, icon: @Composable (Modifier) -> Unit) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        icon(Modifier.size(DockStatusIconWidth, DockStatusIconHeight))
+        Spacer(Modifier.width(DockStatusLabelGap))
+        // Reserve label space even at zero bars so the next item never moves.
+        Text(label, modifier = Modifier.widthIn(min = with(LocalDensity.current) { labelWidth.toDp() }),
+            color = CarInk, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Canvas(Modifier.width(38.dp).height(18.dp)) {
-            val cap = 3f
-            val bodyW = size.width - cap - 1f
+}
+
+@Composable
+private fun BatteryIndicator(modifier: Modifier, level: Int, charging: Boolean) {
+    val pct = level.coerceIn(0, 100)
+    val dark = CarDark
+    val color = dockBatteryColor(pct, charging, dark)
+    DockStatusItem(modifier, "$pct%", 34.sp) { icon ->
+        Canvas(icon) {
+            val unit = size.height / DockStatusIconHeight.value
+            val stroke = 1.5f * unit
+            val cap = 2.5f * unit
+            val bodyW = size.width - cap - unit
             val bodyH = size.height
-            val corner = androidx.compose.ui.geometry.CornerRadius(4f)
-            drawRoundRect(color.copy(alpha = .16f),
-                size = androidx.compose.ui.geometry.Size(bodyW, bodyH), cornerRadius = corner)
-            drawRoundRect(color,
-                size = androidx.compose.ui.geometry.Size(bodyW, bodyH), cornerRadius = corner,
-                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f))
-            val pad = 3.5f
+            if (bodyW <= stroke || bodyH <= stroke) return@Canvas
+            // Keep the entire outline within the same height as the signal bars.
+            val inset = Offset(stroke / 2, stroke / 2)
+            val body = Size(bodyW - stroke, bodyH - stroke)
+            val corner = CornerRadius(2.5f * unit)
+            drawRoundRect(color.copy(alpha = .16f), inset, body, corner)
+            drawRoundRect(color, inset, body, corner, style = Stroke(stroke))
+            val pad = 2.5f * unit
             val fillW = (bodyW - pad * 2) * pct / 100f
             if (fillW > 0f) {
-                drawRoundRect(color.copy(alpha = .78f),
-                    topLeft = androidx.compose.ui.geometry.Offset(pad, pad),
-                    size = androidx.compose.ui.geometry.Size(fillW, bodyH - pad * 2),
-                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(2f))
+                drawRoundRect(if (dark) color.copy(alpha = .78f) else color,
+                    topLeft = Offset(pad, pad),
+                    size = Size(fillW, bodyH - pad * 2),
+                    cornerRadius = CornerRadius(unit))
             }
             drawRoundRect(color,
-                topLeft = androidx.compose.ui.geometry.Offset(bodyW + 1f, bodyH * .3f),
-                size = androidx.compose.ui.geometry.Size(cap, bodyH * .4f),
-                cornerRadius = androidx.compose.ui.geometry.CornerRadius(1f))
+                topLeft = Offset(size.width - cap, bodyH * .3f),
+                size = Size(cap, bodyH * .4f),
+                cornerRadius = CornerRadius(unit))
         }
-        Spacer(Modifier.width(6.dp))
-        Text("$pct%", color = CarInk, fontSize = 12.sp, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -666,7 +707,7 @@ private fun DockAction(
         // Keep the full touch target transparent. Show rotary focus around the icon only.
         if (focused || hovered) {
             Spacer(Modifier.size(DockIconSize + 6.dp).border(
-                if (focused) 2.dp else 1.dp, CarAccent, RoundedCornerShape(16.dp),
+                if (focused) 2.dp else 1.dp, if (CarDark) CarAccent else DayDockAccent, RoundedCornerShape(16.dp),
             ))
         }
         content(visual)
@@ -700,9 +741,10 @@ private fun DockButton(
 }
 
 @Composable
-private fun MapCard(modifier: Modifier, limited: Boolean) {
+private fun MapCard(modifier: Modifier, limited: Boolean, interactive: Boolean = true) {
     val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
     val status by MapPreview.status.collectAsStateWithLifecycle()
+    val provider by MapPreview.projectedProvider.collectAsStateWithLifecycle()
     val cardRetry by MapPreview.cardRetry.collectAsStateWithLifecycle()
     val lockState by MapController.mapLockState.collectAsStateWithLifecycle()
     val pausedForLock = lockState != MapController.LockState.NORMAL
@@ -715,10 +757,10 @@ private fun MapCard(modifier: Modifier, limited: Boolean) {
     }
     Box(modifier.carGlassFrame(22.dp).background(Color(0xFF1B2637))) {
         // Keep the SurfaceTexture attached so a new map frame can be observed after unlock.
-        MapPreviewView(Modifier.fillMaxSize(), interactive = !limited && !pausedForLock && cardRetry == null)
+        MapPreviewView(Modifier.fillMaxSize(), interactive = interactive && !limited && !pausedForLock && cardRetry == null)
         if (pausedForLock) {
             Box(Modifier.fillMaxSize().background(Color(0xFF1B2637)))
-        } else if (receiver.effectiveMapNight == true) {
+        } else if (provider?.needsNightShade(receiver.effectiveMapNight) == true) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .25f)))
         }
         guidance?.takeIf { (status == null || pausedForLock) && it.state == 1 }?.let { guidance ->
@@ -915,6 +957,7 @@ private fun MusicCard(
     onOpenPicker: () -> Unit,
     onClosePicker: () -> Unit,
     limits: UiLimits,
+    lightPhase: FloatState,
     projectedApp: MusicApps.Entry? = null,
     projection: MediaCardProjection? = null,
     onCloseProjection: () -> Unit = {},
@@ -931,9 +974,7 @@ private fun MusicCard(
         Unit
     }
     androidx.activity.compose.BackHandler(enabled = picker && !limits.musicLists, onBack = closePicker)
-    val dark = CarDark
-    val ink = if (dark) White else Color(0xFF1B1730)
-    val sub = if (dark) White.copy(alpha = .90f) else Color(0xFF39344B)
+    val themeDark = CarDark
     val projecting = projectedApp != null && projection != null
     var expanded by remember(displayedPackage, limits.musicLists, projecting) { mutableStateOf(false) }
     val showLyrics = expanded && music.available && !limits.musicLists && !projecting
@@ -980,7 +1021,21 @@ private fun MusicCard(
       } else {
         // Players can update a mutable bitmap in place. Rebind both the sharp
         // image and the sampled glass together, but keep them across lyric toggles.
-        if (cover != null) key(music.artworkGeneration) { MusicCardGlass(cover, showLyrics) }
+        val etched = cover != null && !showLyrics
+        val contrast = key(cover, music.artworkGeneration) {
+            val sample = rememberGlassSample(cover, 14)
+            val tones = rememberCoverContrast(sample, themeDark)
+            if (cover != null) {
+                MusicCardGlass(cover, sample, showLyrics, if (etched) tones.detailsDark else themeDark)
+            }
+            tones
+        }
+        val dark = if (etched) contrast.detailsDark else themeDark
+        val headerDark = if (etched) contrast.headerDark else themeDark
+        val ink = if (dark) White else Color(0xFF1B1730)
+        val sub = if (dark) White.copy(alpha = .90f) else Color(0xFF39344B)
+        val headerInk = if (headerDark) White else Color(0xFF1B1730)
+        val trackStyle = trackTextStyle(etched, dark)
         Column(Modifier.fillMaxSize().padding(18.dp)) {
             Row(
                 Modifier
@@ -992,20 +1047,21 @@ private fun MusicCard(
                     .padding(horizontal = 4.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.size(28.dp).clip(CircleShape).background(White.copy(alpha = .92f)),
+                Box(Modifier.size(28.dp).clip(CircleShape)
+                    .then(if (etched) Modifier else Modifier.background(White.copy(alpha = .92f))),
                     contentAlignment = Alignment.Center) {
                     if (appIcon != null) {
                         Image(appIcon.asImageBitmap(), null, Modifier.fillMaxSize().clip(CircleShape),
                             contentScale = ContentScale.Crop)
                     } else {
-                        Icon(Icons.Rounded.MusicNote, null, tint = Color(0xFF7461D9), modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.MusicNote, null, tint = if (etched) headerInk else Color(0xFF7461D9), modifier = Modifier.size(18.dp))
                     }
                 }
                 Spacer(Modifier.width(8.dp))
-                Text(appLabel, color = ink, fontSize = 12.sp,
+                Text(appLabel, style = trackTextStyle(etched, headerDark), color = headerInk, fontSize = 12.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                if (!limits.musicLists) Icon(Icons.Rounded.ExpandMore, null, tint = ink.copy(alpha = .85f), modifier = Modifier.size(18.dp))
-                if (music.playing) Icon(Icons.Rounded.GraphicEq, carString(R.string.car_playing), tint = ink, modifier = Modifier.size(22.dp))
+                if (!limits.musicLists) Icon(Icons.Rounded.ExpandMore, null, tint = headerInk.copy(alpha = .85f), modifier = Modifier.size(18.dp))
+                if (music.playing) Icon(Icons.Rounded.GraphicEq, carString(R.string.car_playing), tint = headerInk, modifier = Modifier.size(22.dp))
             }
             val toggle = if (music.available && !picker && !limits.musicLists) {
                 val interaction = remember { MutableInteractionSource() }
@@ -1035,52 +1091,78 @@ private fun MusicCard(
                 } else {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text(music.title.ifBlank { carString(R.string.car_music_idle) }, color = ink, fontSize = 21.sp,
-                                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val title = music.title.ifBlank { carString(R.string.car_music_idle) }
+                            TrackLabel(title, trackStyle, ink, 21.sp, etched, dark, FontWeight.SemiBold)
                             Spacer(Modifier.height(4.dp))
-                            Text(music.artist.ifBlank { if (music.available) carString(R.string.car_select_track) else carString(R.string.car_connect_music) },
-                                color = sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            TrackLabel(music.artist.ifBlank { if (music.available) carString(R.string.car_select_track) else carString(R.string.car_connect_music) },
+                                trackStyle, sub, 13.sp, etched, dark)
                         }
                         PlayerButton(if (music.liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                             if (music.liked) carString(R.string.car_unlike) else carString(R.string.car_like), 26,
                             if (music.liked) Color(0xFFE65E79) else ink,
-                            enabled = music.canLike, touchSize = 44) { MusicBridge.toggleFavorite() }
+                            enabled = music.canLike, touchSize = 44, etched = etched) { MusicBridge.toggleFavorite() }
                     }
                 }
             }
             if (music.available) {
                 val session = music.mediaDetails.sessionRevision
                 val track = music.mediaDetails.trackRevision
-                val seekable = showLyrics && !picker && music.mediaDetails.canSeek && music.durationMs > 0
+                val seekable = music.canDragProgress(picker, limits)
+                // Keep the pending seek across lyric toggles, but never across songs.
+                val lastPosition = remember(session) { LastCardPosition() }
+                var pending by remember(session, track) {
+                    mutableStateOf(lastPosition.onTrackChange(music.positionAnchor))
+                }
+                SideEffect { lastPosition.anchor = music.positionAnchor }
+                val waiting = pending?.takeUnless { it.confirmed(music.positionAnchor, music.positionMs, music.durationMs) }
+                if (waiting != null) {
+                    LaunchedEffect(waiting) {
+                        delay(1500)
+                        if (pending === waiting) pending = null
+                    }
+                } else if (pending != null) {
+                    SideEffect { pending = null }
+                }
                 var drag by remember(session, track, seekable) { mutableStateOf<Float?>(null) }
                 val seek = if (seekable) Modifier.pointerInput(session, track) {
                     detectHorizontalDragGestures(
                         onDragEnd = {
-                            drag?.let { MusicBridge.seekFromLyrics(session, track, it) }
+                            drag?.let {
+                                pending = CardProgressHold(it)
+                                MusicBridge.seekFromLyrics(session, track, it)
+                            }
                             drag = null
                         },
                         onDragCancel = { drag = null },
                     ) { change, _ -> drag = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f) }
                 } else Modifier
-                val position = drag?.let { music.lyricSeekPosition(session, track, it) } ?: music.positionMs
+                val position = drag?.let { music.lyricSeekPosition(session, track, it) }
+                    ?: waiting?.position(music.durationMs) ?: music.positionMs
                 val progress = if (music.durationMs > 0) (position.toFloat() / music.durationMs).coerceIn(0f, 1f) else 0f
-                Canvas(Modifier.fillMaxWidth().then(seek).padding(top = 16.dp, bottom = 7.dp).height(4.dp)) {
-                    drawRoundRect(ink.copy(alpha = .18f), cornerRadius = androidx.compose.ui.geometry.CornerRadius(5f))
-                    if (progress > 0) drawRoundRect(ink.copy(alpha = .85f),
-                        size = androidx.compose.ui.geometry.Size(size.width * progress, size.height),
-                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(5f))
+                val burning = music.playing && !picker && drag == null && waiting == null &&
+                    music.durationMs > 0 && progress < 1f
+                // Both pages share the full-width scrub area, including the time labels.
+                Column(Modifier.fillMaxWidth().then(seek)) {
+                    Canvas(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 7.dp).height(4.dp)
+                        .then(if (burning) Modifier.progressEmber(progress, lightPhase) else Modifier)
+                        .then(if (etched) Modifier.etchedTrack() else Modifier)) {
+                        drawRoundRect(ink.copy(alpha = .18f), cornerRadius = androidx.compose.ui.geometry.CornerRadius(5f))
+                        if (progress > 0) drawRoundRect(ink.copy(alpha = .85f),
+                            size = androidx.compose.ui.geometry.Size(size.width * progress, size.height),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(5f))
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        TrackLabel(formatTime(position), trackStyle, sub, 10.sp, etched, dark)
+                        TrackLabel(formatTime(music.durationMs), trackStyle, sub, 10.sp, etched, dark)
+                    }
+                    Spacer(Modifier.height(10.dp))
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(formatTime(position), color = sub, fontSize = 10.sp)
-                    Text(formatTime(music.durationMs), color = sub, fontSize = 10.sp)
-                }
-                Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically) {
-                    PlayerButton(Icons.Rounded.SkipPrevious, carString(R.string.car_previous_track), 31, ink, touchSize = 44) { MusicBridge.previous() }
+                    PlayerButton(Icons.Rounded.SkipPrevious, carString(R.string.car_previous_track), 31, ink, touchSize = 44, etched = etched) { MusicBridge.previous() }
                     PlayerButton(if (music.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        if (music.playing) carString(R.string.car_pause) else carString(R.string.car_play), 40, ink, touchSize = 52) { MusicBridge.playPause() }
-                    PlayerButton(Icons.Rounded.SkipNext, carString(R.string.car_next_track), 31, ink, touchSize = 44) { MusicBridge.next() }
+                        if (music.playing) carString(R.string.car_pause) else carString(R.string.car_play), 40, ink, touchSize = 52, etched = etched) { MusicBridge.playPause() }
+                    PlayerButton(Icons.Rounded.SkipNext, carString(R.string.car_next_track), 31, ink, touchSize = 44, etched = etched) { MusicBridge.next() }
                 }
             } else {
                 val hint = if (MusicBridge.hasAccess(context)) carString(R.string.car_play_on_phone)
@@ -1094,12 +1176,14 @@ private fun MusicCard(
         }
         if (onOpenApp != null && !picker) {
             IconButton(onClick = onOpenApp, modifier = Modifier.align(Alignment.TopEnd).padding(8.dp).size(40.dp)
-                .background(ink.copy(alpha = .1f), CircleShape)) {
-                Icon(Icons.Rounded.OpenInFull, carString(R.string.car_open_in_music_card), tint = ink, modifier = Modifier.size(20.dp))
+                .background(headerInk.copy(alpha = .1f), CircleShape)) {
+                Icon(Icons.Rounded.OpenInFull, carString(R.string.car_open_in_music_card), tint = headerInk, modifier = Modifier.size(20.dp))
             }
         }
       }
         if (picker && !limits.musicLists) {
+            val ink = if (themeDark) White else Color(0xFF1B1730)
+            val sub = if (themeDark) White.copy(alpha = .90f) else Color(0xFF39344B)
             val selectedPackage = projectedApp?.packageName ?: displayedPackage
             val choices = remember(installed) { installed.map { FocusRequester() } }
             LaunchedEffect(inputMode.inputMode, choices) {
@@ -1171,6 +1255,98 @@ private fun MusicCard(
 }
 
 @Composable
+private fun trackTextStyle(etched: Boolean, dark: Boolean): TextStyle {
+    val style = LocalTextStyle.current
+    if (!etched) return style
+    val density = LocalDensity.current
+    return remember(style, dark, density) {
+        with(density) {
+            style.copy(shadow = androidx.compose.ui.graphics.Shadow(
+                if (dark) Color(0xCC000000) else Color(0xE6FFFFFF),
+                Offset(0f, (if (dark) -.8f else .8f).dp.toPx()), 1.dp.toPx()
+            ))
+        }
+    }
+}
+
+@Composable
+private fun TrackLabel(
+    text: String, style: TextStyle, color: Color, size: TextUnit,
+    etched: Boolean, dark: Boolean, weight: FontWeight? = null,
+) {
+    Box {
+        // The style's shadow supplies one edge. Keep the opposite edge out of accessibility.
+        if (etched) {
+            val edge = if (size == 21.sp) .8.dp else .55.dp
+            Text(text, modifier = Modifier.offset(y = if (dark) edge else -edge).clearAndSetSemantics { },
+                color = if (dark) White.copy(alpha = .55f) else Color(0x80051120),
+                fontSize = size, fontWeight = weight, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Text(text, style = style, color = color, fontSize = size, fontWeight = weight,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+internal fun NowPlaying.canDragProgress(picker: Boolean, limits: UiLimits): Boolean =
+    available && !picker && !limits.musicLists && mediaDetails.canSeek && durationMs > 0
+
+internal class LastCardPosition {
+    var anchor: MediaPlaybackPositionAnchor? = null
+
+    fun onTrackChange(current: MediaPlaybackPositionAnchor?): CardProgressHold? =
+        if (current != null && current == anchor) CardProgressHold(0f, current) else null
+}
+
+// Each release owns a separate timeout, including repeated seeks to the same point.
+internal class CardProgressHold(private val fraction: Float, private val old: MediaPlaybackPositionAnchor? = null) {
+    fun position(duration: Long) = (fraction.toDouble() * duration.coerceAtLeast(0)).toLong()
+
+    fun confirmed(anchor: MediaPlaybackPositionAnchor?, positionMs: Long, duration: Long): Boolean =
+        if (old != null) anchor != null && anchor != old
+        else duration > 0 && kotlin.math.abs(positionMs - position(duration)) <= minOf(1000L, duration / 50)
+}
+
+private fun Modifier.progressEmber(progress: Float, phase: FloatState) = graphicsLayer().drawWithCache {
+    val radius = 9.dp.toPx()
+    val tail = minOf(size.width * progress, 23.dp.toPx())
+    val glow = Brush.radialGradient(
+        0f to Color(0xFFFFE299), .34f to Color(0xEFFF8C22), 1f to Color(0x00FF5400),
+        center = Offset.Zero, radius = radius,
+    )
+    val trail = Brush.horizontalGradient(
+        0f to Color(0x00FF5500), .68f to Color(0xFFFF792C), 1f to Color(0xFFFFDC72),
+        startX = -tail.coerceAtLeast(1f), endX = 0f,
+    )
+    onDrawWithContent {
+        drawContent()
+        translate(size.width * progress, size.height / 2f) {
+            val t = phase.floatValue
+            val pulse = .5f + .5f * kotlin.math.sin(t * 2f * kotlin.math.PI.toFloat() * 29f)
+            if (tail > 0f) drawLine(trail, Offset(-tail, 0f), Offset.Zero, size.height * .76f)
+            drawCircle(glow, radius, Offset.Zero, alpha = .72f + .28f * pulse)
+            drawCircle(Color(0xFFFFF9D9), (1.65f + .55f * pulse).dp.toPx(), Offset.Zero)
+            repeat(3) { i ->
+                val age = (t * 24f + i / 3f) % 1f
+                val dx = if (i == 1) 4f else -4f - i * 2f
+                drawCircle(Color(0xFFFFB341), (.95f - .45f * age).dp.toPx(),
+                    Offset((dx * age).dp.toPx(), (-(6f + i) * age).dp.toPx()), 1f - age)
+            }
+        }
+    }
+}
+
+private fun Modifier.etchedTrack() = drawWithCache {
+    val groove = Brush.verticalGradient(
+        0f to Color(0x99051120), .4f to Color.Transparent,
+        .62f to Color.Transparent, 1f to Color(0xB3FFFFFF),
+    )
+    onDrawWithContent {
+        drawContent()
+        drawRoundRect(groove, cornerRadius = androidx.compose.ui.geometry.CornerRadius(5f))
+    }
+}
+
+@Composable
 private fun PlayerButton(
     icon: ImageVector,
     label: String,
@@ -1178,9 +1354,14 @@ private fun PlayerButton(
     tint: Color,
     enabled: Boolean = true,
     touchSize: Int = 58,
+    etched: Boolean = false,
     click: () -> Unit,
 ) {
     IconButton(onClick = click, enabled = enabled, modifier = Modifier.size(touchSize.dp)) {
+        if (enabled && etched) {
+            Icon(icon, null, tint = Color(0xA0051120), modifier = Modifier.offset(y = (-.8).dp).size(size.dp))
+            Icon(icon, null, tint = Color(0xBFFFFFFF), modifier = Modifier.offset(y = .8.dp).size(size.dp))
+        }
         Icon(icon, label, tint = if (enabled) tint else tint.copy(alpha = .3f), modifier = Modifier.size(size.dp))
     }
 }
@@ -1265,31 +1446,25 @@ private fun formatTime(ms: Long): String {
 
 /**
  * 蜂窝信号指示（2026-10-31）：左侧四格信号柱，右侧制式文字（5G / 4G / 3G / 2G）。
- * 不显示 Wi-Fi；读不到（无 SIM / Shizuku 未启动）时整块不画。
+ * 读不到信号时显示空柱和问号，已知零格时只显示空柱。
  */
 @Composable
-private fun NetworkIndicator(cellLevel: Int, cellKnown: Boolean, label: String) {
-    if (!cellKnown) return
+private fun NetworkIndicator(modifier: Modifier, signal: DockSignal) {
     val ink = CarInk
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Canvas(Modifier.width(24.dp).height(14.dp)) {
+    DockStatusItem(modifier, signal.label, 18.sp) { icon ->
+        Canvas(icon) {
             val bars = 4
-            val gap = 2f
+            val gap = size.width * .1f
             val barW = (size.width - gap * (bars - 1)) / bars
             for (i in 0 until bars) {
                 val h = size.height * (0.32f + 0.22f * i)
                 drawRoundRect(
-                    color = ink.copy(alpha = if (i < cellLevel) .9f else .22f),
+                    color = ink.copy(alpha = if (i < signal.level) .9f else .22f),
                     topLeft = Offset(i * (barW + gap), size.height - h),
                     size = androidx.compose.ui.geometry.Size(barW, h),
                     cornerRadius = androidx.compose.ui.geometry.CornerRadius(1.5f),
                 )
             }
-        }
-        if (label.isNotBlank()) {
-            Spacer(Modifier.width(4.dp))
-            Text(label, color = CarInk.copy(alpha = .8f), fontSize = 11.sp,
-                fontWeight = FontWeight.Medium)
         }
     }
 }

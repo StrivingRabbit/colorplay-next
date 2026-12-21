@@ -1,5 +1,6 @@
 package io.github.hypercar.session
 
+import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.iap2.Iap2EndpointGeneration
 import io.github.hypercar.net.AirplayServiceProbe
@@ -21,6 +22,80 @@ class LegacyWifiAirplayFallbackTest {
         sourceGeneration = Iap2EndpointGeneration(),
         legacyWifiConfiguration = true,
     )
+
+    @Test fun onlyBoxMayUseProvenResponderDifferentFromGatewayAndDns() {
+        val peer = "192.168.50.2"
+        val service = AirplayServiceProbe.Endpoint(peer, 5000, "carplay._airplay._tcp.local.", null,
+            "sk_mainboard.local", listOf(peer, "192.168.50.3"), directResponder = peer)
+        val known = setOf("192.168.50.1", "192.168.50.254")
+        fun select(profile: String, hosts: Set<String>, candidate: AirplayServiceProbe.Endpoint = service) =
+            LegacyWifiAirplayFallback.endpoint(credentials, candidate, hosts,
+                LegacyWifiAirplayFallback.ResponderPolicy.forProfile(profile, hosts.isNotEmpty()))
+        for (profile in listOf("bmw_id85", "bmw_id9", "bmw_id6", "audi_mib3", "generic")) {
+            assertNull(select(profile, known))
+            assertEquals(5000, select(profile, setOf(peer))?.airPlayPort)
+        }
+        val box = HeadUnitProfiles.WIRELESS_BOX_ID
+        for (hosts in listOf(known, emptySet())) {
+            val chosen = checkNotNull(select(box, hosts))
+            assertEquals(listOf(peer), chosen.ipAddresses)
+            assertEquals(5000, chosen.airPlayPort)
+            assertSame(credentials.sourceGeneration, chosen.sourceGeneration)
+            assertTrue(chosen.requiresBoundAirplayRoute)
+            assertNull(chosen.verifiedAirplayEndpoint("other", 21) { true })
+            assertNull(chosen.verifiedAirplayEndpoint(credentials.ssid, 21) { false })
+            assertNotNull(chosen.verifiedAirplayEndpoint(credentials.ssid, 21) { it == peer })
+            assertNull(chosen.verifiedAirplayEndpoint(credentials.ssid, 22) { true })
+            assertNull(select(box, hosts, service.copy(directResponder = null)))
+            assertNull(select(box, hosts, service.copy(directResponder = "192.168.50.3")))
+            assertNull(select(box, hosts, service.copy(instance = "Speaker._airplay._tcp.local")))
+            assertNull(select(box, hosts, service.copy(port = 0)))
+            assertEquals(7191, select(box, hosts, service.copy(port = 7191))?.airPlayPort)
+        }
+        assertEquals(5000, select(box, setOf(peer), service.copy(directResponder = null))?.airPlayPort)
+        val selected = checkNotNull(select(box, known))
+        checkNotNull(credentials.sourceGeneration).retire()
+        assertNull(selected.verifiedAirplayEndpoint(credentials.ssid, 21) { true })
+    }
+
+    @Test fun boxDefersToPendingCtrlAckAtGraceAndDialBoundariesAndSpendsOneAttempt() {
+        val inbox = CtrlInvitationInbox<Int, String, String> { _, _ -> }
+        val epoch = checkNotNull(inbox.select(21))
+        val discovery = LegacyWifiAirplayFallback<Int>()
+        discovery.bind(21, credentials, 1)
+        val binding = checkNotNull(discovery.binding)
+        discovery.observeListener(binding, 1, 0)
+        fun pending() = inbox.blocksAvailabilityOn(21)
+        val first = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(first))
+        assertFalse(discovery.beginBrowse(binding, 5_000, pending()))
+        inbox.finishAcknowledgement(first)
+        assertTrue(discovery.beginBrowse(binding, 5_001, pending()))
+        val dial = LegacyWifiAirplayFallback.Dial()
+        val second = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(second))
+        assertFalse(dial.begin(::pending))
+        inbox.finishAcknowledgement(second)
+        assertTrue(dial.begin(::pending))
+        assertFalse(dial.begin(::pending))
+        assertFalse(discovery.beginBrowse(binding, 10_000, pending()))
+    }
+
+    @Test fun noGatewayAcceptsOnlyProvenCarPlayResponderAndOnlyWhenEnabled() {
+        val host = "172.16.222.97"
+        val service = AirplayServiceProbe.Endpoint(host, 7000, "CarPlay._airplay._tcp.local", null,
+            "car.local", listOf("172.16.222.98", host), directResponder = host)
+        fun select(candidate: AirplayServiceProbe.Endpoint, known: Set<String> = emptySet()) =
+            LegacyWifiAirplayFallback.endpoint(credentials, candidate, known,
+                LegacyWifiAirplayFallback.ResponderPolicy.forProfile("bmw_id85", false))
+        assertNull(LegacyWifiAirplayFallback.endpoint(credentials, service, emptySet()))
+        assertNull(select(service.copy(directResponder = null)))
+        assertNull(select(service.copy(instance = "Speaker._airplay._tcp.local")))
+        assertNull(select(service, setOf("172.16.222.99")))
+        val selected = requireNotNull(select(service))
+        assertEquals(listOf(host), selected.ipAddresses)
+        assertTrue(selected.requiresBoundAirplayRoute)
+    }
 
     @Test fun givesCtrlAnInvitationWindowAndSpendsOnlyOneBrowsePerAttempt() {
         val fallback = LegacyWifiAirplayFallback<Int>()
@@ -227,7 +302,7 @@ class LegacyWifiAirplayFallbackTest {
             var confirmed = opened
             val result = runCatching {
                 handOffControlSocket(Mutex(), Any(), closeUnclaimed = { closed++ }, checkCurrent = {
-                    if (++checks == 2) confirmed = opened.confirmLegacyWifiHandoff(invite, report)
+                    if (++checks == 2) confirmed = opened.confirmAirplayHandoff(invite, report)
                 }, prepare = { originalFd }, sourceGeneration = { confirmed.sourceGeneration }) { fd, transfer ->
                     transfer { adopted += fd }
                 }
@@ -264,7 +339,7 @@ class LegacyWifiAirplayFallbackTest {
             val handoff = runCatching {
                 handOffControlSocket(Mutex(), Any(), closeUnclaimed = { closed += 41 }, checkCurrent = {
                     val pending = inbox.pendingRoute() ?: inbox.latest.get()
-                    opened.confirmLegacyWifiHandoff(pending?.host, report.takeIf { pending != null })
+                    opened.confirmAirplayHandoff(pending?.host, report.takeIf { pending != null })
                 }, prepare = { 41 }) { fd, transfer ->
                     assertTrue(inbox.beginAcknowledgement(receipt))
                     inbox.acknowledge(receipt, "local", invite)
@@ -279,7 +354,7 @@ class LegacyWifiAirplayFallbackTest {
                 assertTrue(closed.isEmpty())
                 continue
             }
-            val changed = handoff.exceptionOrNull() as LegacyWifiPortChanged
+            val changed = handoff.exceptionOrNull() as AirplayPortChanged
             assertTrue(adopted.isEmpty())
             assertEquals(listOf(41), closed)
             val single = checkNotNull(fallback.reservePortRedial(21, 1, changed.route, inbox.pendingRoute()))

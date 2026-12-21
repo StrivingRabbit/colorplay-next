@@ -67,6 +67,7 @@ object SpikeShell {
     private val bindMutex = Mutex()
     private val bindingState = Any()
     private val bindingRpcs = UserServiceBindings()
+    private val mapRpcs = UserServiceBindings()
     @OptIn(ExperimentalCoroutinesApi::class)
     private val wifiProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -98,6 +99,12 @@ object SpikeShell {
     internal val userServiceBinder: IBinder? get() = currentBinding()?.service?.asBinder()
 
     fun isConnected(): Boolean = userServiceBinder != null
+
+    internal fun divertedPlaybackCounts(): IntArray? {
+        val bound = currentBinding() ?: return null
+        return runCatching { bound.service.divertedPlaybackCounts() }.getOrNull()
+            ?.takeIf { currentBinding()?.service === bound.service }
+    }
 
     fun startAudioCapture(owner: IBinder): android.os.ParcelFileDescriptor? = service?.startAudioCapture(owner)
     fun startSplitAudioCapture(owner: IBinder, navigationUid: Int): Array<android.os.ParcelFileDescriptor>? =
@@ -240,26 +247,26 @@ object SpikeShell {
     }
 
     internal fun observeCarWithMap(expected: IBinder, owner: String): Array<String>? {
-        val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
+        val bound = mapService()?.takeIf { it.asBinder() === expected } ?: return null
         return runCatching {
             when (owner) {
                 io.github.hypercar.session.CarWithSourceProvider.Xiaomi.packageName -> bound.observeCarWithMap()
                 io.github.hypercar.session.CarWithSourceProvider.Oppo.packageName -> bound.observeCarPlusMap()
                 else -> bound.observeSystemCarLifeMap(owner)
             }
-        }.getOrNull().takeIf { userServiceBinder === expected }
+        }.getOrNull().takeIf { mapServiceBinder === expected }
     }
 
     internal fun captureCarWithMap(expected: IBinder, source: CarWithMapIdentity, plan: InstrumentMapCapture,
         onWindowLost: () -> Unit): android.graphics.Bitmap? {
-        val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
+        val bound = mapService()?.takeIf { it.asBinder() === expected } ?: return null
         val image = readMapPixels(plan) { memory ->
             bound.captureCarWithMap(processHost, source.wire(), plan.areaWidth, plan.areaHeight,
                 plan.fillBackground, plan.left, memory).also { size ->
-                if (source.windowToken != null && size?.isEmpty() == true && userServiceBinder === expected) onWindowLost()
+                if (source.windowToken != null && size?.isEmpty() == true && mapServiceBinder === expected) onWindowLost()
             }
         } ?: return null
-        if (userServiceBinder === expected) return image
+        if (mapServiceBinder === expected) return image
         image.recycle()
         return null
     }
@@ -284,7 +291,7 @@ object SpikeShell {
     }
 
     /** 绑定（幂等）。返回人话结果，写进 spike 报告。 */
-    suspend fun connect(context: Context, current: () -> Boolean = { true }): String {
+    suspend fun connect(context: Context, mapOnly: Boolean = false, current: () -> Boolean = { true }): String {
         return bindMutex.withLock {
             if (!current()) return@withLock "expired"
             if (confirmCurrentHost(::currentBinding) { confirmHost(it.service, 750) }) {
@@ -295,13 +302,13 @@ object SpikeShell {
             disconnect()
             isBinding = true
             try {
-                val result = connectUnlocked(context)
+                val result = connectUnlocked(context, mapOnly)
                 if (result != HOST_UNAVAILABLE) return@withLock result
                 // The idle process can reject transactions just before Shizuku sees its death.
                 disconnect()
                 delay(800)
                 if (!current()) return@withLock "expired"
-                connectUnlocked(context)
+                connectUnlocked(context, mapOnly)
             } catch (cancelled: CancellationException) {
                 disconnect()
                 throw cancelled
@@ -323,11 +330,11 @@ object SpikeShell {
         return awaitHostAttachment(probe, timeoutMs)
     }
 
-    private suspend fun connectUnlocked(context: Context): String {
+    private suspend fun connectUnlocked(context: Context, mapOnly: Boolean): String {
         val broker = Shizuku.getBinder()?.takeIf { it.isBinderAlive } ?: return "Shizuku 未运行"
-        val remote = IShizukuService.Stub.asInterface(broker)
         val deferred = CompletableDeferred<String>()
         val attempt = UserServiceBinding()
+        val started = android.os.SystemClock.elapsedRealtime()
         val conn = object : IShizukuServiceConnection.Stub() {
             private var callbackVersion = 0L
 
@@ -338,6 +345,7 @@ object SpikeShell {
                 }
                 val version = synchronized(bindingState) {
                     if (binding !== attempt) return
+                    attempt.callbackReceived.complete(Unit)
                     clearServiceDeath()
                     if (!broker.isBinderAlive || broker != Shizuku.getBinder()) {
                         died()
@@ -355,6 +363,7 @@ object SpikeShell {
                 outputJournalScope.launch {
                     if (!attempt.finished.await()) return@launch
                     val attached = confirmHost(bound, 4_000)
+                    attempt.hostChecked = true
                     withContext(Dispatchers.Main.immediate) {
                         synchronized(bindingState) {
                             if (binding !== attempt || callbackVersion != version) return@withContext
@@ -378,6 +387,7 @@ object SpikeShell {
             override fun died() {
                 synchronized(bindingState) {
                     if (binding !== attempt) return
+                    attempt.callbackReceived.complete(Unit)
                     callbackVersion++
                     clearServiceDeath()
                     service = null
@@ -389,24 +399,44 @@ object SpikeShell {
                 SpikeReport.add("SHELL", "user service 断开")
             }
         }
+        synchronized(bindingState) { binding = attempt }
+        register(context, broker, attempt, conn, isolated = false)
+        val result = awaitUserServiceBinding(attempt.finished, deferred, 12_000,
+            attempt::stage, attempt.callbackReceived.takeIf { mapOnly })
+        val outcome = synchronized(bindingState) {
+            // A callback may have committed just as the deadline expired.
+            if (binding === attempt && isConnected()) "connected"
+            else {
+                if (binding === attempt) disconnect()
+                if (result == "connected") HOST_UNAVAILABLE else result
+            }
+        }
+        SpikeReport.add("SHELL", "bind 结果: $outcome elapsedMs=${android.os.SystemClock.elapsedRealtime() - started}")
+        return outcome
+    }
+
+    private fun register(context: Context, broker: IBinder, attempt: UserServiceBinding,
+                         conn: IShizukuServiceConnection, isolated: Boolean) {
+        val remote = IShizukuService.Stub.asInterface(broker)
         val component = ComponentName(context.packageName, SpikeShellService::class.java.name)
         val identity = Bundle().apply {
             putParcelable(ShizukuApiConstants.USER_SERVICE_ARG_COMPONENT, component)
-            userServiceTag(Process.myUid())?.let { putString(ShizukuApiConstants.USER_SERVICE_ARG_TAG, it) }
+            val tag = if (isolated) "map-u${Process.myUid() / 100_000}" else userServiceTag(Process.myUid())
+            tag?.let { putString(ShizukuApiConstants.USER_SERVICE_ARG_TAG, it) }
         }
         val options = Bundle(identity).apply {
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DAEMON, false)
-            putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, "spike")
+            putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, if (isolated) "spike_map" else "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 39)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 40)
         }
-        synchronized(bindingState) { binding = attempt }
-        SpikeReport.add("SHELL", "调用 bindUserService → ${context.packageName}:spike")
+        SpikeReport.add("SHELL", "bindUserService lane=${if (isolated) "map" else "shared"}")
         // The SDK caches callbacks by component and unbind(false) clears the whole set. Use the
         // same AIDL and service identity, but keep both transactions on this broker and callback.
         var canDetach = false
-        bindingRpcs.start(broker, attempt, bind = {
+        val rpcs = if (isolated) mapRpcs else bindingRpcs
+        rpcs.start(broker, attempt, bind = {
             runCatching {
                 if (Shizuku.getBinder() != broker) return@runCatching false
                 val version = Shizuku.getVersion()
@@ -415,6 +445,7 @@ object SpikeShell {
                 @android.annotation.SuppressLint("RestrictedApi")
                 val supportsDetach = version >= 14 || (version == 13 && Shizuku.getServerPatchVersion() >= 4)
                 if (attempt.closed.isCompleted || Shizuku.getBinder() != broker) return@runCatching false
+                if (isolated && !supportsDetach) return@runCatching false
                 canDetach = supportsDetach
                 remote.addUserService(conn, options)
                 true
@@ -429,10 +460,54 @@ object SpikeShell {
                 remote.removeUserService(conn, remove)
             }
         })
-        val result = awaitUserServiceBinding(attempt.finished, deferred, 12_000)
-        if (result != "connected") disconnect()
-        SpikeReport.add("SHELL", "bind 结果: $result")
-        return result
+    }
+
+    // Only map observation and capture may use this extra instance. Never publish it as the
+    // audio/display service or remove a shared Shizuku record to recover a missing callback.
+    private class MapHost(val service: ISpikeShell, val current: () -> Boolean)
+    private val mapHost = java.util.concurrent.atomic.AtomicReference<MapHost?>()
+    private fun mapService(): ISpikeShell? = currentBinding()?.service ?: mapHost.get()?.let {
+        if (it.service.asBinder().isBinderAlive && it.current()) it.service else null
+    }
+    internal val mapServiceBinder: IBinder? get() = mapService()?.asBinder()
+
+    internal suspend fun bindIsolatedMap(context: Context, expected: Any, current: () -> Boolean): String {
+        val broker = Shizuku.getBinder()?.takeIf { it === expected && it.isBinderAlive } ?: return "expired"
+        if (!current() || isConnected()) return "expired"
+        val attempt = UserServiceBinding()
+        val callback = CompletableDeferred<IBinder?>()
+        val conn = object : IShizukuServiceConnection.Stub() {
+            override fun connected(binder: IBinder?) { callback.complete(binder) }
+            override fun died() {
+                callback.complete(null)
+                attempt.close()
+            }
+        }
+        fun eligible() = !attempt.closed.isCompleted && broker.isBinderAlive &&
+            Shizuku.getBinder() === broker && current() && !isConnected()
+        var retained = false
+        try {
+            register(context, broker, attempt, conn, isolated = true)
+            val result = awaitMapHost(attempt.finished, callback, ::eligible) { binder ->
+                ISpikeShell.Stub.asInterface(binder).takeIf { confirmHost(it, 4_000) }
+            }
+            val bound = result.host ?: return result.diagnostic
+            if (!eligible() || !bound.asBinder().isBinderAlive) return "expired"
+            val host = MapHost(bound, ::eligible)
+            mapHost.set(host)
+            retained = true
+            outputJournalScope.launch {
+                try {
+                    while (mapHost.get() === host && bound.asBinder().isBinderAlive && eligible()) delay(500)
+                } finally {
+                    mapHost.compareAndSet(host, null)
+                    attempt.close()
+                }
+            }
+            return "connected"
+        } finally {
+            if (!retained) attempt.close()
+        }
     }
 
     private fun requestOutputJournal(): ISpikeShell? = synchronized(bindingState) {
@@ -458,6 +533,13 @@ object SpikeShell {
                     }
             }.getOrDefault(false)
         }, onWaiting = { SpikeReport.add("CALL-AUDIO", "output recovery journal waiting for shell acknowledgement") })
+    }
+
+    internal fun refreshProjectionSurface(expected: IBinder, id: Int, surface: Surface, current: () -> Boolean): Boolean {
+        val shell = currentBinding()?.service?.takeIf { id > 0 && it.asBinder() === expected && surface.isValid }
+            ?: return false
+        // Re-submit the existing output in one transaction. Never leave a live display detached.
+        return runCatching { current() && shell.updateDisplaySurface(id, surface, 0, 0, 0).startsWith("OK") }.getOrDefault(false)
     }
 
     internal fun restoreProjectionDisplayPower(expected: IBinder, id: Int): String {
@@ -495,6 +577,13 @@ object SpikeShell {
     /** P2：只释放指定副屏（D1/D2 并存）。 */
     fun releaseDisplay(displayId: Int): String = runCatching {
         service?.releaseDisplayById(displayId) ?: "ERR 未连接"
+    }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+
+    /** Delayed cleanup must call the checked service even if Shizuku rebinds during the RPC. */
+    internal fun releaseDisplay(displayId: Int, owner: IBinder): String = runCatching {
+        val bound = currentBinding()?.service?.takeIf { it.asBinder() == owner }
+            ?: return "ERR display owner changed"
+        bound.releaseDisplayById(displayId)
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
 
     fun status(): String = runCatching {
@@ -594,7 +683,21 @@ internal suspend fun <T : Any> confirmCurrentHost(current: () -> T?, confirm: su
     return confirm(bound) && current() == bound
 }
 
-internal suspend fun awaitUserServiceBinding(request: Deferred<Boolean>, callback: Deferred<String>, timeoutMs: Long): String =
-    withTimeoutOrNull(timeoutMs) {
-        if (request.await()) callback.await() else "bindUserService 调用失败"
-    } ?: "绑定超时（12s）"
+internal const val CALLBACK_TIMEOUT = "绑定超时 stage=callback"
+
+internal suspend fun awaitUserServiceBinding(
+    request: Deferred<Boolean>, callback: Deferred<String>, timeoutMs: Long,
+    phase: () -> String = { "callback" },
+    mapCallback: Deferred<Unit>? = null,
+): String {
+    var registered = false
+    return withTimeoutOrNull(timeoutMs) {
+        registered = request.await()
+        if (!registered) return@withTimeoutOrNull "bindUserService 调用失败"
+        // Two normal, fast registrations with missing callbacks plus backoff should
+        // leave time for an isolated map host inside the existing 20 s stream grace.
+        if (mapCallback != null && withTimeoutOrNull(4_000) { mapCallback.await() } == null &&
+            !mapCallback.isCompleted) return@withTimeoutOrNull CALLBACK_TIMEOUT
+        callback.await()
+    } ?: "绑定超时 stage=" + if (registered) phase() else "request"
+}
