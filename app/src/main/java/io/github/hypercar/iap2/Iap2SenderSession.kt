@@ -41,6 +41,7 @@ interface Iap2LinkChannel {
     fun queueGuardedControl(
         bytes: ByteArray, canStart: () -> Boolean, hudMessageId: Int = 0, ordered: Boolean = false,
         commitStart: (() -> Boolean)? = null, onDiscarded: (() -> Unit)? = null, stopMessageId: Int = 0,
+        onWritten: (() -> Unit)? = null,
     ): Boolean {
         if (!canStart() || commitStart?.invoke() == false) {
             onDiscarded?.invoke()
@@ -54,6 +55,7 @@ interface Iap2LinkChannel {
             if (!sendHudControl(bytes.copyOfRange(offset, end), false, hudMessageId)) return false
             offset = end
         }
+        onWritten?.invoke()
         return true
     }
     fun flushGuardedControl(
@@ -175,7 +177,6 @@ class Iap2SenderSession internal constructor(
         onSeek(position, track) { channel.isAlive && channel.linkGeneration == generation && current() }
     }, artworkSnapshot = nowPlayingArtworkProvider)
     private fun newNavigationSession() = RouteGuidanceSession(log = log,
-        requiresTripMetadata = profile.protocolProfileId == "bmw_id85",
         receiverTripCache = if (profile.protocolProfileId.startsWith("bmw_"))
             RouteGuidanceSession.ReceiverTripCache() else null)
     private var navigation = newNavigationSession()
@@ -662,7 +663,9 @@ class Iap2SenderSession internal constructor(
 
         val endpoint =
             if (startSession != null) {
-                emitStartSession(startSession, phase1 = true) ?: endpointOf(null, wifi ?: wifiFromExchange)
+                emitStartSession(startSession, phase1 = true) ?: (wifi ?: wifiFromExchange).let { credentials ->
+                    endpointOf(null, credentials).copy(legacyWifiConfiguration = wifiFromExchange != null && credentials == wifiFromExchange)
+                }
             } else {
                 // 不能断言「该车机不发」：Audi MMI 9310 声明会发、也确实发，只是晚到
                 // 2 分 35 秒（cardeck 2026-10-18 日志）。措辞保留「稍后可能补发」的预期。
@@ -699,7 +702,7 @@ class Iap2SenderSession internal constructor(
                     )
                     log("iap2 提示：请在车机上进入「移动设备 → 选择本机 → Apple CarPlay」点一次；链路会一直保持")
                 }
-                endpointOf(null, wifiOnly)
+                endpointOf(null, wifiOnly).copy(legacyWifiConfiguration = wifiFromExchange != null && wifiOnly == wifiFromExchange)
             }
         // ID8.5 reports both transport identifiers during the declared greetings.
         if (!id85 && profile.id != HeadUnitProfiles.LINCOLN_ID && profile.sendTransportIdentifier) {
@@ -1183,7 +1186,9 @@ class Iap2SenderSession internal constructor(
                     configuration.bssid == it.bssid &&
                     !wifiHistory.isRetiredRecoveryCredential(it.ssid, it.passphrase, it.securityType, it.bssid)
             } == true
-            val endpoint = endpointOf(start.takeIf { sameHotspot }, configuration).copy(densoOutbackWifi = densoOutback)
+            val endpoint = endpointOf(start.takeIf { sameHotspot }, configuration).copy(
+                densoOutbackWifi = densoOutback, legacyWifiConfiguration = true,
+            )
             val remember = { wifiHistory.remember(configuration) }
             Iap2EndpointUpdate(endpoint, { remember() }) {
                 remember()
@@ -1389,6 +1394,7 @@ class Iap2SenderSession internal constructor(
             log("MGU-AUTH: AA03 ${Mfi3AccessoryVerifier.failureFields(error, "challenge_signature")} result=rejected $signatureFields elapsedSinceSubmitMs=$elapsed")
             rejectMfi(error)
         }
+        endpointGeneration.confirmMfi(key)
         log("MGU-AUTH: AA03 signature=verified $signatureFields elapsedSinceSubmitMs=$elapsed")
         send(Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED)
     }
@@ -1438,6 +1444,7 @@ class Iap2SenderSession internal constructor(
                 log("iap2 rx=0xaa03 ${Mfi3AccessoryVerifier.failureFields(error, "challenge_signature")} result=rejected $signatureFields elapsedSinceSubmitMs=$elapsed")
                 rejectMfi(error)
             }
+            verifier.publicKey?.let(endpointGeneration::confirmMfi)
             log("iap2 rx=0xaa03 signature=verified $signatureFields elapsedSinceSubmitMs=$elapsed")
             ensureActive("MFi 响应接收后")
             channel.commitMfi { MfiLengthMemory.recordSuccess(context, receiverKey, challenge.size) }
@@ -1838,6 +1845,7 @@ class Iap2SenderSession internal constructor(
             serviceControlUpdates()
             val pollMillis = when {
                 channel.hasQueuedGuardedControl -> 50L
+                subscriptions.awaitingFirstCommunicationsSample -> Iap2CommunicationsSampler.CACHE_POLL_MILLIS
                 nowPlaying.hasFileWork || nowPlaying.metadataUpdatesActive -> Iap2NowPlayingSession.POLL_INTERVAL_MS
                 else -> IDLE_POLL_MILLIS
             }
@@ -1898,6 +1906,7 @@ class Iap2SenderSession internal constructor(
         val now = nanoTime() / 1_000_000
         subscriptions.drain(now).forEach { frame ->
             val phoneList = subscriptions.guardPhoneListReply(frame)
+            val communications = subscriptions.guardCommunicationsReply(frame)
             if (frame.messageId == Iap2MessageIds.CALL_STATE_UPDATE) {
                 ensureActive("发送 0x4155 前")
                 // Only the control worker may start 0x4155, after dispatching pending STOP messages.
@@ -1906,6 +1915,15 @@ class Iap2SenderSession internal constructor(
                         stopMessageId = Iap2MessageIds.STOP_CALL_STATE_UPDATES)) {
                     ensureCurrentLink()
                     throw IOException("iAP2 链路在排队 0x4155 时关闭")
+                }
+            } else if (communications != null) {
+                ensureActive("发送 0x4158 前")
+                if (!channel.queueGuardedControl(Iap2Csm.encode(frame.messageId, frame.body),
+                        canStart = communications.canStart, ordered = true,
+                        stopMessageId = Iap2MessageIds.STOP_COMMUNICATIONS_UPDATES,
+                        onWritten = communications.onWritten, onDiscarded = communications.onDiscarded)) {
+                    ensureCurrentLink()
+                    throw IOException("iAP2 链路在排队 0x4158 时关闭")
                 }
             } else if (phoneList != null) {
                 ensureActive("发送 0x4171 前")
@@ -1943,7 +1961,8 @@ class Iap2SenderSession internal constructor(
             }).forEach {
                 val frame = it.frame
                 if (!channel.queueGuardedControl(Iap2Csm.encode(frame.messageId, frame.body), it.canStart,
-                        hudMessageId = frame.messageId, commitStart = it.commitStart, onDiscarded = it.onDiscarded)) {
+                        hudMessageId = frame.messageId, commitStart = it.commitStart, onDiscarded = it.onDiscarded,
+                        onWritten = it.onWritten)) {
                     ensureCurrentLink()
                     throw IOException("iAP2 链路在排队 0x${frame.messageId.toString(16)} 时关闭")
                 }

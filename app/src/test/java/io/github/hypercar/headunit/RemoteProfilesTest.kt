@@ -46,6 +46,38 @@ class RemoteProfilesTest {
         }
     }
 
+    @Test fun updatedCatalogBrandCannotChangeBmwCtrlRecovery() {
+        val remote = RemoteProfiles.parseSnapshot("""{"_schema":${RemoteProfiles.SCHEMA},"profiles":[
+            {"id":"bmw_id6","brandId":"mini"},
+            {"id":"bmw_id85","brandId":"mini"},
+            {"id":"bmw_id9","brandId":"mini"},
+            {"id":"motorcycle_generic","brandId":"bmw"},
+            {"id":"generic","brandId":"bmw"},
+            {"id":"bmw_remote_receiver","brandId":"bmw"}
+        ]}""")
+        val effective = RemoteProfiles.mergeCatalog(HeadUnitProfiles.builtin, remote)
+        for ((id, brand) in listOf("bmw_id6" to "mini", "bmw_id85" to "mini", "bmw_id9" to "mini",
+            "motorcycle_generic" to "bmw", "generic" to "bmw", "bmw_remote_receiver" to "bmw")) {
+            val selection = effective.select(id)
+            assertTrue(id, selection.remote)
+            assertEquals(id, brand, selection.profile?.listing?.brandId)
+        }
+        assertEquals(setOf("bmw_id6", "bmw_id85", "bmw_id9"),
+            effective.profiles.filter { it.usesBmwCtrlRecovery }.map { it.id }.toSet())
+    }
+
+    @Test fun metadataOnlyCatalogRefreshKeepsTheCoordinatorForAnEligibleProfile() {
+        val original = HeadUnitProfiles.BMW_ID85
+        val remote = RemoteProfiles.parseSnapshot("""{"_schema":${RemoteProfiles.SCHEMA},"versionedProfiles":[
+            {"id":"bmw_id85","label":"iDrive","brandId":"mini","minVersionCode":10716}
+        ]}""")
+        val refreshed = RemoteProfiles.mergeCatalog(HeadUnitProfiles.builtin, remote, 10716)
+            .profiles.single { it.id == original.id }
+        assertEquals("mini", refreshed.listing.brandId)
+        assertEquals(10716, refreshed.minVersionCode)
+        assertTrue(original.matchesCoordinatorProfile(refreshed))
+    }
+
     @Test fun mguUsesResourceLifecycleWithoutChangingBootstrapOrActivationPolicy() {
         val mgu = HeadUnitProfiles.BMW_ID85
         assertTrue(mgu.screenResourceLifecycleEnabled(false))
@@ -87,7 +119,6 @@ class RemoteProfilesTest {
             .single { it.id == "volkswagen_mib" }
         assertEquals(HeadUnitProfiles.VOLKSWAGEN, effective)
         assertTrue(effective.verified)
-        assertTrue(HeadUnitProfiles.MERCEDES_MBUX.verified)
     }
 
     @Test fun cachedSchemaSixCannotDisableAudiHandshakeMessages() {
@@ -305,6 +336,7 @@ class RemoteProfilesTest {
         assertEquals(10716, remote.getValue(HeadUnitProfiles.MOTORCYCLE_ID).minVersionCode)
         assertEquals(10759, remote.getValue(HeadUnitProfiles.LINCOLN_ID).minVersionCode)
         assertEquals(10764, remote.getValue(HeadUnitProfiles.HONDA_HFT1_ID).minVersionCode)
+        assertEquals(10773, remote.getValue(HeadUnitProfiles.GM_CADILLAC_ID).minVersionCode)
         for (builtin in HeadUnitProfiles.builtin) {
             // Display copy may differ, transport and lifecycle policies must not drift.
             val actual = remote.getValue(builtin.id)

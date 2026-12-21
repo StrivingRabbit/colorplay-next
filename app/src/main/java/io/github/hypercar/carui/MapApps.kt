@@ -19,7 +19,7 @@ internal fun amapStartArguments(displayId: Int, presentation: MapPresentation, e
         AmapEntry.CAR_SPLASH, AmapEntry.CAR_MAP -> {
             val component = if (entry == AmapEntry.CAR_SPLASH) "UcarSplashActivity" else "UcarMapActivity"
             val category = if (presentation == MapPresentation.CARD) "MAP_PREVIEW" else "UCAR"
-            // Both modes use the same horizontal navigation task.
+            // Both modes use the same horizontal task with the virtual display's own metrics.
             arrayOf("start", "--activity-single-top", "-n", "$pkg/$activity$component",
                 "-a", "com.ucar.intent.action.UCAR", "-c", "com.ucar.intent.category.$category",
                 "--ez", "isUcarMode", "true", "--ei", "screenMode", presentation.mode.toString(),
@@ -34,6 +34,9 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
     GOOGLE("google", R.string.car_google_maps, "com.google.android.apps.maps");
 
     internal val usesCarInterface: Boolean get() = this != GOOGLE
+
+    // AMap's activity relaunches on a density change, even when Android keeps its task ID.
+    internal fun projectionDensityDpi(defaultDpi: Int): Int = if (this == AMAP) 280 else defaultDpi
 
     fun carLaunchCommand(displayId: Int, presentation: MapPresentation, initial: Boolean): String {
         val activity = when (this) {
@@ -79,13 +82,15 @@ object MapApps {
 
     fun selected(context: Context): MapProvider? = resolve(CarUiSettings.defaultMap, installed(context))
 
-    internal fun supportsAmapOutputs(context: Context): Boolean {
+    internal fun selectedForNavigation(context: Context): MapProvider? {
         // The navigation and encoder callbacks poll this gate frequently.
         val now = SystemClock.elapsedRealtime()
         val providers = installedMaps?.takeIf { now - it.checkedAt < NAVIGATION_PACKAGE_CHECK_MS }?.providers
             ?: installed(context)
-        return supportsAmapOutputs(CarUiSettings.defaultMap, providers)
+        return resolve(CarUiSettings.defaultMap, providers)
     }
+
+    internal fun supportsAmapOutputs(context: Context): Boolean = selectedForNavigation(context) == MapProvider.AMAP
 
     internal fun supportsAmapOutputs(preferred: MapProvider, installed: List<MapProvider>): Boolean =
         resolve(preferred, installed) == MapProvider.AMAP

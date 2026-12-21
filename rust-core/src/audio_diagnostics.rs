@@ -10,6 +10,18 @@ const PCM_CACHE_PACKETS: usize = 72;
 const CACHE_AGE: Duration = Duration::from_millis(500);
 const MAX_PER_REQUEST: u16 = 16;
 const MAX_PER_SECOND: u16 = 32;
+const MAX_FUTILE_PER_SECOND: u16 = 8;
+
+struct ResendBudget {
+    attempts: u16,
+    futile_attempts: u16,
+}
+
+impl Default for ResendBudget {
+    fn default() -> Self {
+        Self { attempts: MAX_PER_SECOND, futile_attempts: MAX_FUTILE_PER_SECOND }
+    }
+}
 
 struct CachedRtp {
     seq: u16,
@@ -50,10 +62,11 @@ impl ResendCache {
         packets.push_back(CachedRtp { seq, generation, sent_at: Instant::now(), wire });
     }
 
-    fn response(&self, seq: u16, generation: u64) -> Option<Vec<u8>> {
+    fn response(&self, seq: u16, generation: u64) -> Option<(Vec<u8>, Instant)> {
         let packets = self.packets.lock();
-        let original = &packets.iter().rev().find(|p|
-            p.seq == seq && p.generation == generation && p.sent_at.elapsed() <= CACHE_AGE)?.wire;
+        let packet = packets.iter().rev().find(|p|
+            p.seq == seq && p.generation == generation && p.sent_at.elapsed() <= CACHE_AGE)?;
+        let original = &packet.wire;
         let length = u16::try_from(original.len()).ok()?;
         let mut response = Vec::with_capacity(4 + original.len());
         response.extend_from_slice(&[0x80, 0xd6]);
@@ -62,7 +75,7 @@ impl ResendCache {
         // and dispatches everything after the four-byte header to its RTP path.
         response.extend_from_slice(&length.to_le_bytes());
         response.extend_from_slice(original);
-        Some(response)
+        Some((response, packet.sent_at))
     }
 }
 
@@ -74,6 +87,8 @@ struct ResendTotals {
     futile_sent: u64,
     send_errors: u64,
     skipped: u64,
+    futile_limited: u64,
+    max_sent_age_us: Option<u64>,
 }
 
 impl ResendTotals {
@@ -84,35 +99,46 @@ impl ResendTotals {
         self.futile_sent += result.futile_sent;
         self.send_errors += result.send_errors;
         self.skipped += result.skipped;
+        self.futile_limited += result.futile_limited;
+        self.max_sent_age_us = self.max_sent_age_us.max(result.max_sent_age_us);
     }
 
     fn fields(&self) -> String {
-        format!("cacheHits={} cacheMisses={} d6Sent={} d6SendErrors={} d6FutileSent={} resendSkipped={}",
-            self.hits, self.misses, self.sent, self.send_errors, self.futile_sent, self.skipped)
+        format!("cacheHits={} cacheMisses={} d6Sent={} d6SendErrors={} d6FutileSent={} resendSkipped={} futileLimited={} maxSentAgeUs={:?}",
+            self.hits, self.misses, self.sent, self.send_errors, self.futile_sent, self.skipped,
+            self.futile_limited, self.max_sent_age_us)
     }
 }
 
-fn resend(socket: &UdpSocket, destination: Option<SocketAddr>, cache: &ResendCache, first: u16, count: u16, budget: &mut u16) -> ResendTotals {
+fn resend(socket: &UdpSocket, destination: Option<SocketAddr>, cache: &ResendCache, first: u16, count: u16, budget: &mut ResendBudget) -> ResendTotals {
     let limit = count.min(MAX_PER_REQUEST);
     let mut result = ResendTotals { skipped: u64::from(count - limit), ..Default::default() };
     let Some(generation) = cache.generation() else {
         result.skipped = u64::from(count);
         return result;
     };
-    for offset in 0..limit {
+    let mut candidates: Vec<_> = (0..limit).map(|offset| {
         let seq = first.wrapping_add(offset);
-        let response = cache.response(seq, generation);
+        (seq, cache.response(seq, generation))
+    }).collect();
+    candidates.sort_by_key(|(_, response)| response.is_none());
+    for (seq, response) in candidates {
         let hit = response.is_some();
         result.hits += u64::from(hit);
         result.misses += u64::from(!hit);
-        if *budget == 0 {
+        if !hit && budget.futile_attempts == 0 {
+            result.skipped += 1;
+            result.futile_limited += 1;
+            continue;
+        }
+        if budget.attempts == 0 {
             result.skipped += 1;
             continue;
         }
         // xiap2 uses an eight-byte negative response with original sequence and zero pad.
         let [hi, lo] = seq.to_be_bytes();
         let futile = [0x80, 0xd6, 4, 0, hi, lo, 0, 0];
-        let bytes = response.as_deref().unwrap_or(&futile);
+        let bytes = response.as_ref().map_or(futile.as_slice(), |(wire, _)| wire.as_slice());
         let socket = socket2::SockRef::from(socket);
         let Some(written) = cache.with_send(generation, || match destination {
             Some(peer) => socket.send_to_with_flags(bytes, &peer.into(), libc::MSG_DONTWAIT),
@@ -121,10 +147,17 @@ fn resend(socket: &UdpSocket, destination: Option<SocketAddr>, cache: &ResendCac
             result.skipped += 1;
             continue;
         };
-        *budget -= 1;
+        budget.attempts -= 1;
+        if !hit { budget.futile_attempts -= 1; }
         match written {
-            Ok(n) if n == bytes.len() && hit => result.sent += 1,
-            Ok(n) if n == bytes.len() => result.futile_sent += 1,
+            Ok(n) if n == bytes.len() => {
+                if let Some((_, sent_at)) = response {
+                    result.sent += 1;
+                    result.max_sent_age_us = result.max_sent_age_us.max(Some(sent_at.elapsed().as_micros() as u64));
+                } else {
+                    result.futile_sent += 1;
+                }
+            }
             _ => result.send_errors += 1,
         }
     }
@@ -160,6 +193,10 @@ impl Drop for ControlObserver {
 impl ControlObserver {
     pub(crate) fn set_resend_active(&self, active: bool) { self.cache.set_active(active); }
 
+    pub(crate) fn discard_previous_media(&self) {
+        self.cache.packets.lock().clear();
+    }
+
     pub(crate) fn start(socket: Arc<UdpSocket>, label: String, ownership: watch::Receiver<Ownership>,
         pcm: bool, peer_ip: Option<IpAddr>, port_refusal: Option<Arc<UdpRefusals>>, resend_active: bool) -> Self {
         let local = socket.local_addr().map(|a| a.port()).ok();
@@ -189,7 +226,7 @@ async fn observe_control(socket: Arc<UdpSocket>, peer_ip: Option<IpAddr>, label:
     summary.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (mut requested_packets, mut other, mut candidates, mut errors) = (0u64, 0u64, 0u64, 0u64);
     let mut last = None;
-    let mut budget = MAX_PER_SECOND;
+    let mut budget = ResendBudget::default();
     let mut budget_window = Instant::now();
     // The sentinel byte distinguishes an oversized datagram from the extended request.
     let mut bytes = [0; 17];
@@ -206,7 +243,7 @@ async fn observe_control(socket: Arc<UdpSocket>, peer_ip: Option<IpAddr>, label:
                         let now = monotonic_nanos();
                         last = Some((first, count, now));
                         if budget_window.elapsed() >= Duration::from_secs(1) {
-                            budget = MAX_PER_SECOND;
+                            budget = ResendBudget::default();
                             budget_window = Instant::now();
                         }
                         let result = resend(&socket, peer_ip.map(|_| source), &cache, first, count, &mut budget);
@@ -500,12 +537,24 @@ pub(crate) struct FeedbackSnapshot {
     losses: u64,
     written_rtp: Option<u32>,
     mono_ns: u64,
+    buffered_recovery_owned: Option<bool>,
 }
 
 impl FeedbackSource {
     pub(crate) fn snapshot(&self, losses: u64) -> FeedbackSnapshot {
-        let written_rtp = self.position.upgrade().and_then(|position| position.read(losses));
-        FeedbackSnapshot { source: self.clone(), losses, written_rtp, mono_ns: monotonic_nanos() }
+        self.snapshot_at(losses, Some(losses), None)
+    }
+
+    pub(crate) fn snapshot_buffered_recovery(&self, ownership: Ownership) -> FeedbackSnapshot {
+        // While the car holds audio, pair its current sample with the sender's
+        // last write from immediately before this loss.
+        let write_generation = if ownership.owned { Some(ownership.losses) } else { ownership.losses.checked_sub(1) };
+        self.snapshot_at(ownership.losses, write_generation, Some(ownership.owned))
+    }
+
+    fn snapshot_at(&self, losses: u64, write_generation: Option<u64>, buffered_recovery_owned: Option<bool>) -> FeedbackSnapshot {
+        let written_rtp = write_generation.and_then(|generation| self.position.upgrade()?.read(generation));
+        FeedbackSnapshot { source: self.clone(), losses, written_rtp, mono_ns: monotonic_nanos(), buffered_recovery_owned }
     }
 }
 
@@ -513,6 +562,21 @@ impl FeedbackSource {
 struct RtpObservation {
     written: u32,
     mono_ns: u64,
+}
+
+struct BufferedFeedbackWindow {
+    target: ClockTarget,
+    position: Weak<RtpPosition>,
+    generation: u64,
+    owned: bool,
+    before_queue: RtpObservation,
+    after_reply: RtpObservation,
+}
+
+struct BufferedFeedbackSample {
+    window: BufferedFeedbackWindow,
+    cseq: Option<i32>,
+    sample_time: u32,
 }
 
 #[derive(Default)]
@@ -523,6 +587,10 @@ pub(crate) struct FeedbackTrace {
     clock: SampleClock,
     comparison: Option<(ClockTarget, RtpObservation, RtpObservation)>,
     feedback_sink:Option<(ClockTarget,u64,Weak<RtpPosition>,u64)>,
+    previous_samples: Vec<((u64, i64, i64), u32)>,
+    buffered_window: Option<BufferedFeedbackWindow>,
+    buffered_previous: Option<BufferedFeedbackSample>,
+    trace_buffered_recovery: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,6 +644,10 @@ impl SampleClock {
 }
 
 impl FeedbackTrace {
+    pub(crate) fn new(trace_buffered_recovery: bool) -> Self {
+        Self { trace_buffered_recovery, ..Self::default() }
+    }
+
     fn set_clock_target(&mut self, target: Option<(ClockTarget, u64)>) {
         if self.clock_target != target {
             self.clock_target = target;
@@ -586,8 +658,23 @@ impl FeedbackTrace {
     pub(crate) fn set_observation_snapshots(&mut self, before: Option<FeedbackSnapshot>, after: Option<FeedbackSnapshot>) {
         let matching = before.zip(after).filter(|(before, after)| {
             before.losses == after.losses && before.source.target == after.source.target &&
+                before.buffered_recovery_owned == after.buffered_recovery_owned &&
                 before.source.position.ptr_eq(&after.source.position)
         });
+        self.buffered_window = matching.as_ref().and_then(|(before, after)| {
+            let target = before.source.target;
+            if target.stream_type != 103 { return None; }
+            Some(BufferedFeedbackWindow {
+                target,
+                position: before.source.position.clone(),
+                generation: before.losses,
+                owned: before.buffered_recovery_owned?,
+                before_queue: RtpObservation { written: before.written_rtp?, mono_ns: before.mono_ns },
+                after_reply: RtpObservation { written: after.written_rtp?, mono_ns: after.mono_ns },
+            })
+        });
+        // Keep borrowed snapshots out of the generic audio clock diagnostics.
+        let matching = matching.filter(|(before, _)| before.buffered_recovery_owned != Some(false));
         self.feedback_sink=matching.as_ref().map(|(before,_)| (before.source.target,before.losses,before.source.position.clone(),before.mono_ns));
         self.set_clock_target(matching.as_ref().and_then(|(before, _)| {
             before.source.high_accuracy.then_some((before.source.target, before.losses))
@@ -599,13 +686,56 @@ impl FeedbackTrace {
         });
     }
 
+    fn observe_buffered_return(&mut self, rtsp: u64, cseq: Option<i32>, streams: &[Value]) -> Option<String> {
+        let window = self.buffered_window.take()?;
+        let target = window.target;
+        if target.rtsp != rtsp || target.rate == 0 { return None; }
+        let stream = unique_stream(streams, target)?;
+        let rate = f64::from(target.rate);
+        if feedback_rate(stream).is_some_and(|reported| !(0.95 * rate..=1.05 * rate).contains(&reported)) {
+            return None;
+        }
+        let sample_time = u32::try_from(stream.get("sampleTime")?.as_int()?).ok()?;
+        let after = BufferedFeedbackSample { window, cseq, sample_time };
+        let before = self.buffered_previous.replace(after)?;
+        let after = self.buffered_previous.as_ref()?;
+        let generation = after.window.generation;
+        let preceding_generation = if before.window.owned {
+            before.window.generation.checked_add(1) == Some(generation)
+        } else {
+            before.window.generation == generation
+        };
+        if !after.window.owned || !preceding_generation || before.window.target != target ||
+            !before.window.position.ptr_eq(&after.window.position) {
+            return None;
+        }
+        let before_phase = if before.window.owned { "before_loss" } else { "borrowed" };
+        let before_rtp_generation = if before.window.owned { before.window.generation } else { generation.checked_sub(1)? };
+        let before_ahead = before.window.after_reply.written.wrapping_sub(before.sample_time) as i32;
+        let after_ahead = after.window.after_reply.written.wrapping_sub(after.sample_time) as i32;
+        Some(format!(concat!(
+            "ID9-298 ownership_return generation={} type=103 streamConnectionID={} rate={} ",
+            "beforePhase={} beforeGeneration={} beforeCSeq={:?} beforeSampleTime={} beforeWrittenRtp={} ",
+            "beforeRtpGeneration={} beforeWrittenAheadFrames={} beforeQueueRtp={} beforeQueueMonoNs={} beforeReplyMonoNs={} ",
+            "afterPhase=rtp_written afterCSeq={:?} afterSampleTime={} afterWrittenRtp={} afterWrittenAheadFrames={} ",
+            "afterQueueRtp={} afterQueueMonoNs={} afterReplyMonoNs={}"),
+            generation, target.stream_id, target.rate, before_phase, before.window.generation,
+            before.cseq, before.sample_time, before.window.after_reply.written, before_rtp_generation, before_ahead,
+            before.window.before_queue.written, before.window.before_queue.mono_ns, before.window.after_reply.mono_ns,
+            after.cseq, after.sample_time, after.window.after_reply.written, after_ahead,
+            after.window.before_queue.written, after.window.before_queue.mono_ns, after.window.after_reply.mono_ns))
+    }
+
     pub(crate) fn observe(&mut self, rtsp: u64, cseq: Option<i32>, body: &[u8]) -> Option<String> {
         let mut layout = String::new();
         let mut rows = Vec::new();
+        let mut current_samples = Vec::new();
+        let mut buffered_return = None;
         if body.is_empty() { layout.push_str("empty_body"); }
         else if body.len() > 65536 { layout.push_str("body_over_64KiB"); }
         else if let Ok(plist) = bplist::parse(body) {
             if let Some(streams) = plist.get("streams").and_then(Value::as_array) {
+                buffered_return = self.observe_buffered_return(rtsp, cseq, streams);
                 if let Some((target,generation,position,request_ns))=&self.feedback_sink {
                     if target.rtsp==rtsp && matches!(target.stream_type,100|102) {
                         if let Some(stream)=unique_stream(streams,*target) {
@@ -665,6 +795,32 @@ impl FeedbackTrace {
                         layout.push(if number.is_some() { '+' } else { '-' });
                         row.push_str(&format!(" {field}={}", number.as_deref().unwrap_or("NA")));
                     }
+                    let sample = stream.get("sampleTime").and_then(Value::as_int).and_then(|n| u32::try_from(n).ok());
+                    let (progress, delta) = match (id, sample) {
+                        // Use the sender- and grant-bound comparison for the ID9 experiment.
+                        // The wire ID in a raw feedback row can be reused by a replacement.
+                        _ if self.trace_buffered_recovery && kind == 103 => ("untracked", None),
+                        (Some(id), Some(sample)) if streams.iter().filter(|entry| {
+                            entry.get("type").and_then(Value::as_int) == Some(kind) &&
+                                entry.get("streamConnectionID").and_then(Value::as_int) == Some(id)
+                        }).count() == 1 => {
+                            let key = (rtsp, kind, id);
+                            current_samples.push((key, sample));
+                            match self.previous_samples.iter().find(|(previous, _)| *previous == key) {
+                                Some((_, previous)) => match sample.wrapping_sub(*previous) {
+                                    0 => ("unchanged", Some(0)),
+                                    n if n <= i32::MAX as u32 => ("advanced", Some(n)),
+                                    _ => ("reset_or_reordered", None),
+                                },
+                                None => ("first_report", None),
+                            }
+                        }
+                        _ => ("unknown", None),
+                    };
+                    if kind == 101 || matches!(progress, "unchanged" | "reset_or_reordered") {
+                        layout.push_str(progress);
+                    }
+                    row.push_str(&format!(" receiverSampleProgress={progress} receiverSampleDelta={delta:?}"));
                     if let Some((_, (rate, offset))) = estimate.filter(|(target, _)|
                         kind == target.stream_type && id == Some(target.stream_id)) {
                         layout.push_str(" clock");
@@ -680,17 +836,23 @@ impl FeedbackTrace {
                 }
             } else { layout.push_str("missing_or_invalid_streams"); }
         } else { layout.push_str("invalid_plist"); }
+        self.previous_samples = current_samples;
         if self.layout != layout {
             self.layout = layout;
             self.repeats = 0;
         }
         self.repeats += 1;
         // Capture a consecutive pair when fields first appear, then sample steady replies.
-        if self.repeats > 2 && self.repeats % 10 != 0 { return None; }
+        if self.repeats > 2 && self.repeats % 10 != 0 && buffered_return.is_none() { return None; }
         let detail = if rows.is_empty() {
             format!("{} streamConnectionID=unknown attribution=unknown", self.layout)
         } else { rows.join(" | ") };
-        Some(format!("AUDIO-FEEDBACK: RTSP#{rtsp} CSeq={cseq:?} monoNs={} bodyBytes={} {detail}", monotonic_nanos(), body.len()))
+        let mut line = format!("AUDIO-FEEDBACK: RTSP#{rtsp} CSeq={cseq:?} monoNs={} bodyBytes={} {detail}; receiver_audio=unknown", monotonic_nanos(), body.len());
+        if let Some(buffered_return) = buffered_return {
+            line.push_str(" | ");
+            line.push_str(&buffered_return);
+        }
+        Some(line)
     }
 }
 
@@ -781,6 +943,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_misses_leave_room_for_useful_replies_and_hits_go_first() {
+        let ownership = crate::buffered_ownership::BufferedOwnership::default();
+        ownership.publish(true);
+        let cache = ResendCache::new(ownership.subscribe(), CACHE_PACKETS, true);
+        cache.remember(102, cache.generation().unwrap(), vec![0x80, 0x66, 0, 102]);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(peer.local_addr().unwrap()).await.unwrap();
+        let mut budget = ResendBudget::default();
+        let result = resend(&socket, None, &cache, 100, 3, &mut budget);
+        let mut packet = [0; 16];
+        let size = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut packet)).await.unwrap().unwrap();
+        assert_eq!(&packet[..size], &[0x80, 0xd6, 4, 0, 0x80, 0x66, 0, 102]);
+        assert_eq!((result.sent, result.futile_sent), (1, 2));
+        assert!(result.max_sent_age_us.is_some());
+
+        let mut suppressed = 0;
+        for first in [200, 216] {
+            suppressed += resend(&socket, None, &cache, first, 16, &mut budget).futile_limited;
+        }
+        assert_eq!(suppressed, 26);
+        assert_eq!(budget.attempts, MAX_PER_SECOND - MAX_FUTILE_PER_SECOND - 1);
+        let result = resend(&socket, None, &cache, 102, 1, &mut budget);
+        assert_eq!(result.sent, 1);
+    }
+
+    #[tokio::test]
     async fn resend_cache_expires_packets_and_bounds_each_request() {
         let ownership = crate::buffered_ownership::BufferedOwnership::default();
         ownership.publish(true);
@@ -795,11 +984,11 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.connect(peer.local_addr().unwrap()).await.unwrap();
-        let mut budget = 2;
+        let mut budget = ResendBudget { attempts: 2, ..Default::default() };
         let result = resend(&socket, None, &cache, 2, u16::MAX, &mut budget);
         assert_eq!((result.hits, result.sent, result.misses, result.send_errors), (16, 2, 0, 0));
         assert_eq!(result.skipped, u64::from(u16::MAX) - 2);
-        assert_eq!(budget, 0);
+        assert_eq!(budget.attempts, 0);
     }
 
     #[test]
@@ -977,6 +1166,26 @@ mod tests {
     }
 
     #[test]
+    fn feedback_progress_is_scoped_to_each_reported_audio_stream_and_rtsp_session() {
+        let stream = |kind, id, sample: u32| Value::dict(vec![
+            ("type", Value::int(kind)), ("streamConnectionID", Value::int(id)), ("sampleTime", Value::int(sample.into())),
+        ]);
+        let feedback = |streams| bplist::encode(&Value::dict(vec![("streams", Value::array(streams))]));
+        let mut trace = FeedbackTrace::default();
+        trace.observe(10, Some(1), &feedback(vec![stream(103, 7, u32::MAX - 15), stream(101, 8, 320)]));
+        let line = trace.observe(10, Some(2), &feedback(vec![stream(103, 7, 16), stream(101, 8, 320)])).unwrap();
+        assert!(line.contains("receiverSampleProgress=advanced receiverSampleDelta=Some(32)"), "{line}");
+        assert!(line.contains("receiverSampleProgress=unchanged receiverSampleDelta=Some(0)"), "{line}");
+        assert!(line.contains("receiver_audio=unknown"), "{line}");
+        let line = trace.observe(10, Some(3), &feedback(vec![stream(103, 7, 48), stream(101, 8, 640), stream(101, 8, 960)])).unwrap();
+        assert_eq!(line.matches("receiverSampleProgress=unknown").count(), 2, "{line}");
+        let line = trace.observe(10, Some(4), &feedback(vec![stream(101, 8, 1280)])).unwrap();
+        assert!(line.contains("receiverSampleProgress=first_report"), "{line}");
+        let line = trace.observe(11, Some(1), &feedback(vec![stream(101, 8, 1600)])).unwrap();
+        assert!(line.contains("receiverSampleProgress=first_report"), "{line}");
+    }
+
+    #[test]
     fn d4_write_totals_distinguish_udp_errors_and_do_not_count_short_writes_as_sent() {
         let mut counts = D4Counts::default();
         assert!(!counts.record(&Ok(20), 20));
@@ -1068,6 +1277,54 @@ mod tests {
         let reused_id = FeedbackSource { position: Arc::downgrade(&replacement), ..source.clone() };
         trace.set_observation_snapshots(Some(source.snapshot(8)), Some(reused_id.snapshot(8)));
         assert!(trace.comparison.is_none());
+    }
+
+    #[test]
+    fn buffered_feedback_pairs_borrowed_and_returned_samples_once_for_the_same_sender() {
+        let position = Arc::new(RtpPosition::default());
+        let target = ClockTarget { rtsp: 1, stream_id: 42, stream_type: 103, rate: 48_000 };
+        let source = FeedbackSource { target, high_accuracy: false,
+            position: Arc::downgrade(&position), port_refusal: None };
+        let snapshot = |source: &FeedbackSource, owned, losses| {
+            Some(source.snapshot_buffered_recovery(Ownership { owned, losses, ..Ownership::default() }))
+        };
+        let reply = |sample, ids: &[i64]| bplist::encode(&Value::dict(vec![("streams", Value::array(
+            ids.iter().map(|&id| Value::dict(vec![("type", Value::int(103)),
+                ("streamConnectionID", Value::int(id)), ("sampleTime", Value::int(sample))])).collect()
+        ))]));
+        let mut trace = FeedbackTrace::new(true);
+        let mut observe = |before, after, cseq, sample, ids: &[i64]| {
+            trace.set_observation_snapshots(before, after);
+            trace.observe(target.rtsp, Some(cseq), &reply(sample, ids)).unwrap_or_default()
+        };
+        position.record(4, 100);
+        assert!(!observe(snapshot(&source, false, 5), snapshot(&source, false, 5), 1, 120, &[42]).contains("ID9-298"));
+        assert!(!observe(snapshot(&source, false, 5), snapshot(&source, true, 5), 2, 130, &[42]).contains("ID9-298"));
+        assert!(!observe(snapshot(&source, true, 5), snapshot(&source, true, 5), 3, 140, &[42]).contains("ID9-298"));
+        position.record(5, 170);
+        assert!(!observe(snapshot(&source, true, 5), snapshot(&source, true, 5), 4, 150, &[42, 42]).contains("ID9-298"));
+        let line = observe(snapshot(&source, true, 5), snapshot(&source, true, 5), 5, 160, &[42, 43]);
+        assert!(line.contains("ID9-298 ownership_return generation=5"), "{line}");
+        assert!(line.contains("beforePhase=borrowed beforeGeneration=5 beforeCSeq=Some(1) beforeSampleTime=120 beforeWrittenRtp=100"), "{line}");
+        assert!(line.contains("beforeRtpGeneration=4"), "{line}");
+        assert!(line.contains("afterCSeq=Some(5) afterSampleTime=160 afterWrittenRtp=170"), "{line}");
+        assert!(!observe(snapshot(&source, true, 5), snapshot(&source, true, 5), 6, 161, &[42]).contains("ID9-298"));
+
+        let replacement = Arc::new(RtpPosition::default());
+        replacement.record(6, 250);
+        let replacement_source = FeedbackSource { position: Arc::downgrade(&replacement), ..source.clone() };
+        let delayed = observe(snapshot(&source, true, 5), snapshot(&replacement_source, true, 6), 7, 190, &[42]);
+        assert!(delayed.contains("receiverSampleProgress=untracked receiverSampleDelta=None"), "{delayed}");
+        assert!(!delayed.contains("writtenRtpAfterObservation="), "{delayed}");
+        assert!(!delayed.contains("ID9-298"), "{delayed}");
+        let new_stream = observe(snapshot(&replacement_source, true, 6), snapshot(&replacement_source, true, 6), 8, 205, &[42]);
+        assert!(new_stream.contains("receiverSampleProgress=untracked receiverSampleDelta=None"), "{new_stream}");
+        assert!(!new_stream.contains("ID9-298"), "{new_stream}");
+        replacement.record(7, 300);
+        let line = observe(snapshot(&replacement_source, true, 7), snapshot(&replacement_source, true, 7), 9, 221, &[42]);
+        assert!(line.contains("beforePhase=before_loss beforeGeneration=6 beforeCSeq=Some(8)"), "{line}");
+        replacement.record(9, 350);
+        assert!(!observe(snapshot(&replacement_source, true, 9), snapshot(&replacement_source, true, 9), 10, 310, &[42]).contains("ID9-298"));
     }
 
     #[test]

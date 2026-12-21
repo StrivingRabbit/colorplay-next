@@ -39,6 +39,7 @@ internal class CarAudioCaptureRecovery {
 /** Mutually exclusive MEDIA / map-app playback capture; never records a microphone. */
 object CarAudioCapture {
     private class Pump(
+        val generation: Long,
         val inputs: Array<ParcelFileDescriptor>,
         val owner: Binder,
         val context: Context,
@@ -51,10 +52,12 @@ object CarAudioCapture {
         var mediaFrames = 0
         var mediaHadSignal = false
         var callMonitor: Job? = null
+        var wechatMonitor: Job? = null
         @Volatile var monitorEpoch = 0L
         @Volatile var mediaSignalRevision = 0L
     }
     private var pump: Pump? = null
+    private var captureGeneration = 0L
     private var wanted = false
     private val recovery = CarAudioCaptureRecovery()
     private val captureMonitor = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -75,7 +78,10 @@ object CarAudioCapture {
             }
             // A new native engine has no previous TTS INIT, even if the shell
             // capture survived a control reconnection. Begin a fresh audio segment.
-            it.navigation?.reset()
+            it.navigation?.let { navigation ->
+                navigation.reset()
+                RustCoreBridge.nativeResetNavigationAudio()
+            }
             startCallMonitorLocked(it)
             MusicBridge.onCarAudioReady()
             return
@@ -90,8 +96,14 @@ object CarAudioCapture {
         }.getOrNull()?.takeIf { it >= 10000 } else null
         var split = false
         var timed = false
+        var watchWechat = false
         var inputs = if (uid != null) runCatching {
-            val capture = runCatching { SpikeShell.startTimedAudioCapture(owner, uid) }.getOrNull()
+            val wechat = if (android.os.Build.VERSION.SDK_INT >= 37 && HyperCarRepo.selfCallsEnabled()) runCatching {
+                val wx = context.packageManager.getApplicationInfo(WechatCalls.PACKAGE, 0).uid
+                SpikeShell.startWechatSplitCapture(owner, uid, wx, io.github.hypercar.session.WechatCallOffers)
+            }.getOrNull() else null
+            watchWechat = wechat != null
+            val capture = wechat ?: runCatching { SpikeShell.startTimedAudioCapture(owner, uid) }.getOrNull()
             timed = capture != null
             capture ?: SpikeShell.startSplitAudioCapture(owner, uid)
         }.onFailure { HyperCarRepo.log("CARUI-AUDIO: UID split unavailable: ${it.message}") }.getOrNull() else null
@@ -109,7 +121,7 @@ object CarAudioCapture {
             HyperCarRepo.log("CARUI-AUDIO: capture unavailable: ${runCatching { SpikeShell.audioCaptureStatus() }.getOrDefault("shell disconnected")}")
             return
         }
-        val current = Pump(inputs, owner, context, split, timed,externalSink)
+        val current = Pump(++captureGeneration, inputs, owner, context, split, timed, externalSink)
         current.navigation = if (split) NavigationPcmGate(object : NavigationPcmGate.Sink {
             override fun start() = synchronized(this@CarAudioCapture) {
                 if (pump === current && current.live.get()) {
@@ -128,6 +140,13 @@ object CarAudioCapture {
             }
         }) else null
         pump = current
+        if (watchWechat && split) current.wechatMonitor = captureMonitor.launch {
+            WechatCalls.popup.collect { call ->
+                if (current.live.get()) runCatching {
+                    SpikeShell.setWechatIncoming(owner, call?.state == io.github.hypercar.iap2.Iap2CallState.RINGING)
+                }
+            }
+        }
         navigationCapturePath = if (split) 2 else 1
         inputs.forEachIndexed { lane, descriptor ->
             Thread({ read(current, lane, descriptor) }, if (lane == 1) "hypercar-navigation-pcm" else "hypercar-media-pcm")
@@ -219,15 +238,14 @@ object CarAudioCapture {
 
     private fun read(current: Pump, lane: Int, descriptor: ParcelFileDescriptor) {
         var samples = 0L
-        var peak = 0
-        var squareSum = 0.0
-        var windowSamples = 0L
         var nonzeroSamples = 0L
-        var lastLog = SystemClock.elapsedRealtime()
+        val diagnosticWindow = CapturePcmDiagnosticWindow(SystemClock.elapsedRealtime())
+        val scopedMedia = lane == 0 && current.externalSink == null
         try {
             DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(descriptor)).use { input ->
                 val bytes = ByteArray(3840)
                 while (current.live.get()) {
+                    val before = if (scopedMedia) HyperCarRepo.currentProjectionAudioDiagnosticScope() else null
                     val timed = lane == 0 && current.timedMedia
                     val length = if (timed) input.readInt() else bytes.size
                     check(length in 4..bytes.size && length % 4 == 0) { "invalid capture block size=$length" }
@@ -242,17 +260,21 @@ object CarAudioCapture {
                     val pcm = ShortArray(count / 2) { i ->
                         ((bytes[i * 2].toInt() and 255) or (bytes[i * 2 + 1].toInt() shl 8)).toShort()
                     }
-                    var hasSignal = false
+                    val after = if (scopedMedia) HyperCarRepo.currentProjectionAudioDiagnosticScope() else null
+                    val receivedBootMs = SystemClock.elapsedRealtime()
+                    var peak = 0
+                    var squareSum = 0.0
+                    var blockNonzero = 0
                     for (sample in pcm) {
                         peak = maxOf(peak, kotlin.math.abs(sample.toInt()))
                         squareSum += sample.toDouble() * sample
                         if (sample.toInt() != 0) {
-                            nonzeroSamples++
-                            hasSignal = true
+                            blockNonzero++
                         }
                     }
                     samples += pcm.size
-                    windowSamples += pcm.size
+                    nonzeroSamples += blockNonzero
+                    val hasSignal = blockNonzero > 0
                     synchronized(this) {
                         if (pump !== current || !current.live.get()) return
                         if (current.externalSink != null) current.externalSink.invoke(pcm, 48000, 2)
@@ -264,12 +286,17 @@ object CarAudioCapture {
                             RustCoreBridge.nativePushAudioPcm(pcm, 48000, 2, captureNanos)
                         }
                     }
-                    val now = SystemClock.elapsedRealtime()
-                    if (now - lastLog >= 5000) {
-                        val rms = kotlin.math.sqrt(squareSum / windowSamples.coerceAtLeast(1)).toInt()
-                        HyperCarRepo.log("CARUI-${if (lane == 1) "NAV-AUDIO" else "AUDIO"}: samples=$samples nonzeroSamples=$nonzeroSamples peak=$peak rms=$rms split=${current.split} → ${if (lane == 1) "navigation PCM" else "MEDIA PCM48k stereo"}")
+                    val window = diagnosticWindow.observe(before, after, captureNanos, receivedBootMs,
+                        pcm.size, blockNonzero, peak, squareSum)
+                    if (window != null) {
+                        val mediaWindow = if (lane == 0) {
+                            val projection = window.scope
+                            " capture=${current.generation} attempt=${projection?.attempt} engine=${projection?.engine} " +
+                                "source=${projection?.source} windowStartBootMs=${window.startBootMs} bootMs=$receivedBootMs " +
+                                "windowSamples=${window.samples} windowNonzero=${window.nonzero} rate=48000 channels=2"
+                        } else ""
+                        HyperCarRepo.log("CARUI-${if (lane == 1) "NAV-AUDIO" else "AUDIO"}: samples=$samples nonzeroSamples=$nonzeroSamples peak=${window.peak} rms=${window.rms} split=${current.split} → ${if (lane == 1) "navigation PCM" else "MEDIA PCM48k stereo"}$mediaWindow")
                         if (lane == 0) HyperCarRepo.log("CARUI-AUDIO: ${runCatching { SpikeShell.audioCaptureStatus() }.getOrDefault("shell status unavailable")}")
-                        peak = 0; squareSum = 0.0; windowSamples = 0; lastLog = now
                     }
                 }
             }
@@ -289,10 +316,12 @@ object CarAudioCapture {
     }
 
     private fun retireLocked(current: Pump) {
-        // Close the gate while its generation is still current, so STOP reaches
-        // exactly this native source before any replacement may start.
-        current.navigation?.close()
+        current.navigation?.let {
+            it.close()
+            RustCoreBridge.nativeResetNavigationAudio()
+        }
         current.live.set(false)
+        current.wechatMonitor?.cancel()
         current.callMonitor?.cancel()
         if (pump === current) {
             pump = null

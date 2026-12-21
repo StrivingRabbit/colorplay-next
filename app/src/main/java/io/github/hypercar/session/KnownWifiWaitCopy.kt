@@ -15,6 +15,14 @@ internal object KnownWifiWaitCopy {
     /** Negotiating step while Mercedes is still waiting for this round's 0x4301. */
     const val ENDPOINT_STEP = "等待车机这轮 iAP2 的 0x4301"
 
+    fun invitationStep(wifiFailure: String?, defaultStep: String): String =
+        wifiFailure?.let { "等待车机新邀请：$it" } ?: defaultStep
+
+    fun invitationTimeout(wifiFailure: String?): String {
+        val timeout = "同车 Wi-Fi 恢复等待邀请超时"
+        return wifiFailure?.let { "$timeout：$it" } ?: timeout
+    }
+
     fun waitsForHeadUnitEndpoint(profileId: String?): Boolean =
         profileId == HeadUnitProfiles.MERCEDES_MBUX.id
 
@@ -33,6 +41,11 @@ internal object KnownWifiWaitCopy {
     /** New cafe accepts since this connect round started. Earlier rounds stay in the process counter. */
     fun sessionsThisRound(sessionStartCount: Int, roundBaseline: Int): Int =
         (sessionStartCount - roundBaseline).coerceAtLeast(0)
+
+    fun wakeStep(profileId: String, wifiBound: Boolean, sessionsThisRound: Int): String =
+        if (profileId == HeadUnitProfiles.BMW_ID6.id && !wifiBound && sessionsThisRound == 0)
+            "等待车机蓝牙 iAP2 协商"
+        else "车机已回连，等待 CarPlay 邀请"
 
     fun awaitingHeadUnitIap2(
         wifiBound: Boolean,

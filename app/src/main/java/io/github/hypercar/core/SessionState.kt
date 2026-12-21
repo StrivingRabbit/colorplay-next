@@ -4,6 +4,8 @@ import io.github.hypercar.headunit.ProfileBlockReason
 import io.github.hypercar.settings.VideoReceiverTarget
 import io.github.hypercar.settings.VideoSourceStatus
 
+private const val LOG_KEEP_LINES = 1600
+
 /**
  * 会话状态模型 —— UI（Compose）与 Orchestrator 之间的唯一契约。
  *
@@ -40,6 +42,13 @@ data class AudioStats(
     val ducking: Boolean = false,
 )
 
+data class ReceiverPairingRecovery(val attempt: Long, val receiver: String?, val name: String?) {
+    companion object {
+        internal fun isIdentityFailure(reason: String) =
+            reason == "invalid receiver identity proof" || reason == "pair-setup: saved receiver public key mismatch"
+    }
+}
+
 /** UI 快照：Repo 每次变更推送给 Compose。 */
 data class SessionSnapshot(
     /** Connection attempt rendered by the UI; stop actions must target this exact attempt. */
@@ -67,7 +76,19 @@ data class SessionSnapshot(
     val lastExportPath: String? = null,
     /** 最近日志（环形缓冲，供「诊断」页展示，无需 adb）。 */
     val recentLogs: List<String> = emptyList(),
+    val receiverPairingRecovery: ReceiverPairingRecovery? = null,
+    /** 最新一行的序号。清空或环形淘汰时不复用，重复文本也能独立定位。 */
+    val lastLogId: Long = 0L,
 ) {
+    internal fun appendLogs(lines: List<String>): SessionSnapshot = copy(
+        recentLogs = (recentLogs + lines).takeLast(LOG_KEEP_LINES),
+        lastLogId = lastLogId + lines.size,
+    )
+
+    internal fun canResetPairing(recovery: ReceiverPairingRecovery): Boolean =
+        (link is LinkState.Idle || link is LinkState.Failed) && recovery.receiver != null &&
+            connectionAttemptId == recovery.attempt && receiverPairingRecovery == recovery
+
     internal fun receiverTargetFor(source: String): VideoReceiverTarget? =
         receiverVideoTarget?.takeIf { it.source == source && (link is LinkState.Connected || link is LinkState.Negotiating) }
 

@@ -61,7 +61,8 @@ impl ScreenSession {
 
     pub(crate) fn with_current_main_frame<T>(&self, frame: GrantedTransport, write: impl FnOnce() -> T) -> Option<T> {
         let modes = self.first_frame_written.as_ref()?.modes.lock();
-        if !modes.can_restore_screen(frame.revision) { return None; }
+        if !modes.can_write_main(frame.revision) { return None; }
+        if self.params.cadillac_bluetooth_handoff && modes.phone_entity() != 0 { return None; }
         // Match the pump's modes -> pipeline lock order and hold both through try_write.
         let pipeline = self.params.pipeline.lock();
         if !self.owned.load(Ordering::Acquire)
@@ -106,7 +107,7 @@ impl ScreenSession {
         };
         if !current() { return Err("屏幕授权或会话已失效".into()); }
         let socket=self.factory.open_tcp(&self.params.car_ip,port,5000).ok_or_else(||format!("屏幕端口 {port} 连接失败"))?;
-        match crate::screen_qos::configure_cs4(&socket) {
+        match crate::traffic_qos::configure_cs4(&socket) {
             Ok(traffic_class) => crate::emit_log(&format!("VIDEO-QOS: streamConnectionID={conn_id} requested_dscp=32 readback_dscp={} traffic_class=0x{traffic_class:02x}", traffic_class >> 2)),
             Err(error) => crate::emit_log(&format!("VIDEO-QOS: streamConnectionID={conn_id} requested_dscp=32 error={error}")),
         }

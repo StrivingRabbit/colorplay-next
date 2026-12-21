@@ -112,6 +112,17 @@ pub struct ModeReply {
     pub audio_returned: bool,
 }
 
+// #320: a verified M2PRO asks for video without releasing its initial screen.
+// This exception is local to type 110. Never publish it as a resource or HID grant.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum M2ProVideo {
+    #[default]
+    Disabled,
+    PendingSetup,
+    Waiting(std::time::Instant),
+    Streaming,
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Modes {
     resources: [Resource; 2],
@@ -121,6 +132,11 @@ pub struct Modes {
     receiver_audio_taken: bool,
     revision: u64,
     screen_grant_generation: u64,
+    screen_permanent_generation: u64,
+    m2pro_video: M2ProVideo,
+    // M2PRO can give us the screen in response to the first frame on an
+    // already open type 110. Only the transport survives that ownership change.
+    m2pro_retained_transport: Option<u64>,
     audio_epoch: u64,
     audio_change_epoch: u64,
     speech_epoch: u64,
@@ -178,6 +194,10 @@ pub(crate) struct CallAudioTransition {
 
 impl CallAudioTransition {
     pub fn declaration(&self) -> Vec<u8> { self.next.declaration() }
+
+    pub(crate) fn is_current(&self, modes: &Modes) -> bool {
+        modes.call_audio_epochs() == self.base && self.speech.is_none_or(|epoch| epoch == modes.speech_epoch)
+    }
 }
 
 impl Modes {
@@ -215,7 +235,7 @@ impl Modes {
     }
 
     pub(crate) fn commit_call_audio(&mut self, proposal: &CallAudioTransition) -> bool {
-        if self.call_audio_epochs() != proposal.base || proposal.speech.is_some_and(|epoch| epoch != self.speech_epoch) {
+        if !proposal.is_current(self) {
             return false;
         }
         if proposal.transfer_audio {
@@ -372,16 +392,63 @@ impl Modes {
         true
     }
     pub fn screen_owned(&self) -> bool { self.resources[0].current == 1 }
+    pub(crate) fn prepare_m2pro_video(&mut self, verified: bool) {
+        if verified && self.resources[0] == Resource::owned(2, NEVER, NEVER) {
+            self.m2pro_video = M2ProVideo::PendingSetup;
+        }
+    }
+    pub(crate) fn begin_main_setup(&mut self, revision: u64) -> bool {
+        if self.main_transport_generation() != revision { return false; }
+        if self.m2pro_video != M2ProVideo::Disabled {
+            self.m2pro_video = M2ProVideo::Waiting(std::time::Instant::now());
+            crate::emit_log("M2PRO: opening type 110 with receiver ownership, waiting for main forceKeyFrame");
+        }
+        self.can_open_main(revision)
+    }
+    pub(crate) fn accept_m2pro_keyframe_request(&mut self, received: std::time::Instant) -> bool {
+        if !matches!(self.m2pro_video, M2ProVideo::Waiting(start) if received >= start) { return false; }
+        self.m2pro_video = M2ProVideo::Streaming;
+        true
+    }
+    pub(crate) fn main_transport_generation(&self) -> u64 {
+        self.m2pro_retained_transport.unwrap_or(self.screen_grant_generation)
+    }
+    pub(crate) fn m2pro_transport(&self) -> bool {
+        self.m2pro_video != M2ProVideo::Disabled || self.m2pro_retained_transport.is_some()
+    }
+    pub(crate) fn owns_main_transport(&self, revision: u64) -> bool {
+        self.screen_owned() && self.main_transport_generation() == revision
+    }
+    pub(crate) fn can_open_main(&self, revision: u64) -> bool {
+        self.main_transport_generation() == revision && (self.screen_owned() || self.m2pro_video != M2ProVideo::Disabled)
+    }
+    pub(crate) fn main_video_allowed(&self) -> bool {
+        self.screen_owned() || self.m2pro_video == M2ProVideo::Streaming
+    }
+    pub(crate) fn can_write_main(&self, revision: u64) -> bool {
+        self.main_transport_generation() == revision && self.main_video_allowed()
+    }
     pub fn screen_generation(&self) -> u64 { self.revision }
     pub fn screen_grant_generation(&self) -> u64 { self.screen_grant_generation }
+    // A temporary receiver borrow replaces the main transport but leaves the
+    // phone's permanent grant intact. Take/Untake must break this continuity.
+    pub(crate) fn phone_screen_lease(&self) -> Option<u64> {
+        let screen = self.resources[0];
+        (screen.permanent == 1 && (screen.current == 1 || (screen.current == 2 && screen.borrows > 0)))
+            .then_some(self.screen_permanent_generation)
+    }
     fn track_screen_change(&mut self, before: Resource) {
         let after = self.resources[0];
+        if before.permanent != after.permanent {
+            self.screen_permanent_generation = self.screen_permanent_generation.wrapping_add(1);
+        }
         if before != after {
             self.revision = self.revision.wrapping_add(1);
         }
         // Constraint updates still supersede a pending modes declaration. Only a change
         // of holder invalidates the grant attached to a pending or installed video stream.
         if before.current != after.current {
+            self.m2pro_retained_transport = None;
             self.screen_grant_generation = self.screen_grant_generation.wrapping_add(1);
         }
     }
@@ -520,7 +587,17 @@ impl Modes {
                 }
                 resource_request = true;
                 audio_request |= id == 1;
-                if id == 0 { next.track_screen_change(before); }
+                if id == 0 {
+                    // Even a repeated Take with identical constraints supersedes the
+                    // startup exception. Commit only if the entire request succeeds.
+                    if next.m2pro_video != M2ProVideo::Disabled {
+                        next.m2pro_video = M2ProVideo::Disabled;
+                        if before.current == next.resources[0].current {
+                            next.screen_grant_generation = next.screen_grant_generation.wrapping_add(1);
+                        }
+                    }
+                    next.track_screen_change(before);
+                }
                 if id == 1 {
                     match integer(v, "transferType") {
                         Some(1) => next.receiver_audio_taken = true,
@@ -585,6 +662,15 @@ impl Modes {
         }
         let previous_audio = self.resources[1];
         let previous_audio_request = self.audio_borrow_epoch;
+        // #326: a formal Untake authorizes an already requested type 110 even
+        // if it beats forceKeyFrame or the SETUP reply. Never infer a grant
+        // from a pending setup alone or carry one across an intervening Take.
+        let promote = matches!(self.m2pro_video, M2ProVideo::Waiting(_) | M2ProVideo::Streaming)
+            && resources.is_some_and(|entries| {
+            let mut screen = entries.iter().filter(|r| resource_id(r) == Some(0));
+            screen.next().and_then(|r| integer(r, "transferType")) == Some(2) && screen.next().is_none()
+        });
+        let previous_transport = self.main_transport_generation();
         let accepted = command.get("params").map(|p| self.change(p)).unwrap_or(false);
         // Only a committed receiver main-audio request (including an identical Take) advances this clock.
         if self.audio_borrow_epoch != previous_audio_request {
@@ -606,6 +692,11 @@ impl Modes {
                 }
             }
             self.track_screen_change(before);
+            if promote && before.current == 0 && self.screen_owned() {
+                self.m2pro_retained_transport = Some(previous_transport);
+                crate::emit_log(&format!("M2PRO: screen Untake promoted type 110 transport={previous_transport} grant={}",
+                    self.screen_grant_generation));
+            }
         }
         let receiver_audio_take = if accepted && self.playback_enabled {
             match (previous_audio.permanent, self.resources[1].permanent) {

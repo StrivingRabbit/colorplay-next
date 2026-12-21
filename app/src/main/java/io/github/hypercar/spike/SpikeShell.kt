@@ -13,6 +13,7 @@ import android.view.MotionEvent
 import io.github.hypercar.BuildConfig
 import io.github.hypercar.carui.AmapEntry
 import io.github.hypercar.carui.MapPresentation
+import io.github.hypercar.core.CarWithMapIdentity
 import io.github.hypercar.core.RustCoreBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -103,6 +104,17 @@ object SpikeShell {
         service?.startSplitAudioCapture(owner, navigationUid)
     fun startTimedAudioCapture(owner: IBinder, navigationUid: Int): Array<android.os.ParcelFileDescriptor>? =
         service?.startTimedAudioCapture(owner, navigationUid)
+    internal fun startWechatSplitCapture(owner: IBinder, navUid: Int, wxUid: Int, offer: IWechatAudioOffer) =
+        requestOutputJournal()?.startWechatSplitCapture(owner, navUid, wxUid, offer)
+    internal fun findWechatVoiceWindow(caller: String): Boolean =
+        currentBinding()?.service?.findWechatVoiceWindow(caller) == true
+
+    internal fun clickWechatVoiceButton(caller: String, answer: Boolean, guard: IWechatClickGuard) =
+        currentBinding()?.service?.clickWechatVoiceButton(caller, answer, guard) == true
+
+    internal fun setWechatIncoming(owner: IBinder, incoming: Boolean) {
+        service?.setWechatIncoming(owner, incoming)
+    }
     fun stopAudioCapture() { service?.stopAudioCapture() }
     fun requestPlaybackMediaRefresh(owner: IBinder, admission: IPlaybackMediaRefreshAdmission): Boolean =
         service?.requestPlaybackMediaRefresh(owner, admission) == true
@@ -174,6 +186,9 @@ object SpikeShell {
         call("startBluetoothDiscoverable") { it.startBluetoothDiscoverable(owner, token, seconds) }
     fun stopBluetoothDiscoverable(token: String): String =
         call("stopBluetoothDiscoverable") { it.stopBluetoothDiscoverable(token) }
+
+    fun renewBluetoothDiscoverable(token: String): String =
+        call("renewBluetoothDiscoverable") { it.renewBluetoothDiscoverable(token) }
     fun startWifiSelection(owner: IBinder, token: String, ssid: String, bssid: String, uid: Int, protocolFrequency: Int): String =
         call("startWifiSelection") { it.startWifiSelection(owner, token, ssid, bssid, uid, protocolFrequency) }
     fun stopWifiSelection(token: String): String =
@@ -184,6 +199,9 @@ object SpikeShell {
 
     suspend fun isWifiStationJoiningOrConnected(ssid: String): Boolean =
         readWifiState(200L) { it.isWifiStationJoiningOrConnected(ssid) } == true
+
+    suspend fun isWifiSelectionAwaitingChoice(token: String): Boolean =
+        readWifiState(200L) { it.isWifiSelectionAwaitingChoice(token) } == true
 
     private suspend fun readWifiState(waitMs: Long, query: (ISpikeShell) -> Boolean): Boolean? {
         val bound = service ?: return null
@@ -213,38 +231,50 @@ object SpikeShell {
     fun prepareProjection(retainedMapName: String): String =
         call("prepareProjection") { it.prepareProjection(retainedMapName) }
 
-    internal fun captureInstrumentMap(id: Int, w: Int, h: Int, maxW: Int, maxH: Int): android.graphics.Bitmap? {
+    internal fun captureInstrumentMap(id: Int, w: Int, h: Int, plan: InstrumentMapCapture): android.graphics.Bitmap? {
         val shell = service ?: return null
-        return readMapPixels(maxW, maxH) { memory ->
-            shell.captureInstrumentMap(displayOwner, id, w, h, maxW, maxH, memory)
+        return readMapPixels(plan) { memory ->
+            shell.captureInstrumentMap(displayOwner, id, w, h, plan.areaWidth, plan.areaHeight,
+                plan.fillBackground, plan.left, memory)
         }
     }
 
-    internal fun observeCarWithMap(expected: IBinder): Array<String>? {
+    internal fun observeCarWithMap(expected: IBinder, owner: String): Array<String>? {
         val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
-        return runCatching { bound.observeCarWithMap() }.getOrNull()
-            .takeIf { userServiceBinder === expected }
+        return runCatching {
+            when (owner) {
+                io.github.hypercar.session.CarWithSourceProvider.Xiaomi.packageName -> bound.observeCarWithMap()
+                io.github.hypercar.session.CarWithSourceProvider.Oppo.packageName -> bound.observeCarPlusMap()
+                else -> bound.observeSystemCarLifeMap(owner)
+            }
+        }.getOrNull().takeIf { userServiceBinder === expected }
     }
 
-    internal fun captureCarWithMap(expected: IBinder, identity: Array<String>, maxW: Int, maxH: Int): android.graphics.Bitmap? {
+    internal fun captureCarWithMap(expected: IBinder, source: CarWithMapIdentity, plan: InstrumentMapCapture,
+        onWindowLost: () -> Unit): android.graphics.Bitmap? {
         val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
-        val image = readMapPixels(maxW, maxH) { memory ->
-            bound.captureCarWithMap(processHost, identity, maxW, maxH, memory)
+        val image = readMapPixels(plan) { memory ->
+            bound.captureCarWithMap(processHost, source.wire(), plan.areaWidth, plan.areaHeight,
+                plan.fillBackground, plan.left, memory).also { size ->
+                if (source.windowToken != null && size?.isEmpty() == true && userServiceBinder === expected) onWindowLost()
+            }
         } ?: return null
         if (userServiceBinder === expected) return image
         image.recycle()
         return null
     }
 
-    private inline fun readMapPixels(maxW: Int, maxH: Int,
+    private inline fun readMapPixels(plan: InstrumentMapCapture,
         capture: (android.os.SharedMemory) -> IntArray?): android.graphics.Bitmap? {
-        if (maxW !in 1..960 || maxH !in 1..540) return null
         return runCatching {
-            android.os.SharedMemory.create("hypercar-instrument-map", maxW * maxH * 4).use { memory ->
+            android.os.SharedMemory.create("hypercar-instrument-map", plan.byteCount).use { memory ->
                 val size = capture(memory) ?: return null
-                if (size.size != 2 || size[0] !in 1..maxW || size[1] !in 1..maxH) return null
+                if (size.size != 2 || !plan.accepts(size[0], size[1])) return null
                 val buffer = memory.mapReadOnly()
                 try {
+                    // The shell checks the complete readback. Only the client knows which
+                    // part of a legacy image will remain after cropping away the side panel.
+                    if (plan.isFallback && !plan.hasMapPixels(buffer.asIntBuffer(), size[0], size[1])) return null
                     val bitmap = android.graphics.Bitmap.createBitmap(size[0], size[1], android.graphics.Bitmap.Config.ARGB_8888)
                     try { bitmap.apply { copyPixelsFromBuffer(buffer) } }
                     catch (error: Throwable) { bitmap.recycle(); throw error }
@@ -254,12 +284,14 @@ object SpikeShell {
     }
 
     /** 绑定（幂等）。返回人话结果，写进 spike 报告。 */
-    suspend fun connect(context: Context): String {
+    suspend fun connect(context: Context, current: () -> Boolean = { true }): String {
         return bindMutex.withLock {
+            if (!current()) return@withLock "expired"
             if (confirmCurrentHost(::currentBinding) { confirmHost(it.service, 750) }) {
                 requestOutputJournal()
                 return@withLock "已连接"
             }
+            if (!current()) return@withLock "expired"
             disconnect()
             isBinding = true
             try {
@@ -268,6 +300,7 @@ object SpikeShell {
                 // The idle process can reject transactions just before Shizuku sees its death.
                 disconnect()
                 delay(800)
+                if (!current()) return@withLock "expired"
                 connectUnlocked(context)
             } catch (cancelled: CancellationException) {
                 disconnect()
@@ -366,7 +399,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 32)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 39)
         }
         synchronized(bindingState) { binding = attempt }
         SpikeReport.add("SHELL", "调用 bindUserService → ${context.packageName}:spike")
@@ -425,6 +458,13 @@ object SpikeShell {
                     }
             }.getOrDefault(false)
         }, onWaiting = { SpikeReport.add("CALL-AUDIO", "output recovery journal waiting for shell acknowledgement") })
+    }
+
+    internal fun restoreProjectionDisplayPower(expected: IBinder, id: Int): String {
+        val shell = currentBinding()?.service?.takeIf { id > 0 && it.asBinder() === expected }
+            ?: return "stale"
+        return runCatching { shell.restoreProjectionDisplayPower(displayOwner, id) }
+            .getOrElse { "failed=${it.javaClass.simpleName}" }
     }
 
     fun createDisplay(

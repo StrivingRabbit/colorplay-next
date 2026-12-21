@@ -1,6 +1,6 @@
 //! Reliable iAP2 bytes through RTSP commands or the negotiated DiPlay data stream.
 //! A generation guard prevents an old Kotlin worker writing into a new CarPlay session.
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering}};
 use std::time::Duration;
 use once_cell::sync::Lazy;
@@ -17,7 +17,9 @@ struct Handoff {
     event_packets: u64, event_bytes: u64, control_packets: u64, control_bytes: u64,
     rtsp_owner: Option<u64>,
     startup_detect: Option<StartupDetect>,
-    cancelled_writes: HashSet<u64>,
+    // True once the cancellation has already been reported to the link engine.
+    cancelled_writes: HashMap<u64, bool>,
+    started_cancellable: Option<u64>,
     completed_cancellable: u64,
     writes: Vec<i64>,
     hud_replay: HudReplayHistory,
@@ -40,9 +42,15 @@ struct HudReplay {
 }
 
 impl HudReplay {
-    fn new(route: u64, component: u16, message: u16) -> Option<Self> {
-        let offset = match message { 0x5202 => 0, 0x5201 => 1, 0x5204 => 2, _ => return None };
-        (route != 0).then_some(Self { route, bit: Some(usize::from(component) * 3 + offset), grant: None })
+    fn new(route: u64, component: u16, message: u16, maneuver_index: u8) -> Option<Self> {
+        let offset = match (message, maneuver_index) {
+            (0x5202, 0) => 0,
+            (0x5201, 0) => 1,
+            (0x5204, 0) => 2,
+            (0x5202, 1) => 3,
+            _ => return None,
+        };
+        (route != 0).then_some(Self { route, bit: Some(usize::from(component) * 4 + offset), grant: None })
     }
 }
 
@@ -384,6 +392,7 @@ pub fn mark_ready_generation(id: u64, generation: Option<u64>, ready: bool) -> b
             state.link_established = false;
             state.ready_token = state.ready_token.wrapping_add(1);
             state.cancelled_writes.clear();
+            state.started_cancellable = None;
             state.completed_cancellable = 0;
             state.writes.clear();
             state.started_hud_ticket = None;
@@ -421,9 +430,26 @@ pub fn can_keep_generation(id: u64) -> bool {
     can_keep(Some(id))
 }
 fn can_keep(id: Option<u64>) -> bool {
-    transport_state(id).is_some_and(|(readiness, health)| {
-        readiness.ready && health.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
-    })
+    transport_state(id).is_some_and(|(view, health)| healthy_transport(view, health))
+}
+fn healthy_transport(view: TransportReadiness, health: Option<std::time::Instant>) -> bool {
+    view.ready && health.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+}
+
+// The receiver can retire RFCOMM immediately on reading disableBluetooth. Require the
+// same evidence used by the ACL-disconnect path, including a recent successful feedback.
+pub(crate) async fn wait_for_retirement(id: u64, stop: Arc<Notify>) -> Option<u64> {
+    if !wait_ready_barrier(|| transport_readiness(id).is_some(), || can_keep_generation(id),
+        stop, Duration::from_secs(15)).await { return None; }
+    let (view, health) = transport_state(Some(id))?;
+    healthy_transport(view, health).then_some(view.generation)
+}
+
+pub(crate) fn while_retirement_ready<T>(id: u64, generation: u64, write: impl FnOnce() -> T) -> Option<T> {
+    // Called with the control session lock held. Do not re-enter it via transport_state.
+    let state = HANDOFF.lock();
+    let view = state.readiness(id)?;
+    (view.generation == generation && healthy_transport(view, state.health)).then(write)
 }
 fn clear_handoff(id: u64) { HANDOFF.lock().clear_writer(id); wake_writer(); }
 
@@ -622,9 +648,9 @@ pub fn navigation_grant(id: u64, generation: u64, route: u64) -> Option<u64> {
     destination_current(id, generation).then_some(grant)
 }
 
-pub fn hud_replay_written(id: u64, route: u64, component: u16, message: u16) -> bool {
+pub fn hud_replay_written(id: u64, route: u64, component: u16, message: u16, maneuver_index: u8) -> bool {
     let state = HANDOFF.lock();
-    state.id == id && HudReplay::new(route, component, message).is_some_and(|frame| state.hud_replay.written(frame))
+    state.id == id && HudReplay::new(route, component, message, maneuver_index).is_some_and(|frame| state.hud_replay.written(frame))
 }
 
 pub fn hud_write_started(id: u64, generation: u64, ticket: u64) -> bool {
@@ -659,7 +685,8 @@ async fn run_control_ingress(
             let kind=command.get("type").and_then(Value::as_str).unwrap_or("unknown");
             // updateViewArea is applied once by the RTSP reader on either socket.
             if matches!(kind, "showUI" | "stopUI" | "setLimitedUI" | "accessoryGiveFocus" | "accessoryAcquireFocus" |
-                "forceKeyFrame" | "requestUI" | "changeUIContext" | "setNightMode" | "uiAppearanceUpdate" | "mapAppearanceUpdate") {
+                "forceKeyFrame" | "requestUI" | "changeUIContext" | "setNightMode" | "uiAppearanceUpdate" | "mapAppearanceUpdate" |
+                "updateVehicleInformation") {
                 if message.received_at >= ui_since { ui(message); }
                 continue;
             }
@@ -811,7 +838,7 @@ impl WriteStart {
     fn allowed(&self, state: &Handoff) -> bool {
         write_is_current(state, self.id, self.generation, self.startup_detect) &&
             (self.first_write_deadline == 0 || crate::timing::monotonic_nanos() / 1_000_000 < self.first_write_deadline) &&
-            (self.ticket >= 0 || (!state.cancelled_writes.contains(&self.ticket.unsigned_abs()) && state.ingress.is_empty()))
+            (self.ticket >= 0 || (!state.cancelled_writes.contains_key(&self.ticket.unsigned_abs()) && state.ingress.is_empty()))
     }
 
     pub(crate) async fn cancelled(&self) {
@@ -918,6 +945,9 @@ impl WriteStart {
         }
         let result = write();
         if result.as_ref().is_ok_and(|&count| count != 0) {
+            if self.ticket < 0 {
+                state.started_cancellable = Some(self.ticket.unsigned_abs());
+            }
             if self.hud_start.is_some() && !self.live_first && self.ticket != 0 {
                 state.started_hud_ticket = Some(self.ticket.unsigned_abs());
             }
@@ -1010,8 +1040,13 @@ impl WriteStart {
         if self.ticket == 0 { return; }
         let ticket = self.ticket.unsigned_abs() as i64;
         if self.ticket < 0 {
-            state.cancelled_writes.remove(&(ticket as u64));
-            state.completed_cancellable = ticket as u64;
+            let ticket = ticket as u64;
+            let cancellation_reported = state.cancelled_writes.remove(&ticket) == Some(true);
+            if state.started_cancellable == Some(ticket) {
+                state.started_cancellable = None;
+            }
+            state.completed_cancellable = state.completed_cancellable.max(ticket);
+            if cancellation_reported { return; }
         }
         let time = if written {
             (crate::timing::monotonic_nanos() / 1_000_000) as i64
@@ -1025,8 +1060,12 @@ impl WriteStart {
 pub fn cancel_pending_start(id: u64, generation: u64, ticket: u64) {
     let mut state = HANDOFF.lock();
     if !write_is_current(&state, id, generation, false) { return; }
-    if ticket <= state.completed_cancellable { return; }
-    state.cancelled_writes.insert(ticket);
+    if ticket <= state.completed_cancellable || state.cancelled_writes.contains_key(&ticket) { return; }
+    // The first socket write also holds HANDOFF. An unstarted packet can release its
+    // provisional sequence now, even if the writer hasn't reached it in the queue.
+    let unstarted = state.started_cancellable != Some(ticket);
+    state.cancelled_writes.insert(ticket, unstarted);
+    if unstarted { state.writes.extend([ticket as i64, -1]); }
     drop(state);
     wake_writer();
 }
@@ -1044,7 +1083,7 @@ pub fn send(id: u64, generation: u64, data: Vec<u8>, hud_message_id: i32, hud_se
 }
 
 pub fn send_packet(id: u64, generation: u64, data: Vec<u8>, hud_message_id: i32, hud_serial: i64,
-    ticket: i64, hud_first: bool, first_write_deadline: u64, live_first: bool, replay_target: Option<(u64, u16)>,
+    ticket: i64, hud_first: bool, first_write_deadline: u64, live_first: bool, replay_target: Option<(u64, u16, u8)>,
     lane_authority: Option<(u64, u64)>) -> bool {
     if data.is_empty() || data.len() > 65535 { return false; }
     {
@@ -1063,9 +1102,10 @@ pub fn send_packet(id: u64, generation: u64, data: Vec<u8>, hud_message_id: i32,
         _ => None,
     };
     if hud_first && (hud.is_none() || ticket >= 0) { return false; }
-    let mut hud_replay = if let Some((route, component)) = replay_target {
+    let mut hud_replay = if let Some((route, component, maneuver_index)) = replay_target {
         if !hud_first || live_first { return false; }
-        let Some(replay) = hud.as_ref().and_then(|trace| HudReplay::new(route, component, trace.message_id)) else { return false; };
+        let Some(replay) = hud.as_ref().and_then(|trace| HudReplay::new(route, component, trace.message_id, maneuver_index))
+            else { return false; };
         Some(replay)
     } else { None };
     if let Some((route, grant)) = lane_authority {
@@ -1313,6 +1353,12 @@ impl Drop for WifiIap2 {
 pub(crate) mod tests {
     use super::*;
     pub(crate) static OUTPUT_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    pub(crate) fn set_handoff_session(id: u64) {
+        *HANDOFF.lock() = if id == 0 { Handoff::default() } else { Handoff::new_session(id) };
+    }
+    pub(crate) fn reach_handoff_barrier(id: u64) {
+        assert!(ready_written(id, 0));
+    }
     impl WriteStart {
         fn try_first_write(&self, remaining: usize, write: impl FnOnce() -> std::io::Result<usize>) -> Option<std::io::Result<usize>> {
             self.try_first_write_while(remaining, write, None)
@@ -1343,7 +1389,7 @@ pub(crate) mod tests {
         assert_eq!(frame_diagnostic(&[0xff,0x55,2,0,0xee,0x10]),"link=detect_or_unparsed");
     }
     fn incoming(data: Vec<u8>) -> crate::rtsp::RtspMessage {
-        crate::rtsp::RtspMessage { received_at: std::time::Instant::now(), hid_screen_grant: None, main_audio_return: None, first_line:"POST /command RTSP/1.0".into(),headers:Default::default(),body:data }
+        crate::rtsp::RtspMessage { received_at: std::time::Instant::now(), response_order: 0, hid_screen_grant: None, main_audio_return: None, first_line:"POST /command RTSP/1.0".into(),headers:Default::default(),body:data }
     }
     fn iap(data:Vec<u8>)->Vec<u8> {
         bplist::encode(&Value::dict(vec![("type",Value::str("iAPSendMessage")),("params",Value::dict(vec![("data",Value::Data(data))]))]))
@@ -1470,10 +1516,12 @@ pub(crate) mod tests {
         let (to_dispatch, mut ui) = mpsc::unbounded_channel();
         let receiver = tokio::spawn(run_control_ingress(requests, 1, Arc::new(Notify::new()), std::time::Instant::now(), || true,
             |_| panic!("unexpected iAP"), move |message| { to_dispatch.send(message).unwrap(); }));
-        let expected = ["setLimitedUI","showUI","forceKeyFrame","stopUI","accessoryGiveFocus","accessoryAcquireFocus","requestUI","setNightMode","uiAppearanceUpdate","mapAppearanceUpdate"];
+        let expected = ["setLimitedUI","showUI","forceKeyFrame","stopUI","accessoryGiveFocus","accessoryAcquireFocus","requestUI","setNightMode","updateVehicleInformation","uiAppearanceUpdate","mapAppearanceUpdate"];
         for (seq, kind) in expected.iter().enumerate() {
             let body = bplist::encode(&Value::dict(vec![("type", Value::str(kind)),("params",Value::dict(vec![
                 ("uuid",Value::str("target")), ("nightMode",Value::bool(true)), ("limitedUI", Value::bool(true)),
+                ("vehicleInformation", Value::dict(vec![("ElectronicTollCollection",
+                    Value::dict(vec![("active", Value::bool(false))]))])),
                 ("appearanceMode", Value::int(1)), ("appearanceSetting", Value::int(0))
             ]))]));
             peer.write_all(format!("POST /command RTSP/1.0\r\nCSeq: {seq}\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
@@ -1807,8 +1855,12 @@ pub(crate) mod tests {
         assert!(!barrier_reached(76, token));
         assert!(!barrier_reached(77, token + 1));
         assert!(can_keep_generation(77)); assert!(!can_keep_generation(76));
+        assert_eq!(while_retirement_ready(77, token, || 1), Some(1));
+        assert_eq!(while_retirement_ready(77, token + 1, || 1), None);
+        assert_eq!(while_retirement_ready(76, token, || 1), None);
         clear_handoff(76); assert!(can_keep_session());
         HANDOFF.lock().health = Some(std::time::Instant::now() - Duration::from_secs(6));
+        assert_eq!(while_retirement_ready(77, token, || 1), None);
         assert!(!can_keep_session()); feedback(77, true); mark_ready(77, false); assert!(!can_keep_session());
         mark_ready(77,true);
         let token=match rx.try_recv().unwrap() { Outbound::Ready(t)=>t, _=>panic!("expected barrier") };
@@ -1864,8 +1916,11 @@ pub(crate) mod tests {
         let cancel = async { tokio::task::yield_now().await; cancel_pending_start(id, 0, 4); };
         let (written, ()) = tokio::join!(waiting, cancel);
         assert_eq!(written.unwrap(), None);
-        start.complete(false);
         assert_eq!(take_write_completions(id, 0), vec![4, -1]);
+        cancel_pending_start(id, 0, 4);
+        start.complete(false);
+        assert!(take_write_completions(id, 0).is_empty());
+        assert!(HANDOFF.lock().cancelled_writes.is_empty());
         assert!(mark_ready_generation(id, Some(0), false));
         let old = WriteStart { id, generation: 0, startup_detect: false, ticket: 7, syn_ack: false, hud_start: None, first_write_deadline: 0, live_first: false, hud_replay: None };
         assert!(old.try_first_write(1, || panic!("retired packet reached the socket")).is_none());
@@ -1883,27 +1938,30 @@ pub(crate) mod tests {
         let _test_lock = OUTPUT_TEST_LOCK.lock();
         let id = 783;
         *HANDOFF.lock() = Handoff::new_session(id);
-        let start = |generation, message| WriteStart {
+        let start = |generation, message, maneuver_index| WriteStart {
             id, generation, startup_detect: false, ticket: -4, syn_ack: false,
             hud_start: Some(AtomicBool::default()), first_write_deadline: 0, live_first: false,
-            hud_replay: HudReplay::new(10, 42, message),
+            hud_replay: HudReplay::new(10, 42, message, maneuver_index),
         };
         assert!(!hud_write_started(id, 0, 4));
-        assert_eq!(start(0, 0x5202).write_if_current(2, || Ok(1)).unwrap().unwrap(), 1);
+        assert_eq!(start(0, 0x5202, 0).write_if_current(2, || Ok(1)).unwrap().unwrap(), 1);
         assert!(hud_write_started(id, 0, 4));
         assert!(mark_ready_generation(id, Some(0), false));
         assert!(!hud_write_started(id, 0, 4));
         assert!(!hud_write_started(id, 1, 4));
-        assert!(hud_replay_written(id, 10, 42, 0x5202));
-        assert!(!hud_replay_written(id, 10, 42, 0x5201));
-        assert!(!hud_replay_written(id, 10, 42, 0x5204));
-        assert!(!hud_replay_written(id, 10, 43, 0x5202));
-        assert!(start(1, 0x5202).write_if_current(2, || panic!("duplicate replay")).is_none());
-        assert_eq!(start(1, 0x5201).write_if_current(2, || Ok(2)).unwrap().unwrap(), 2);
-        assert_eq!(start(1, 0x5204).write_if_current(2, || Ok(2)).unwrap().unwrap(), 2);
-        assert!(hud_replay_written(id, 10, 42, 0x5201));
-        assert!(hud_replay_written(id, 10, 42, 0x5204));
-        assert!(!hud_replay_written(id, 10, 43, 0x5204));
+        assert!(hud_replay_written(id, 10, 42, 0x5202, 0));
+        assert!(!hud_replay_written(id, 10, 42, 0x5202, 1));
+        assert!(!hud_replay_written(id, 10, 42, 0x5201, 0));
+        assert!(!hud_replay_written(id, 10, 42, 0x5204, 0));
+        assert!(!hud_replay_written(id, 10, 43, 0x5202, 0));
+        assert!(start(1, 0x5202, 0).write_if_current(2, || panic!("duplicate replay")).is_none());
+        assert_eq!(start(1, 0x5202, 1).write_if_current(2, || Ok(2)).unwrap().unwrap(), 2);
+        assert!(hud_replay_written(id, 10, 42, 0x5202, 1));
+        assert_eq!(start(1, 0x5201, 0).write_if_current(2, || Ok(2)).unwrap().unwrap(), 2);
+        assert_eq!(start(1, 0x5204, 0).write_if_current(2, || Ok(2)).unwrap().unwrap(), 2);
+        assert!(hud_replay_written(id, 10, 42, 0x5201, 0));
+        assert!(hud_replay_written(id, 10, 42, 0x5204, 0));
+        assert!(!hud_replay_written(id, 10, 43, 0x5204, 0));
         clear_handoff(id);
     }
 
@@ -2159,12 +2217,33 @@ pub(crate) mod tests {
         assert_eq!(start.try_first_write(3, || Ok(1)).unwrap().unwrap(), 1);
         assert!(take_write_completions(id, 0).is_empty());
         cancel_pending_start(id, 0, 4);
+        assert!(take_write_completions(id, 0).is_empty());
         start.finish_tracked(3, 1, || std::future::ready(Ok(())), |_| Ok(2)).await.unwrap();
         let writes = take_write_completions(id, 0);
         assert_eq!(writes.len(), 2);
         assert_eq!(writes[0], 4);
         assert!(writes[1] >= 0);
         assert!(HANDOFF.lock().cancelled_writes.is_empty());
+        clear_handoff(id);
+    }
+
+    #[test]
+    fn cancel_queued_write_releases_its_sequence_before_the_writer_reaches_it() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let id = 797;
+        *HANDOFF.lock() = Handoff::new_session(id);
+        let old = WriteStart { id, generation: 0, startup_detect: false, ticket: -4, syn_ack: false,
+            hud_start: None, first_write_deadline: 0, live_first: false, hud_replay: None };
+        let fresh = WriteStart { ticket: -5, hud_start: None, ..old };
+        cancel_pending_start(id, 0, 4);
+        assert_eq!(take_write_completions(id, 0), vec![4, -1]);
+        assert!(old.try_first_write(1, || panic!("cancelled frame reached the socket")).is_none());
+        assert_eq!(fresh.try_first_write(1, || Ok(1)).unwrap().unwrap(), 1);
+        old.complete(false);
+        let completed = take_write_completions(id, 0);
+        assert_eq!(completed.len(), 2);
+        assert_eq!(completed[0], 5);
+        assert!(completed[1] >= 0);
         clear_handoff(id);
     }
 

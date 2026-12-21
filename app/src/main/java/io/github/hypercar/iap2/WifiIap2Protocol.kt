@@ -38,7 +38,7 @@ internal class WifiIap2Protocol(
     socketWriteFeedback: Boolean = false,
     private val destinationTransportCurrent: (Long) -> Boolean = { true },
     private val navigationConfirmed: ((Long, Long) -> Boolean)? = null,
-    private val hudReplayWritten: ((Long, Int, Int) -> Boolean)? = null,
+    private val hudReplayWritten: ((Long, Int, Int, Int) -> Boolean)? = null,
     private val navigationGrant: ((Long, Long) -> Long?)? = null,
     private val hudWriteStarted: (Long, Long) -> Boolean = { _, _ -> false },
     private val callControlEnabled: Boolean = profileId == "bmw_id85",
@@ -52,6 +52,7 @@ internal class WifiIap2Protocol(
     bluetoothProfiles: (Long) -> Iap2BluetoothProfiles? = { null },
     phoneLists: Iap2PhoneListSubscription = Iap2PhoneListSubscription(),
     private val verifyAccessory: (ByteArray) -> MfiAccessoryProof = Mfi3AccessoryVerifier::proof,
+    communicationsSampler: Iap2CommunicationsSampler? = null,
 ) {
     private class ControlPrefixDeadlines {
         private data class Prefix(val offset: Long, val controlMessage: Boolean)
@@ -87,8 +88,14 @@ internal class WifiIap2Protocol(
     private val audiMib3 = profileId == "audi_mib3"
     private val bmwId85 = profileId == "bmw_id85"
     private val requireBmwChallengeProof = bmwId85 && deviceUuidProfileId.ifEmpty { profileId } == "bmw_id85"
+    private val synAckConfirmationLabel = when (deviceUuidProfileId.ifEmpty { profileId }) {
+        HeadUnitProfiles.HONDA_HFT1_ID -> "HFT1"
+        HeadUnitProfiles.BMW_ID9.id -> "ID9"
+        else -> null
+    }
     private val engine = Iap2LinkEngine(reliableTransport = true, declaredWindow = 32, socketWriteFeedback = socketWriteFeedback,
-        acceptWifiSynAckConfirmation = deviceUuidProfileId.ifEmpty { profileId } == HeadUnitProfiles.HONDA_HFT1_ID)
+        acceptWifiSynAckConfirmation = synAckConfirmationLabel != null,
+        id9Wifi = deviceUuidProfileId.ifEmpty { profileId } == HeadUnitProfiles.BMW_ID9.id)
     private var parser = Iap2Csm.Parser()
     private val media = Iap2MediaSession(log, keyWithRegistration = ::forwardMediaKey)
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log, initializeArtworkWithEmptyFile = true,
@@ -151,15 +158,18 @@ internal class WifiIap2Protocol(
     private var pendingCallCommandIngressStart = 0L
     private var destinationReceiveEnabled = true // Preserve peers that never declare a receive list.
     private val destinationFragments = ControlPrefixDeadlines()
+    @Volatile var verifiedMfiKey: java.security.PublicKey? = null
+        private set
     private var authenticated = false
     private val hudReplayHistory = HudReplayHistory()
     private val receiverTripCache = if (profileId in setOf("bmw_id85", "bmw_id6", "bmw_id9"))
         RouteGuidanceSession.ReceiverTripCache() else null
-    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, requiresTripMetadata = bmwId85, log = log)
+    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log = log)
     private val destination = Iap2DestinationSession(log) { destinationTransportCurrent(outputGeneration) }
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = callSample, observeCalls = { callStateSource?.setSubscribed(it) }, wifi = true, clock = callClock,
         detailedCalls = callControlEnabled, onWifiCallWritten = onCallStateWritten,
+        communicationsSampler = communicationsSampler,
         toyotaWildlander = profileId == io.github.hypercar.headunit.HeadUnitProfiles.TOYOTA_WILDLANDER_ID,
         confirmedToyotaRoute = confirmedToyotaRoute,
         bluetoothReceiver = bluetoothReceiver,
@@ -299,11 +309,13 @@ internal class WifiIap2Protocol(
             destinationFragments.clear()
             hudStopFragments.clear()
             holdHudFirstWrite = false
+            verifiedMfiKey = null
             authenticated = false
             subscriptions.reset()
-            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, requiresTripMetadata = bmwId85, log = log)
+            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log = log)
             phase = "LINK"
-            awaitingFreshSyn = true
+            // Replacing an unconfirmed offer must not extend the initial handshake indefinitely.
+            awaitingFreshSyn = trigger != Iap2LinkEngine.SYN_REPLACEMENT
             nextWaitLog = 0
             retriedCertificate = false
             seen.clear()
@@ -312,7 +324,7 @@ internal class WifiIap2Protocol(
         // Metadata only: never log CSM certificate/challenge/signature payloads.
         engine.onFrameReceived = { ctl, seq, ack, session, size -> trace("RX", ctl, seq, ack, session, size) }
         engine.onWifiSynAckConfirmation = { detail ->
-            if (tracedFrames <= 128) log("LINK HFT1 final SYN|ACK $detail")
+            if (tracedFrames <= 128) log("LINK $synAckConfirmationLabel final SYN|ACK $detail")
         }
         engine.onFrameSent = { ctl, seq, ack, session, size -> trace("TX", ctl, seq, ack, session, size) }
         engine.onPeerSynchronizationAdopted = { sync ->
@@ -713,7 +725,8 @@ internal class WifiIap2Protocol(
             return
         }
         if (subscriptions.handle(frame)) {
-            if (id == 0xae00 || id == 0xae02 || id == 0x4157 || id == 0x4159 || id == Iap2MessageIds.START_CALL_STATE_UPDATES ||
+            if (id == 0xae00 || id == 0xae02 || id == Iap2MessageIds.START_COMMUNICATIONS_UPDATES ||
+                id == Iap2MessageIds.STOP_COMMUNICATIONS_UPDATES || id == Iap2MessageIds.START_CALL_STATE_UPDATES ||
                 id == Iap2MessageIds.STOP_CALL_STATE_UPDATES || id == Iap2MessageIds.STOP_BLUETOOTH_CONNECTION_UPDATES) {
                 cancelStaleOutput()
             }
@@ -803,6 +816,7 @@ internal class WifiIap2Protocol(
         log("AUTH AA03 signature=verified elapsedSinceSubmitMs=${now - proof.submittedAt}")
         send(0xaa05)
         if (failed) return
+        verifiedMfiKey = proof.verifier.publicKey
         authenticated = true
         // A 1D01 already in this ingress batch cannot answer a 1D00 we have yet to send.
         phase = "POST_AUTH"
@@ -905,9 +919,9 @@ internal class WifiIap2Protocol(
         navigation.declareReceiveSupport(peer)
         declareDestinationReceiveSupport(peer)
         subscriptions.identifyLibraryPeer(peer)
+        subscriptions.identify(peer.model, peer.manufacturer)
         cancelStaleOutput()
         updateDestinationTarget()
-        subscriptions.identify(peer.model, peer.manufacturer)
         media.identify(peer.hidComponents)
     }
 

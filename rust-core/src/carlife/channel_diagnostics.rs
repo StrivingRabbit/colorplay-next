@@ -1,4 +1,16 @@
 //! Content-free, bounded observation of the audio/VR transport boundaries.
+use super::{MEDIA_DATA, TTS_DATA};
+
+struct MediaScope {
+    attempt: u64,
+    lane: u64,
+    epoch: u64,
+    state: &'static str,
+    rate: u32,
+    channels: u8,
+    window_start_ms: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Stats {
     pub rx_bytes: u64, pub frames: u64, pub decrypt_ok: u64, pub decrypt_fail: u64,
@@ -8,8 +20,34 @@ pub(super) struct Stats {
     services: Vec<(u32,u64)>, other_services: u64,
     pub awaiting_signal_after: Option<&'static str>,
     level: crate::audio_levels::PcmLevel,
+    media_scope: Option<MediaScope>,
 }
 impl Stats {
+    pub fn has_pcm_window(&self) -> bool { !self.level.is_empty() }
+
+    pub fn begin_media(&mut self, attempt: u64, lane: u64, rate: u32, channels: u8, now_ms: u64) {
+        self.media_scope = Some(MediaScope {
+            attempt, lane, epoch: 0, state: "socket", rate, channels, window_start_ms: now_ms,
+        });
+    }
+
+    pub fn media_boundary(&mut self, state: &'static str, rate: u32, channels: u8, now_ms: u64) {
+        if let Some(scope) = self.media_scope.as_mut() {
+            scope.epoch += 1;
+            scope.state = state;
+            scope.rate = rate;
+            scope.channels = channels;
+            scope.window_start_ms = now_ms;
+            self.level = Default::default();
+            self.awaiting_signal_after = match state {
+                "init" | "mediaInitOnTts" => Some("INIT"),
+                "pause" => Some("PAUSE"),
+                "resume" => Some("RESUME"),
+                _ => None,
+            };
+        }
+    }
+
     pub fn frame(&mut self, service:u32) {
         self.frames+=1;
         if let Some((_,count))=self.services.iter_mut().find(|(s,_)|*s==service) {*count+=1;}
@@ -23,10 +61,31 @@ impl Stats {
         self.odd_bytes+=(data.len()%2) as u64;
         if nonzero > 0 { self.awaiting_signal_after.take() } else { None }
     }
+
+    pub(super) fn observe_audio_data(&mut self, tts: bool, service: u32, data: &[u8]) -> Option<&'static str> {
+        // The TTS lane can carry prompts with either data ID.
+        if service == MEDIA_DATA || (tts && service == TTS_DATA) {
+            self.pcm(data)
+        } else {
+            None
+        }
+    }
+
     pub fn report(&mut self,label:&str,reason:&str,pending:usize)->String {
+        let now_ms = self.media_scope.as_ref().map(|_| crate::timing::elapsed_realtime_millis()).unwrap_or(0);
+        self.report_at(label, reason, pending, now_ms)
+    }
+
+    fn report_at(&mut self, label: &str, reason: &str, pending: usize, now_ms: u64) -> String {
         let services=self.services.iter().map(|(s,n)|format!("0x{s:x}:{n}")).collect::<Vec<_>>().join(",");
         let level = self.level.take_report("window");
-        format!("CARWITH-CHANNEL: {label} reason={reason} rxBytes={} frames={} services=[{services}] otherServices={} decryptOk={} decryptFail={} plain={} pcmBytes={} nonzeroSamples={} oddBytes={} forwarded={} eventClosed={} empty={} unknown={} parseFail={} observedOnly={} notReady={} pending={pending} {level}; counters=cumulative level=since_previous_report no_content",self.rx_bytes,self.frames,self.other_services,self.decrypt_ok,self.decrypt_fail,self.plain,self.pcm_bytes,self.nonzero_samples,self.odd_bytes,self.forwarded,self.event_closed,self.empty,self.unknown,self.parse_fail,self.observed_only,self.not_ready)
+        let media = self.media_scope.as_mut().map(|scope| {
+            let start = std::mem::replace(&mut scope.window_start_ms, now_ms);
+            format!(" attempt={} lane={} mediaEpoch={} mediaState={} rate={} channels={} windowStartBootMs={start} bootMs={now_ms} stage=ingress_pcm16",
+                scope.attempt, scope.lane, scope.epoch, scope.state, scope.rate, scope.channels)
+        }).unwrap_or_default();
+        let window = if self.media_scope.is_some() { "current_window" } else { "since_previous_report" };
+        format!("CARWITH-CHANNEL: {label} reason={reason} rxBytes={} frames={} services=[{services}] otherServices={} decryptOk={} decryptFail={} plain={} pcmBytes={} nonzeroSamples={} oddBytes={} forwarded={} eventClosed={} empty={} unknown={} parseFail={} observedOnly={} notReady={} pending={pending} {level}{media}; counters=cumulative level={window} no_content",self.rx_bytes,self.frames,self.other_services,self.decrypt_ok,self.decrypt_fail,self.plain,self.pcm_bytes,self.nonzero_samples,self.odd_bytes,self.forwarded,self.event_closed,self.empty,self.unknown,self.parse_fail,self.observed_only,self.not_ready)
     }
 }
 const MAX_PAYLOAD:usize=256*1024;
@@ -58,6 +117,93 @@ impl Observer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn media_stop_clears_first_signal_marker_and_next_resume_replaces_it() {
+        let mut stats = Stats::default();
+        stats.begin_media(3, 12, 48_000, 2, 100);
+        stats.media_boundary("init", 48_000, 2, 110);
+        stats.pcm(&[0, 0]);
+        stats.media_boundary("stop", 48_000, 2, 120);
+        assert_eq!(stats.pcm(&[1, 0]), None);
+        stats.media_boundary("resume", 48_000, 2, 130);
+        assert_eq!(stats.pcm(&[0, 0]), None);
+        assert_eq!(stats.pcm(&[1, 0]), Some("RESUME"));
+        assert_eq!(stats.pcm(&[1, 0]), None);
+    }
+    #[test]
+    fn media_ingress_windows_are_bound_to_lane_format_and_transport_epoch() {
+        let mut stats = Stats::default();
+        stats.begin_media(284, 12, 44_100, 2, 100);
+        stats.pcm(&[1, 0, 255, 255]);
+        stats.media_boundary("init", 48_000, 2, 120);
+        stats.pcm(&[0, 0, 0, 0]);
+        let silent = stats.report_at("MEDIA", "periodic", 0, 5000);
+        assert!(silent.contains("attempt=284 lane=12 mediaEpoch=1 mediaState=init rate=48000 channels=2"), "{silent}");
+        assert!(silent.contains("windowStartBootMs=120 bootMs=5000"), "{silent}");
+        assert!(silent.contains("windowSamples=2 windowNonzero=0 windowPeak=0 windowRmsDbfs=-inf"), "{silent}");
+        assert_eq!(stats.nonzero_samples, 2);
+
+        stats.pcm(&[1, 0]);
+        stats.media_boundary("pause", 48_000, 2, 5100);
+        let idle = stats.report_at("MEDIA", "periodic", 0, 10000);
+        assert!(idle.contains("mediaEpoch=2 mediaState=pause"), "{idle}");
+        assert!(idle.contains("windowSamples=0 windowNonzero=0 windowPeak=0 windowRmsDbfs=none"), "{idle}");
+
+        let mut new_lane = Stats::default();
+        new_lane.begin_media(285, 13, 44_100, 2, 11000);
+        let reconnect = new_lane.report_at("MEDIA", "periodic", 0, 15000);
+        assert!(reconnect.contains("attempt=285 lane=13 mediaEpoch=0 mediaState=socket rate=44100 channels=2"), "{reconnect}");
+        assert!(reconnect.contains("windowSamples=0"), "{reconnect}");
+    }
+
+    #[test]
+    fn short_tts_windows_keep_their_level_before_stop_and_reset_for_the_next_prompt() {
+        let mut media = Stats::default();
+        media.begin_media(294, 12, 48_000, 2, 100);
+        media.pcm(&[0, 0]);
+        let mut tts = Stats::default();
+        tts.begin_media(294, 13, 44_100, 2, 100);
+        tts.media_boundary("init", 16_000, 1, 120);
+        assert_eq!(tts.pcm(&[0, 0]), None);
+        assert!(tts.has_pcm_window());
+        assert_eq!(tts.pcm(&[0, 128]), Some("INIT"));
+        let first = tts.report_at("TTS", "firstNonSilentPCM", 0, 130);
+        assert!(first.contains("attempt=294 lane=13 mediaEpoch=1 mediaState=init rate=16000 channels=1"), "{first}");
+        assert!(first.contains("windowSamples=2 windowNonzero=1 windowPeak=32768"), "{first}");
+        assert!(!tts.has_pcm_window());
+
+        tts.pcm(&[1, 0]);
+        let tail = tts.report_at("TTS", "beforeStop", 0, 145);
+        assert!(tail.contains("windowSamples=1 windowNonzero=1 windowPeak=1"), "{tail}");
+        tts.media_boundary("stop", 16_000, 1, 145);
+        tts.media_boundary("init", 24_000, 1, 170);
+        tts.pcm(&[0, 0]);
+        let next = tts.report_at("TTS", "beforeStop", 0, 175);
+        assert!(next.contains("mediaEpoch=3 mediaState=init rate=24000 channels=1"), "{next}");
+        assert!(next.contains("windowSamples=1 windowNonzero=0 windowPeak=0"), "{next}");
+        let music = media.report_at("MEDIA", "periodic", 0, 180);
+        assert!(music.contains("lane=12") && music.contains("windowSamples=1 windowNonzero=0"), "{music}");
+    }
+
+    #[test]
+    fn tts_media_alias_counts_on_tts_without_polluting_media_windows() {
+        let mut tts = Stats::default();
+        tts.begin_media(294, 12, 16_000, 1, 100);
+        tts.media_boundary("mediaInitOnTts", 16_000, 1, 110);
+        assert_eq!(tts.observe_audio_data(true, MEDIA_DATA, &[1, 0]), Some("INIT"));
+        tts.observe_audio_data(true, TTS_DATA, &[0, 0, 0, 128]);
+        let tts_window = tts.report_at("TTS", "beforeStop", 0, 120);
+        assert!(tts_window.contains("windowSamples=3 windowNonzero=2 windowPeak=32768"), "{tts_window}");
+
+        let mut media = Stats::default();
+        media.begin_media(294, 13, 48_000, 2, 100);
+        media.media_boundary("init", 48_000, 2, 110);
+        assert_eq!(media.observe_audio_data(false, TTS_DATA, &[0, 128]), None);
+        assert_eq!(media.observe_audio_data(false, MEDIA_DATA, &[1, 0]), Some("INIT"));
+        let music_window = media.report_at("MEDIA", "periodic", 0, 120);
+        assert!(music_window.contains("windowSamples=1 windowNonzero=1 windowPeak=1"), "{music_window}");
+    }
+
     #[test]
     fn level_windows_distinguish_weak_pcm_from_silence_and_do_not_reuse_old_audio() {
         let mut s = Stats::default();

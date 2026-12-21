@@ -39,6 +39,15 @@ mod platform {
     impl AacEncoder {
         pub fn sample_rate(&self) -> u32 { self.sample_rate }
         pub fn at_rate(sample_rate: u32) -> io::Result<Self> {
+            Self::configure(sample_rate, false)
+        }
+        pub fn realtime(sample_rate: u32) -> io::Result<Self> {
+            Self::configure(sample_rate, true).or_else(|error| {
+                crate::emit_log(&format!("AUDIO: AAC realtime priority setup failed ({error}); retry original format"));
+                Self::at_rate(sample_rate)
+            })
+        }
+        fn configure(sample_rate: u32, realtime: bool) -> io::Result<Self> {
             if !matches!(sample_rate,44_100|48_000) { return Err(io::Error::other("unsupported AAC sample rate")); }
             // Standalone Android test binaries have no framework-started Binder pool.
             // Codec2 needs it for asynchronous buffer completion; app processes already have one.
@@ -65,6 +74,7 @@ mod platform {
                     let key = std::ffi::CString::new(key).unwrap();
                     AMediaFormat_setInt32(format, key.as_ptr(), value);
                 }
+                if realtime { AMediaFormat_setInt32(format, b"priority\0".as_ptr().cast(), 0); }
                 let configured = AMediaCodec_configure(codec, format, std::ptr::null_mut(), std::ptr::null_mut(), 1);
                 AMediaFormat_delete(format);
                 status(configured, "configure")?;
@@ -161,6 +171,7 @@ impl AacEncoder {
         if let Some((rate, _)) = self.fake { return rate; }
         48000
     }
+    pub fn realtime(rate: u32) -> io::Result<Self> { Self::at_rate(rate) }
     pub fn encode(&mut self, _pcm: &[i16]) -> io::Result<Vec<Vec<u8>>> {
         #[cfg(test)]
         if let Some((_, pending)) = self.fake.as_mut() {

@@ -12,14 +12,17 @@ mod airplay;
 mod nbt;
 mod negotiation_cleanup;
 mod audio_out;
+mod audio_formats;
 mod audio_diagnostics;
 mod audio_levels;
 mod nav_media_diagnostics;
+mod nav_recovery_diagnostics;
 mod audio_clock;
 mod audio_selfcheck;
 mod audio_metrics;
 mod realtime_flush;
 mod audio_pacing;
+mod media_log;
 mod audio_resample;
 mod aac;
 mod opus;
@@ -50,7 +53,7 @@ mod rtsp;
 mod resource_trace;
 mod rtsp_uri;
 mod screen;
-mod screen_qos;
+mod traffic_qos;
 mod screen_write;
 mod video_queue;
 mod h264;
@@ -195,6 +198,7 @@ struct EngineHandle {
     abort: tokio::task::AbortHandle,
     /// 自绘界面投喂给引擎的视频帧 / 音频 PCM（nativePushVideoFrame / nativePushAudioPcm）
     source_tx: mpsc::UnboundedSender<engine::SourceEvent>,
+    ringtone: tokio::sync::watch::Sender<i64>,
     carwith_source: bool,
     carwith_source_owner: Option<u64>,
     /// 手机实际编码尺寸（触摸坐标目标）。与 /info 的 encoder_size 分开。
@@ -236,10 +240,14 @@ fn notify_log_listener(line: &str) {
     });
 }
 
-pub(crate) fn reopen_carwith_entry(owner: u64, startup: bool) {
+pub(crate) fn reopen_carwith_entry(owner: u64, startup: bool, ticket: u64) -> bool {
+    let mut delivered = false;
     call_listener("onCarWithReopen", |env, obj| {
-        env.call_method(obj, "onCarWithReopen", "(JZ)V", &[(owner as jlong).into(), jni::sys::jboolean::from(startup).into()]).map(|_| ())
+        env.call_method(obj, "onCarWithReopen", "(JZJ)V", &[(owner as jlong).into(), jni::sys::jboolean::from(startup).into(), (ticket as jlong).into()])?;
+        delivered = true;
+        Ok(())
     });
+    delivered
 }
 
 pub(crate) fn emit_pipeline(json: &str) {
@@ -475,14 +483,15 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendWif
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendIap2(
     env: JNIEnv, _class: JClass, id: jlong, generation: jlong, bytes: JByteArray,
     hud_message_id: jint, hud_serial: jlong, ticket: jlong, hud_first: jboolean, first_write_deadline: jlong,
-    live_first: jboolean, hud_replay_route: jlong, hud_replay_component: jint,
+    live_first: jboolean, hud_replay_route: jlong, hud_replay_component: jint, hud_replay_maneuver_index: jint,
     hud_lane_route: jlong, hud_lane_grant: jlong,
 ) -> jboolean {
     if id <= 0 || first_write_deadline < 0 || hud_replay_route < 0 ||
         hud_lane_route < 0 || hud_lane_grant < 0 || (hud_lane_route == 0) != (hud_lane_grant == 0) { return JNI_FALSE; }
     let replay = if hud_replay_route > 0 {
-        let Ok(component) = u16::try_from(hud_replay_component) else { return JNI_FALSE; };
-        Some((hud_replay_route as u64, component))
+        let (Ok(component), Ok(maneuver_index)) =
+            (u16::try_from(hud_replay_component), u8::try_from(hud_replay_maneuver_index)) else { return JNI_FALSE; };
+        Some((hud_replay_route as u64, component, maneuver_index))
     } else { None };
     match env.convert_byte_array(&bytes) {
         Ok(data) => if wifi_iap2::send_packet(id as u64, generation as u64, data, hud_message_id, hud_serial,
@@ -495,12 +504,13 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendIap
 
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2HudReplayWritten(
-    _env: JNIEnv, _class: JClass, id: jlong, route: jlong, component: jint, message_id: jint,
+    _env: JNIEnv, _class: JClass, id: jlong, route: jlong, component: jint, message_id: jint, maneuver_index: jint,
 ) -> jboolean {
-    let (Ok(component), Ok(message)) = (u16::try_from(component), u16::try_from(message_id)) else {
+    let (Ok(component), Ok(message), Ok(maneuver_index)) =
+        (u16::try_from(component), u16::try_from(message_id), u8::try_from(maneuver_index)) else {
         return JNI_FALSE;
     };
-    if id > 0 && route > 0 && wifi_iap2::hud_replay_written(id as u64, route as u64, component, message) {
+    if id > 0 && route > 0 && wifi_iap2::hud_replay_written(id as u64, route as u64, component, message, maneuver_index) {
         JNI_TRUE
     } else { JNI_FALSE }
 }
@@ -720,6 +730,7 @@ fn verify_mfi_sap(certificate: &[u8], transcript: &[u8; 64], signature: &[u8]) -
 /// All self-rendered gestures use the same generation-aware callback.
 fn emit_touch_frame(generation: u64, input: TouchInput) {
     let Some(grant) = input.grant.as_ref() else { return };
+    let (width, height) = input.mapped_size.unwrap_or_default();
     let guard = TOUCH_LISTENER.read();
     let Some(global) = guard.as_ref() else { return };
     let single = airplay::TouchPoint { id: 0, x: input.x, y: input.y };
@@ -733,8 +744,9 @@ fn emit_touch_frame(generation: u64, input: TouchInput) {
         let packed = env.new_int_array(points.len() as i32)?;
         env.set_int_array_region(&packed, 0, points)?;
         env.call_method(
-            global.as_obj(), "onTouchFrame", "(JJI[I)V",
-            &[(generation as jlong).into(), (grant.generation as jlong).into(), (input.action as jint).into(), (&packed).into()],
+            global.as_obj(), "onTouchFrame", "(JJIII[I)V",
+            &[(generation as jlong).into(), (grant.generation as jlong).into(),
+                (width as jint).into(), (height as jint).into(), (input.action as jint).into(), (&packed).into()],
         ).map(|_| ())
     }));
 }
@@ -796,6 +808,18 @@ impl SocketProvider for JniSocketProvider {
         if bound { Ok(()) } else { Err(std::io::Error::other("session Wi-Fi bind failed")) }
     }
 
+    fn pairing_recovery_pending(&self) -> bool {
+        let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else { return false };
+        env.call_method(self.obj.as_obj(), "pairingRecoveryPending", "()Z", &[])
+            .and_then(|value| value.z()).unwrap_or(false)
+    }
+
+    fn pairing_recovery_allowed(&self, begin: bool, wifi_id: u64) -> bool {
+        let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else { return false };
+        env.call_method(self.obj.as_obj(), "pairingRecoveryAllowed", "(ZJ)Z", &[jni::objects::JValue::Bool(begin as u8), (wifi_id as i64).into()])
+            .and_then(|value| value.z()).unwrap_or(false)
+    }
+
     fn open_tcp(&self, host: &str, port: u16, timeout_ms: u32) -> Option<TcpStream> {
         let fd = self.call_fd("openTcpFd", host, port, timeout_ms)?;
         unsafe {
@@ -845,6 +869,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeInitLog
             .with_max_level(log::LevelFilter::Info)
             .with_tag("HyperCar-Core"),
     );
+    media_log::init();
     // 崩溃取证：默认 panic hook 写 stderr，Android 应用进程的 stderr 基本看不到。
     // 换成打到 logcat（tag HyperCar-Core）后，App 侧用 Shizuku 跑 `logcat -s HyperCar-Core`
     // 就能把「哪一行 panic 的」抓进导出日志（现场 2026-10-23 20:30 崩得无声无息）。
@@ -853,6 +878,13 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeInitLog
         log::error!("PANIC: {info}");
     }));
     log::info!("HyperCar Rust 核心层已初始化（协商下沉版）");
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeFlushMediaDiagnosticsForExport(
+    _env: JNIEnv, _class: JClass,
+) {
+    media_log::flush_for_export();
 }
 
 #[no_mangle]
@@ -938,6 +970,41 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWith
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStopCarWith(
     _env:JNIEnv,_class:JClass,owner:jlong,
 ) {carwith_source::stop(owner as u64);}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWithInitialLaunchFinished(
+    _env: JNIEnv, _class: JClass, owner: jlong,
+) {
+    carwith_source::initial_launch_finished(owner as u64);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWithNeedsInitialEntry(
+    _env: JNIEnv, _class: JClass, owner: jlong,
+) -> jboolean {
+    jboolean::from(carwith_source::needs_initial_entry(owner as u64))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWithReopenCurrent(
+    _env: JNIEnv, _class: JClass, owner: jlong, ticket: jlong,
+) -> jboolean {
+    jboolean::from(carwith_source::reopen_ticket_is_current(owner as u64, ticket as u64))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWithSubmitReopen(
+    _env: JNIEnv, _class: JClass, owner: jlong, ticket: jlong,
+) -> jboolean {
+    jboolean::from(carwith_source::submit_reopen(owner as u64, ticket as u64))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWithFinishReopen(
+    _env: JNIEnv, _class: JClass, owner: jlong, ticket: jlong,
+) {
+    carwith_source::finish_reopen(owner as u64, ticket as u64);
+}
 
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStart(
@@ -1039,6 +1106,8 @@ fn native_start_impl(
     });
 
     let (source_tx, source_rx) = mpsc::unbounded_channel::<engine::SourceEvent>();
+    // A stop supersedes pending starts, even when the video source queue is backed up.
+    let (ringtone, ring_state) = tokio::sync::watch::channel(0i64);
     let carwith_source = cfg.carlife_source;
     let carwith_source_owner = carwith_source.then_some(cfg.carwith_source_owner);
     let carwith_touch_source = cfg.carlife_source.then(|| source_tx.clone());
@@ -1060,13 +1129,8 @@ fn native_start_impl(
         }
     }));
     // Self-rendered media still uses source_tx/source_rx; CarWith routes only its own input above.
-    // 触摸坐标目标：手机实际编码尺寸（nativeSetVideoSize 直接更新）；
-    // 与 /info 的 encoder_size 分开，避免车机显示参数覆盖后 HID 坐标被缩放错。
-    let touch_size = Arc::new(parking_lot::Mutex::new(if carwith_source {
-        (0, 0)
-    } else {
-        (cfg.width.max(2), cfg.height.max(2))
-    }));
+    // Wait for the actual encoder canvas. The requested size can differ after fallback.
+    let touch_size = Arc::new(parking_lot::Mutex::new((0, 0)));
     let touch_size_engine = touch_size.clone();
     let pipeline = Arc::new(parking_lot::Mutex::new(pipeline::Pipeline::new()));
     let engine_pipeline = pipeline.clone();
@@ -1091,6 +1155,7 @@ fn native_start_impl(
             key_tx_engine,
             key_rx,
             source_rx,
+            ring_state,
             stop_run,
             touch_size_engine,
             engine_pipeline,
@@ -1116,6 +1181,7 @@ fn native_start_impl(
     // 发送端留在句柄里（触摸/按键通道 P1 起接给自绘 UI）
     // 发送端留在句柄里，供 nativePushVideoFrame / nativePushAudioPcm 投喂数据
     *ENGINE.lock() = Some(EngineHandle {
+        ringtone,
         receiver_audio_generation,
         voice_input,
         shutdown,
@@ -1195,16 +1261,38 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushVid
     }
 }
 
-/// Codec-tagged Annex B: 0=H.264, 1=HEVC. Unknown tags are rejected.
+fn owns_self_rendered_video(engine_token: u64, source_token: jlong, stopping: bool) -> bool {
+    source_token > 0 && source_token as u64 == engine_token && !stopping
+}
+
+#[cfg(test)]
+#[test]
+fn self_rendered_video_rejects_retired_and_unbound_sources() {
+    assert!(owns_self_rendered_video(8, 8, false));
+    assert!(!owns_self_rendered_video(8, 7, false));
+    assert!(!owns_self_rendered_video(8, 8, true));
+    assert!(!owns_self_rendered_video(0, 0, false));
+}
+
+/// Codec-tagged Annex B from the self-rendered screen: 0=H.264, 1=HEVC.
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushVideoFrameWithCodec(
-    env:JNIEnv, _class:JClass, data:JByteArray, pts_us:jlong, codec:jint,
+    env: JNIEnv, _class: JClass, data: JByteArray, pts_us: jlong, codec: jint,
+    trace_id: jlong, source_token: jlong,
 ) {
-    let Some(codec)=video_format::VideoCodec::from_id(codec) else {return;};
-    let Ok(bytes)=env.convert_byte_array(&data) else {return;};
-    if bytes.is_empty() {return;}
-    if let Some(handle)=ENGINE.lock().as_ref() {
-        let _=handle.source_tx.send(engine::SourceEvent::VideoFrameTagged {pts_us:pts_us.max(0) as u64,data:bytes,codec,origin:video_format::FrameOrigin::Live});
+    let Some(codec) = video_format::VideoCodec::from_id(codec) else { return; };
+    let Ok(bytes) = env.convert_byte_array(&data) else { return; };
+    if bytes.is_empty() { return; }
+    if let Some(handle) = ENGINE.lock().as_ref().filter(|handle|
+        owns_self_rendered_video(handle.voice_input.token, source_token, handle.shutdown.requested())
+    ) {
+        let _ = handle.source_tx.send(engine::SourceEvent::VideoFrameTagged {
+            pts_us: pts_us.max(0) as u64,
+            data: bytes,
+            codec,
+            origin: video_format::FrameOrigin::Live,
+            projection_trace: trace_id.max(0) as u64,
+        });
     }
 }
 
@@ -1215,12 +1303,17 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSetVide
     _class: JClass,
     width: jint,
     height: jint,
+    source_token: jlong,
 ) {
-    if let Some(handle) = ENGINE.lock().as_ref() {
+    if let Some(handle) = ENGINE.lock().as_ref().filter(|handle|
+        owns_self_rendered_video(handle.voice_input.token, source_token, handle.shutdown.requested())
+    ) {
         *handle.touch_size.lock() = (width.max(2) as u32, height.max(2) as u32);
         let _ = handle.source_tx.send(engine::SourceEvent::EncoderResolution {
             width: width.max(2) as u32,
             height: height.max(2) as u32,
+            carwith: false,
+            source_epoch: None,
         });
     }
 }
@@ -1253,6 +1346,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushAud
             channels: channels.clamp(1, 2) as u8,
             received_at: std::time::Instant::now(),
             capture_nanos: u64::try_from(capture_nanos).ok().filter(|value| *value != 0),
+            media_lane: None,
             data: bytes,
         });
     }
@@ -1267,7 +1361,7 @@ fn navigation_audio_event(rate:jint,channels:jint,pcm:Option<&[i16]>)->Option<en
     let (rate,channels)=navigation_audio_format(rate,channels,pcm.map(<[i16]>::len))?;
     Some(match pcm {
         None=>engine::SourceEvent::AudioInit{tts:true,rate,channels},
-        Some(pcm)=>engine::SourceEvent::AudioData{received_at:std::time::Instant::now(),capture_nanos:None,tts:true,rate,channels,data:pcm.iter().flat_map(|s|s.to_le_bytes()).collect()},
+        Some(pcm)=>engine::SourceEvent::AudioData{received_at:std::time::Instant::now(),capture_nanos:None,media_lane:None,tts:true,rate,channels,data:pcm.iter().flat_map(|s|s.to_le_bytes()).collect()},
     })
 }
 fn send_navigation_audio(event:engine::SourceEvent) {
@@ -1294,6 +1388,20 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushNav
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStopNavigationAudio(
     _env:JNIEnv,_class:JClass,
 ) {send_navigation_audio(engine::SourceEvent::AudioStop{tts:true});}
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeResetNavigationAudio(
+    _env:JNIEnv,_class:JClass,
+) {send_navigation_audio(engine::SourceEvent::ResetNavigationAudio);}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeBeginNavigationRoute(
+    _env: JNIEnv, _cls: JClass,
+) { send_navigation_audio(engine::SourceEvent::NavigationRouteStarted); }
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeEndNavigationRoute(
+    _env: JNIEnv, _class: JClass,
+) { send_navigation_audio(engine::SourceEvent::NavigationRouteEnded); }
 
 #[cfg(test)]
 mod navigation_audio_jni_tests {
@@ -1340,6 +1448,18 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeRequest
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSetCarRingtone(
+    _env: JNIEnv, _class: JClass, state: jlong,
+) -> jboolean {
+    ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested()
+        && h.ringtone.send_if_modified(|old| {
+            if *old == state { return false; }
+            *old = state;
+            true
+        })) as jboolean
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyMediaPlayback(
     _env: JNIEnv, _class: JClass, playing: jboolean,
 ) -> jboolean {
@@ -1347,6 +1467,14 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyM
         && h.source_tx.send(engine::SourceEvent::PhoneMediaPlayback {
             playing: playing == JNI_TRUE, at: std::time::Instant::now(),
         }).is_ok()) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyMediaBoundary(
+    _env: JNIEnv, _class: JClass,
+) -> jboolean {
+    ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested()
+        && h.source_tx.send(engine::SourceEvent::PhoneMediaBoundary { at: std::time::Instant::now() }).is_ok()) as jboolean
 }
 
 #[no_mangle]

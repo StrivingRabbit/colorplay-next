@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="phone_brand_logo">"%1$s 品牌标识"</string>
+    <string name="phone_video_projection_failed">无法合成车机安全区画面。可切换到自绘 UI，或调低视频帧率后重连。</string>
     <string name="phone_seconds_ago">"%1$ds前"</string>
     <string name="phone_no_data">"暂无"</string>
     <string name="phone_unknown">"未知"</string>
@@ -23,7 +24,10 @@
     <string name="phone_phone">"手机"</string>
     <string name="phone_head_unit">"车机"</string>
     <string name="phone_head_unit_reports">"车机声明 "</string>
-    <string name="phone_video_output_heading">"   ·   视频输出 "</string>
+    <string name="phone_video_output_heading">"视频输出 "</string>
+    <string name="phone_video_passthrough">直通</string>
+    <string name="phone_video_transcoded">转码</string>
+    <string name="phone_video_self_drawn">自绘编码</string>
     <string name="phone_waiting_for_output">"待写出"</string>
     <string name="phone_frames_written">"%1$s帧写出"</string>
     <string name="phone_video_source_counts">" / 来源 %1$s   ·   进入 %2$s / 重建 %3$s"</string>
@@ -83,7 +87,7 @@
     <string name="phone_control_channel_connected">"控制已连接"</string>
     <string name="phone_connection_retry_hint">"请检查蓝牙与车机状态后重试"</string>
     <string name="phone_bmw_invitation_hint">"尚未收到宝马车机邀请。可让车机重新搜索本机，或在车机上重新选择本设备。"</string>
-    <string name="phone_enable_discoverability">"允许蓝牙可发现 30 秒"</string>
+    <string name="phone_enable_discoverability">"允许蓝牙可发现"</string>
     <string name="phone_complete_the_setup_guide_first">"请先完成使用引导"</string>
     <string name="phone_on">"已开启"</string>
     <string name="phone_off">"已关闭"</string>
@@ -112,9 +116,8 @@
     <string name="phone_settings">"设置"</string>
     <string name="phone_diagnostics">"诊断"</string>
     <string name="phone_about">"关于"</string>
-    <string name="phone_new_version_available">"发现新版本 %1$s"</string>
-    <string name="phone_installed_version">"当前版本 %1$s。"</string>
-    <string name="phone_download">"去下载"</string>
+    <string name="phone_new_version_available">"最新版本 %1$s"</string>
+    <string name="phone_installed_version">"当前版本 %1$s"</string>
     <string name="phone_later">"稍后"</string>
     <string name="phone_disconnecting_status">"断开中"</string>
     <string name="phone_hypercar_logo">"HyperCar 标志"</string>
@@ -132,7 +135,17 @@
     <string name="phone_up_to_date">"已是最新版本（%1$s）"</string>
     <string name="phone_update_check_failed">"检查失败：%1$s"</string>
     <string name="phone_checking_for_updates">"正在检查…"</string>
-    <string name="phone_update_source_hint">"更新来自 GitHub Releases；每次推送由 CI 自动构建正式签名包。"</string>
+    <string name="phone_update_source_hint">"从 GitHub Releases 检查并下载正式签名的更新。"</string>
+    <string name="phone_update_on_start">"启动时检查更新"</string>
+    <string name="phone_update_on_start_hint">"每个新版本只提醒一次。关闭后仍可在「关于」中手动检查。"</string>
+    <string name="phone_update_progress">"正在下载更新 %1$d%%"</string>
+    <string name="phone_update_invalid">"安装包校验未通过，请重新下载。"</string>
+    <string name="phone_update_download_failed">"下载失败，请检查网络和可用存储空间后重试。"</string>
+    <string name="phone_update_install_failed">"无法打开系统安装程序，请检查安装权限或重新下载。"</string>
+    <string name="phone_update_allow_install">"安装包已校验。请在系统设置中允许 HyperCar 安装应用，返回后确认更新。安装会中断投屏。"</string>
+    <string name="phone_update_ready">"安装包已校验。安装会中断投屏，建议在断开车机后更新。"</string>
+    <string name="phone_update_retry">"重新下载"</string>
+    <string name="phone_update_install">"立即安装"</string>
     <string name="phone_checking">"检查中…"</string>
     <string name="phone_check_for_updates">"检查更新"</string>
     <string name="phone_discovery_authorization_timeout">"增强发现授权超时，请确认车机蓝牙已开启，再点击该车机重试"</string>
@@ -179,7 +192,8 @@
     <string name="phone_local_fallback">"本地回退"</string>
     <string name="phone_issue_separator">"；"</string>
     <string name="phone_first_setup_title">"首次使用 · 完成以下设置后才能连接"</string>
-    <string name="phone_turn_on_bluetooth_wi_fi">"开启蓝牙 / Wi-Fi"</string>
+    <string name="phone_open_bluetooth_settings">"打开蓝牙设置"</string>
+    <string name="phone_open_wifi_settings">"打开 Wi-Fi 设置"</string>
     <string name="phone_awaiting_assessment">"待评估"</string>
     <string name="phone_phone_streaming_capability">"手机推流能力  %1$s"</string>
     <string name="phone_max_fps">"最高 %1$s fps"</string>
@@ -196,8 +210,13 @@
     <string name="phone_hypercar_requires_shizuku">"自绘 UI 必须安装、启动并授权"</string>
     <string name="phone_streaming_assessment_and_connection_guide">"评估与连接说明"</string>
     <string name="phone_head_unit_summary">"车机：%1$s"</string>
+    <string name="phone_bmw_nbt_profile_hint">"检测到 NBT Evo。建议在「设置 → 我的车机」中选择 BMW ID6，然后重新连接。"</string>
     <string name="phone_hide_connection_steps">"收起连接步骤"</string>
     <string name="phone_show_first_time_connection_steps">"查看首次连接步骤"</string>
+    <string name="phone_show_pairing_and_reconnect_steps">"查看首次连接和回连步骤"</string>
+    <string name="phone_guide_bmw_reconnect_title">"宝马回连失败时"</string>
+    <string name="phone_guide_bmw_reconnect">"如果上车后没有自动连接，或点击已配对手机的 CarPlay 图标时报错，请先确认 HyperCar 正在等待连接。若尚未启动，在首页点「启动连接」。\n\n在 iDrive 打开「移动设备 → 连接新设备」，从搜索结果中选择这部手机，按提示继续。可以先保留手机和车机上的原有配对记录。"</string>
+    <string name="phone_guide_bmw_forget_devices">"这一步仅用于从头重新配对。取消手机蓝牙设置中与这台车的配对，再从车机「移动设备」列表删除这部手机。首次配对或按上面的步骤重试回连时可以跳过。"</string>
     <string name="phone_guide_hypercar_source">"自绘界面需要在手机上启动 Shizuku，再回 HyperCar 授权。"</string>
     <string name="phone_guide_carwith_source">"CarWith 需要支持并已启用系统 CarWith 的小米手机。请在手机「设置 → 更多连接 → CarWith → CarLife 连接」中下载并安装 CarLife+ 插件，再开始配对。"</string>
     <string name="phone_guide_car_plus_source">"在支持 Car+ 的 OPPO 手机中启用系统 Car+。连接时 HyperCar 会打开 Car+。"</string>
@@ -209,7 +228,7 @@
     <string name="phone_remove_previous_pairing_records">"② 删除以前的配对记录"</string>
     <string name="phone_guide_forget_devices">"如果这部手机以前和这台车配对过，请先在手机蓝牙设置中取消配对这台车，再在车机「移动设备」列表里删除这部手机。第一次配对可跳过这一步。"</string>
     <string name="phone_guide_pair_title">"③ 发起连接并确认配对"</string>
-    <string name="phone_guide_pair">"开始配对前，先在 HyperCar 首页点「启动连接」，或确认「上车自动连接」已开启，让 App 等待车机连接。\n\n%1$s在车机的「连接新设备」列表中选择手机名称。首次配对时，车机会自动检查手机是否支持 Apple CarPlay。按两边的提示确认配对，手机如果弹出加入车机 Wi-Fi 的请求，请允许。%2$s\n\n车机找不到手机时，如果首页显示「允许蓝牙可发现 30 秒」，点一下并确认系统提示，再从车机搜索。如果仍找不到，打开手机「设置 → 蓝牙」并停留在该页面，让手机可被发现，再从车机重新搜索。"</string>
+    <string name="phone_guide_pair">"开始配对前，先在 HyperCar 首页点「启动连接」，或确认「上车自动连接」已开启，让 App 等待车机连接。\n\n%1$s在车机的「连接新设备」列表中选择手机名称。首次配对时，车机会自动检查手机是否支持 Apple CarPlay。按两边的提示确认配对，手机如果弹出加入车机 Wi-Fi 的请求，请允许。%2$s\n\n车机找不到手机时，如果首页显示「允许蓝牙可发现」，点一下并确认系统提示，再从车机搜索。如果仍找不到，打开手机「设置 → 蓝牙」并停留在该页面，让手机可被发现，再从车机重新搜索。"</string>
     <string name="phone_guide_vehicle_tip">"当前车机：%1$s\n\n"</string>
     <string name="phone_check_the_picture_and_sound">"④ 确认画面和声音"</string>
     <string name="phone_guide_verify_connection">"看到「已连接」后，确认车机有投屏画面，试一下触摸和声音。\n\n下次上车时，请在解锁车辆前确认「上车自动连接」已开启，或先在首页手动点「启动连接」。自动连接需要在「权限与后台」允许悬浮窗。"</string>
@@ -234,16 +253,16 @@
     <string name="phone_car_settings_summary">"车机型号、目标设备与上车自动连接"</string>
     <string name="phone_display_settings_summary">"画面来源、音频格式与显示参数"</string>
     <string name="phone_selected_apps_count">"仅对自绘车机 UI 生效 · 已选 %1$s 个"</string>
-    <string name="phone_appearance_settings_summary">"跟随系统、HyperOS 风格浅色与深色"</string>
+    <string name="phone_appearance_settings_summary">"跟随系统、液态玻璃浅色与深色"</string>
     <string name="phone_permission_settings_summary">"系统权限、后台运行与 Shizuku 授权"</string>
-    <string name="phone_advanced_settings_summary">"手动蓝牙地址与清除全部配对身份"</string>
+    <string name="phone_advanced_settings_summary">"启动时检查更新、手动蓝牙地址与配对重置"</string>
     <string name="phone_theme_mode">"主题模式"</string>
     <string name="phone_theme_takes_effect">"跟随手机系统自动切换；手动选择即时生效。"</string>
     <string name="phone_phone_theme_hint">"仅改变 App 的主题风格，车机主题请在车机中设置。"</string>
-    <string name="phone_current_theme_dark">"当前：深色主题"</string>
-    <string name="phone_current_theme_hyperos_light">"当前：HyperOS 风格浅色主题"</string>
+    <string name="phone_current_theme_dark">"当前：液态玻璃深色"</string>
+    <string name="phone_current_theme_light">"当前：液态玻璃浅色"</string>
     <string name="phone_dark_theme_palette">"深空背景 · 青色强调 · 玻璃卡片"</string>
-    <string name="phone_light_theme_palette">"浅灰背景 · 蓝色强调 · 白色圆角卡片"</string>
+    <string name="phone_light_theme_palette">"浅色背景 · 蓝色强调 · 玻璃卡片"</string>
     <string name="phone_shizuku_ready">"已就绪"</string>
     <string name="phone_running_authorization_required">"已运行 · 待授权"</string>
     <string name="phone_installed_stopped">"已安装 · 未启动"</string>
@@ -310,16 +329,18 @@
     <string name="phone_paired">"已配对"</string>
     <string name="phone_enhanced_discovery">"增强发现"</string>
     <string name="phone_clear_pairing">"清除配对"</string>
-    <string name="phone_enter_mac_manually">"手动输入 MAC…"</string>
     <string name="phone_clear_all_pairing_identities">"清除全部配对身份"</string>
     <string name="phone_reset_pairing_hint">"清除所有车机的本地身份、配对记录与关联。仅清除某台车机，请使用目标车机列表右侧的按钮。"</string>
     <string name="phone_reset_head_unit_pairing">"清除该车机配对"</string>
+    <string name="phone_pairing_proof_failed">"车机身份校验失败"</string>
+    <string name="phone_pairing_recovery_unknown">"本轮无法确认车机身份。请在设置中核对目标车机。"</string>
+    <string name="phone_pairing_recovery_ready">"可清除 %1$s 的配对，再按提示重新配对。"</string>
+    <string name="phone_pairing_recovery_stop_first">"先停止连接，再重新配对 %1$s。"</string>
+    <string name="phone_pairing_recovery_expired">"这轮连接已结束或车机已切换，请重新核对目标车机。"</string>
     <string name="phone_reset_all_warning">"将清除所有车机的本地配对身份、身份备份、已配对标记、Wi-Fi 关联、增强发现授权与 MFi 记忆。\n\n目标车机设为未指定。分辨率、车机型号等设置与系统蓝牙配对保留。\n\n下次连接将重新生成身份；请在车机端删除旧手机记录后重新配对。"</string>
     <string name="phone_reset_single_warning">"仅清除车机：%1$s\n\n· 清除该车机的本地配对身份与已配对标记\n· 清除该车机的 Wi-Fi 关联和增强发现授权\n· 若当前指定的是该车机，则改为未指定\n\n其它车机的配对与设置保留，本机系统蓝牙配对不删除。\n\n下次连接会为该车机生成独立身份。请在该车机端删除旧手机记录后重新配对。"</string>
     <string name="phone_clear_all">"清除全部"</string>
     <string name="phone_clear_this_head_unit">"清除该车机"</string>
-    <string name="phone_manual_target_hint">"简化实现：手动输入蓝牙 MAC 与名称（与系统蓝牙设置一致）"</string>
-    <string name="phone_manual_target_name">"车机名称（如 BMW X6 ID8.5）"</string>
     <string name="phone_resolution_and_frame_rate">"分辨率与帧率"</string>
     <string name="phone_fallback_resolution_hint">"优先使用车机上报的分辨率，无上报时使用以下兜底值。默认 1920×1080，下次连接生效。"</string>
     <string name="phone_width">"宽"</string>
@@ -332,6 +353,10 @@
     <string name="phone_frame_rate_hint">"所选帧率为目标值。车机声明的帧率上限更低时，以车机上限为准。"</string>
     <string name="phone_auto_connect_setting">"上车自动连接"</string>
     <string name="phone_auto_connect_ready">"启动条件已满足，可开启待机监听与自动重连"</string>
+    <string name="phone_compatibility_caff">"主动尝试 iAP2（兼容）"</string>
+    <string name="phone_compatibility_caff_choose_car">"请先在系统蓝牙中配对，再到本页的「目标车机」选中该设备。"</string>
+    <string name="phone_compatibility_caff_hint">"仅对选定车机保存，下次连接生效。先等待车机拨入，确认车机提供 …caff 后主动尝试一次。"</string>
+    <string name="phone_compatibility_caff_scope">"通用、摩托车和自定义档案可试。奥迪等专用档案沿用内置流程，宝马 ID6、ID7–ID8.5 沿用原兜底，林肯等车机主动拨入。车机未开放 …caff 时，请从车机发起 CarPlay。"</string>
     <string name="phone_complete_first">"请先完成：%1$s"</string>
     <string name="phone_screen_ownership_setting">"画面资源联动（实验）"</string>
     <string name="phone_screen_ownership_hint">"取得主屏后建立视频通道，车机收回主屏时释放视频并保留音频，下次连接生效"</string>
@@ -378,7 +403,15 @@
     <string name="phone_select_carlife">"选择 CarLife+"</string>
     <string name="phone_authorization_refresh_hint">"从安装或授权页面返回后会自动重新检查。"</string>
     <string name="phone_hypercar_calls">"自绘车机通话（实验）"</string>
-    <string name="phone_hypercar_calls_hint">"使用车机扬声器和麦克风。需手机与车机支持，并授权 Shizuku。下次连接生效。"</string>
+    <string name="phone_instrument_map">"仪表地图"</string>
+    <string name="phone_instrument_map_install_shizuku">"请先安装并启动 Shizuku，再授权 HyperCar。"</string>
+    <string name="phone_instrument_map_start_shizuku">"请先启动 Shizuku，并在其中授权 HyperCar。"</string>
+    <string name="phone_instrument_map_authorize_shizuku">"Shizuku 已启动，请在「已授权应用」中允许 HyperCar。"</string>
+    <string name="phone_instrument_map_disconnect">"需启动 Shizuku 并授权 HyperCar。断开车机连接后可修改。"</string>
+    <string name="phone_instrument_map_hint">"需启动 Shizuku 并授权 HyperCar。将高德地图投到支持副屏地图的仪表，下次连接生效。"</string>
+    <string name="phone_system_instrument_map_hint">"需启动 Shizuku 并授权 HyperCar。仅支持有独立高德地图窗口的 CarLife+，下次连接生效。"</string>
+    <string name="phone_calls_require_shizuku">"请先启动 Shizuku 并授权 HyperCar，才能使用车机通话。"</string>
+    <string name="phone_hypercar_calls_hint">"使用车机扬声器和麦克风，需设备支持并授权 Shizuku。自绘界面可在 Android 17 及以上试用微信通话。下次连接生效。"</string>
     <string name="phone_carlife_calls_experimental">"CarLife+ 车机通话（实验）"</string>
     <string name="phone_carlife_calls_hint">"使用车机扬声器和麦克风进行蜂窝通话。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_open_vehicle_connectivity">"打开手机车联"</string>
@@ -427,4 +460,11 @@
     <string name="phone_feedback_device_summary">"%1$s（device=%2$s%3$s）｜Android %4$s（SDK %5$d）｜系统版本 %6$s%7$s"</string>
     <string name="phone_feedback_environment_summary">"HyperCar %1$s｜%2$s"</string>
     <string name="phone_feedback_target">"目标车机：%1$s（档案 %2$s）"</string>
+    <string name="phone_developer_menu">开发者菜单</string>
+    <string name="phone_developer_mode_enabled">已在设置中显示开发者菜单</string>
+    <string name="phone_show_developer_menu">显示开发者菜单</string>
+    <string name="phone_show_developer_menu_hint">在设置首页显示开发者菜单</string>
+    <string name="phone_no_developer_options">暂无开发者选项</string>
+    <string name="phone_car_ringtone">车机来电铃声</string>
+    <string name="phone_car_ringtone_hint">支持的车机会在手机静音或振动时照常播放固定来电铃声。自绘界面开启通知访问后也支持微信来电。下次连接生效。</string>
 </resources>

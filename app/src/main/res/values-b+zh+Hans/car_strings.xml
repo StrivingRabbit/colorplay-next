@@ -25,10 +25,14 @@
     <string name="car_distance_remaining">剩余 %1$s</string>
     <string name="car_duration_hours_minutes">%1$d小时%2$d分</string>
     <string name="car_duration_minutes">%1$d分钟</string>
-    <string name="car_switch_card_app">切换卡片应用</string>
-    <string name="car_control_music_app">在卡片里操作音乐 App</string>
-    <string name="car_open_music_app">在卡片里打开音乐 App</string>
+    <string name="car_switch_music_source">切换音乐来源</string>
+    <string name="car_open_in_music_card">在音乐卡片中打开</string>
+    <string name="car_expand_projected_app">放大投屏应用</string>
     <string name="car_playing">正在播放</string>
+    <string name="car_show_lyrics">显示歌词</string>
+    <string name="car_show_track">显示歌曲信息</string>
+    <string name="car_no_lyrics">暂无同步歌词</string>
+    <string name="car_music_paused">已暂停</string>
     <string name="car_music_idle">听点喜欢的</string>
     <string name="car_select_track">选择一首音乐</string>
     <string name="car_connect_music">连接你的音乐</string>
@@ -41,7 +45,7 @@
     <string name="car_play_on_phone">在手机上播放音乐，即可在这里控制</string>
     <string name="car_grant_notification_access">请在手机的 HyperCar 设置中开启通知使用权</string>
     <string name="car_choose_app">选择应用</string>
-    <string name="car_no_card_apps">未发现可切换的应用</string>
+    <string name="car_no_music_sources">未发现可用的音乐应用</string>
     <string name="car_apps">应用</string>
     <string name="car_use_app">使用%1$s</string>
     <string name="car_open_app">打开%1$s</string>
@@ -50,7 +54,6 @@
     <string name="car_close_app_page">关闭应用页面</string>
     <string name="car_phone_input_limited">车机已限制电话输入</string>
     <string name="car_no_dialer">未设置默认电话应用</string>
-    <string name="car_close_music_view">关闭音乐 App 视图</string>
     <string name="car_not_connected">尚未连接车机</string>
     <string name="car_distance_meters">%1$d 米</string>
     <string name="car_distance_km">%1$.1f 公里</string>
@@ -93,6 +96,10 @@
     <string name="car_answer">接听</string>
     <string name="car_end_call">挂断</string>
     <string name="car_call_incoming">来电</string>
+    <string name="car_wechat_call">微信通话</string>
+    <string name="car_wechat_decline">拒绝</string>
+    <string name="car_wechat_incoming">微信来电</string>
+    <string name="car_wechat_active">微信通话中</string>
     <string name="car_call_active">通话中</string>
     <string name="car_call_held">通话已保持</string>
     <string name="car_call_generic">通话</string>
@@ -138,6 +145,7 @@
     <string name="car_projection_shizuku_failed">无法创建应用画面，请检查 Shizuku</string>
     <string name="car_projection_app_closed">应用未能在投屏中保持打开</string>
     <string name="car_projection_app_failed">应用未能在卡片中打开</string>
+    <string name="car_projection_landscape_failed">未能在车机上横屏打开此应用</string>
     <string name="car_map_loading">正在打开地图…</string>
     <string name="car_map_opening">正在打开%1$s…</string>
     <string name="car_map_shizuku_failed">无法连接 Shizuku，请确认服务已运行且已授权 HyperCar。</string>
@@ -160,7 +168,15 @@
     <string name="car_turn_uturn">掉头</string>
     <string name="car_turn_straight">直行</string>
     <string name="car_turn_roundabout_enter">进入环岛</string>
+    <string name="car_turn_roundabout_left">在环岛左转</string>
+    <string name="car_turn_roundabout_right">在环岛右转</string>
+    <string name="car_turn_roundabout_straight">在环岛直行</string>
+    <string name="car_turn_roundabout_uturn">在环岛掉头</string>
     <string name="car_turn_roundabout_exit">驶出环岛</string>
     <string name="car_turn_continue">顺行</string>
+    <string name="hud_signal_red">红灯%1$d秒</string>
+    <string name="hud_signal_green">绿灯%1$d秒</string>
+    <string name="hud_signal_yellow">黄灯%1$d秒</string>
+    <string name="hud_signal_straight">直行%1$s</string>
     <string name="car_turn_and_road">%1$s %2$s</string>
 </resources>

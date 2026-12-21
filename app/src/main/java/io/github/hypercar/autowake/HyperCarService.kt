@@ -15,6 +15,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import io.github.hypercar.HyperCarApp
 import io.github.hypercar.R
+import io.github.hypercar.bluetooth.ReconnectDiscoverability
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.ProjectionTargetEpoch
 import io.github.hypercar.settings.ProjectionTarget
@@ -50,6 +51,7 @@ class HyperCarService : Service() {
     @Volatile private var keeperGeneration: Any? = null
     private var foregroundTypes = 0
     private var projectionWatcher: Job? = null
+    private var discoveryNotificationWatcher: Job? = null
 
     private fun observeProjection() {
         if (projectionWatcher != null) return
@@ -136,18 +138,21 @@ class HyperCarService : Service() {
         identityOnly = requestedIdentity && paused
         if (automatic && autoEnabled && !identityOnly && !io.github.hypercar.session.HyperCarRepo.hasCurrentSession) {
             val readiness = io.github.hypercar.session.StartupRequirements.read(this)
-            if (readiness.automaticStandbyIssues.isNotEmpty()) {
+            val pendingWake = readiness.waitingOnlyForShizuku && serviceStart?.source != null
+            val keepListener = readiness.waitingForStandbyGrant && HyperCarRepo.hasStandbyListener &&
+                (intent == null || intent.action == ACTION_LISTEN)
+            if (!pendingWake && !keepListener && readiness.automaticStandbyIssues.isNotEmpty()) {
                 // A sticky restart may restore standby, but it has no original request to authorize a preference write.
                 if (serviceStart != null && !HyperCarRepo.isCarPlayServiceStartCurrent(serviceStart, automatic)) {
                     return ignoreServiceStart(startId)
                 }
-                if (readiness.bluetoothEnabled && serviceStart != null) {
+                if (readiness.bluetoothEnabled && !readiness.waitingForStandbyGrant && serviceStart != null) {
                     HyperCarRepo.disableAutoConnectAfterServiceCheck(this, serviceStart)
                 }
                 leaveForeground()
                 releaseLocks()
                 isRunning = false
-                stopSelf()
+                stopSelfResult(startId)
                 return START_NOT_STICKY
             }
         }
@@ -166,6 +171,11 @@ class HyperCarService : Service() {
         if (listeningOnly) releaseLocks() else acquireLocks()
         isRunning = true
         observeProjection()
+        if (discoveryNotificationWatcher == null) discoveryNotificationWatcher = serviceScope.launch {
+            ReconnectDiscoverability.bmwInvitationOffer.collect {
+                if (isRunning && foregroundTypes != 0) refreshNotification()
+            }
+        }
         if (device != null && serviceStart?.source is ProjectionTargetEpoch.Wake.Acl) {
             runCatching {
                 AutoStart.handler?.invoke(applicationContext, device, true, serviceStart.source.observedAt, serviceStart)
@@ -278,8 +288,11 @@ class HyperCarService : Service() {
 
     private suspend fun watchHeartbeat(owner: Long, generation: Any, scheduler: String) = ProjectionHeartbeat.monitor { gap ->
         serviceScope.launch(Dispatchers.IO) {
+            if (!projectionCurrent(owner, generation)) return@launch
+            val state = if (HyperCarRepo.logRecording)
+                io.github.hypercar.session.AudioScheduling.backgroundState(this@HyperCarService) else ""
             if (projectionCurrent(owner, generation))
-                HyperCarRepo.log("FREEZE: engine=$owner scheduler=$scheduler elapsed_gap_ms=${gap.elapsedMs} uptime_gap_ms=${gap.uptimeMs} suspend_ms=${gap.suspendMs}")
+                HyperCarRepo.log("FREEZE: engine=$owner scheduler=$scheduler elapsed_gap_ms=${gap.elapsedMs} uptime_gap_ms=${gap.uptimeMs} suspend_ms=${gap.suspendMs} $state")
         }
     }
 
@@ -313,6 +326,10 @@ class HyperCarService : Service() {
         super.onConfigurationChanged(newConfig)
         if (notificationLocales == newConfig.locales) return
         if (foregroundTypes == 0) return
+        refreshNotification()
+    }
+
+    private fun refreshNotification() {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
         getSystemService(android.app.NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification())
@@ -320,10 +337,12 @@ class HyperCarService : Service() {
 
     private fun buildNotification(starting: Boolean = false): Notification {
         notificationLocales = resources.configuration.locales
+        val aclDiscovery = !starting && ReconnectDiscoverability.bmwInvitationOffer.value?.urgent == true
         // **点通知回 App 首页**（2026-10-31）：之前这条例行通知点了没反应。
         // 用 MainActivity 的 launcher intent，FLAG_ACTIVITY_SINGLE_TOP+RESET_TASK_IF_NEEDED
         // 保证不叠任务栈、回到已存在的实例（不会重建界面丢状态）。
         val open = Intent(this, io.github.hypercar.ui.MainActivity::class.java).apply {
+            if (aclDiscovery) action = io.github.hypercar.ui.MainActivity.ACTION_SHOW_PROJECTION
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
@@ -341,6 +360,7 @@ class HyperCarService : Service() {
             .setContentTitle(getString(R.string.notification_link_title))
             .setContentText(when {
                 starting -> getString(R.string.notification_start)
+                aclDiscovery -> getString(R.string.notification_allow_discoverability)
                 identityOnly -> getString(R.string.notification_identity)
                 listeningOnly -> getString(R.string.notification_listen)
                 else -> getString(R.string.notification_connected)

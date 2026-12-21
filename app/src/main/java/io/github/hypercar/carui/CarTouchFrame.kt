@@ -48,15 +48,22 @@ internal class CarTouchFrame private constructor(val action: Int, private val po
     }
 
     companion object {
-        fun fromView(event: MotionEvent, viewWidth: Int, viewHeight: Int, width: Int, height: Int): CarTouchFrame? {
+        fun fromView(
+            event: MotionEvent, viewWidth: Int, viewHeight: Int, width: Int, height: Int,
+            region: ProjectionRegion? = null, viewRegion: ProjectionRegion? = null,
+        ): CarTouchFrame? {
             if (viewWidth <= 0 || viewHeight <= 0 || width <= 0 || height <= 0 || event.pointerCount > 16) return null
             val points = IntArray(event.pointerCount * 3)
-            val sx = width.toFloat() / viewWidth
-            val sy = height.toFloat() / viewHeight
+            val inputWidth = viewRegion?.width ?: viewWidth
+            val inputHeight = viewRegion?.height ?: viewHeight
+            val sx = width.toFloat() / inputWidth
+            val sy = height.toFloat() / inputHeight
             for (i in 0 until event.pointerCount) {
+                val x = event.getX(i) - (viewRegion?.left ?: 0)
+                val y = event.getY(i) - (viewRegion?.top ?: 0)
                 points[i * 3] = event.getPointerId(i)
-                points[i * 3 + 1] = (event.getX(i) * sx).toInt().coerceIn(0, width - 1)
-                points[i * 3 + 2] = (event.getY(i) * sy).toInt().coerceIn(0, height - 1)
+                points[i * 3 + 1] = region?.sourceX(x, inputWidth) ?: (x * sx).toInt().coerceIn(0, width - 1)
+                points[i * 3 + 2] = region?.sourceY(y, inputHeight) ?: (y * sy).toInt().coerceIn(0, height - 1)
             }
             return fromNative(event.action, points)
         }
@@ -84,6 +91,20 @@ internal class CarTouchFrame private constructor(val action: Int, private val po
             return CarTouchFrame(action, points)
         }
     }
+}
+
+/** Bounds of app content in virtual-display pixels, including any compositor scaling. */
+internal data class ProjectionRegion(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+    val width get() = right - left
+    val height get() = bottom - top
+
+    fun contains(x: Float, y: Float) = x >= left && x < right && y >= top && y < bottom
+
+    fun sourceX(x: Float, viewWidth: Int) = left + (x * ((right - left).toFloat() / viewWidth))
+        .toInt().coerceIn(0, right - left - 1)
+
+    fun sourceY(y: Float, viewHeight: Int) = top + (y * ((bottom - top).toFloat() / viewHeight))
+        .toInt().coerceIn(0, bottom - top - 1)
 }
 
 /** Keeps a gesture with the page that received its initial DOWN. Called on the UI thread. */

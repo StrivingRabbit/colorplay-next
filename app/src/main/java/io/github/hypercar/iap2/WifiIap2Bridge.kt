@@ -32,6 +32,9 @@ object WifiIap2Bridge {
     private val liveWheelSpeed = MutableStateFlow<Iap2WheelSpeed?>(null)
     val wheelSpeed = liveWheelSpeed.asStateFlow()
 
+    @Synchronized internal fun verifiedMfiKey(id: Long) =
+        active?.takeIf { it.id == id && !it.closed }?.verifiedMfiKey
+
     @Synchronized fun destinationTarget() = active?.takeUnless { it.closed }?.destinationTarget
 
     @Synchronized fun start(id: Long, deviceId: String, deviceName: String, profileId: String,
@@ -144,6 +147,7 @@ object WifiIap2Bridge {
         private val callControlEnabled = profileId == "bmw_id85" && HyperCarRepo.isBmwId85CallSession()
         private val sampleClassicProfiles = profileId == "bmw_id85" && deviceUuidProfileId == "bmw_id85"
         private val bmwNavigationReplay = callControlEnabled || profileId == "bmw_id6" || profileId == "bmw_id9"
+        val verifiedMfiKey get() = protocol.verifiedMfiKey
         private val protocol = WifiIap2Protocol(deviceId, { HyperCarRepo.log("WIFI-IAP#$id: $it") },
             navigationEnabled = { HyperCarRepo.hudNavigationAllowed },
             navigationCue = { io.github.hypercar.navigation.NavigationSources.snapshot() },
@@ -189,8 +193,8 @@ object WifiIap2Bridge {
             navigationConfirmed = if (bmwNavigationReplay) ({ generation, route ->
                 RustCoreBridge.nativeWifiIap2NavigationConfirmed(id, generation, route)
             }) else null,
-            hudReplayWritten = if (bmwNavigationReplay) ({ route, component, message ->
-                RustCoreBridge.nativeWifiIap2HudReplayWritten(id, route, component, message)
+            hudReplayWritten = if (bmwNavigationReplay) ({ route, component, message, maneuverIndex ->
+                RustCoreBridge.nativeWifiIap2HudReplayWritten(id, route, component, message, maneuverIndex)
             }) else null,
             navigationGrant = if (profileId in setOf("bmw_id85", "bmw_id6", "bmw_id9")) ({ generation, route ->
                 RustCoreBridge.nativeWifiIap2NavigationGrant(id, generation, route).takeIf { it > 0 }
@@ -372,7 +376,7 @@ object WifiIap2Bridge {
                         if (!RustCoreBridge.nativeSendIap2(id, activeGeneration, frame.bytes,
                                 frame.trace?.messageId ?: 0, frame.trace?.serial ?: 0, frame.ticket, frame.hudFirst,
                                 frame.firstWriteDeadline, frame.liveFirst, frame.hudReplay?.route ?: 0L,
-                                frame.hudReplay?.component ?: 0, frame.laneAuthority?.route ?: 0,
+                                frame.hudReplay?.component ?: 0, frame.hudReplay?.maneuverIndex ?: 0, frame.laneAuthority?.route ?: 0,
                                 frame.laneAuthority?.grant ?: 0)) {
                             accepted = false
                             break

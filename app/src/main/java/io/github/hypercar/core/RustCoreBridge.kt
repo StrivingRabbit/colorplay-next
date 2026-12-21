@@ -26,6 +26,8 @@ object RustCoreBridge {
      * 保证不走手机流量；返回 Linux FD（已 detach），失败返回 -1。
      */
     interface SocketProvider {
+        fun pairingRecoveryPending(): Boolean = false
+        fun pairingRecoveryAllowed(begin: Boolean, wifiIapId: Long): Boolean = false
         fun openTcpFd(host: String, port: Int, timeoutMs: Int): Int
         /** port=0 binds an ephemeral, network-scoped receive socket without connecting a peer. */
         fun openUdpFd(host: String, port: Int): Int
@@ -42,7 +44,8 @@ object RustCoreBridge {
             io.github.hypercar.iap2.Mfi3AccessoryVerifier.verifySap(certificate, transcript, signature, ::onLog)
 
         fun onLog(line: String)
-        fun onCarWithReopen(attempt: Long, startup: Boolean) {}
+        fun onQueuedMediaDiagnostic(line: String, eventWallMs: Long) = onLog(line)
+        fun onCarWithReopen(attempt: Long, startup: Boolean, ticket: Long) {}
         fun onPipeline(json: String) {}
         fun onEventChannel(rtsp: Long, uptime: Long, cause: String, videoTcp: String) {}
         fun onCarWithNavigation(token: Long, json: String) {
@@ -101,7 +104,8 @@ object RustCoreBridge {
      */
     interface TouchListener {
         /** Android action with any pointer index and ordered [id, x, y] triples. */
-        fun onTouchFrame(engineGeneration: Long, screenGrant: Long, action: Int, pointers: IntArray)
+        fun onTouchFrame(engineGeneration: Long, screenGrant: Long, canvasWidth: Int, canvasHeight: Int,
+                         action: Int, pointers: IntArray)
     }
 
     external fun nativeTouchGrantCurrent(engineGeneration: Long, screenGrant: Long): Boolean
@@ -111,6 +115,7 @@ object RustCoreBridge {
     fun setTouchListener(listener: TouchListener?) = nativeSetTouchListener(listener)
 
     external fun nativeInitLogger()
+    external fun nativeFlushMediaDiagnosticsForExport()
 
     fun clusterMapAvailable(w: Int, h: Int) = ClusterMapEncoder.available(w, h)
     fun clusterMapCapable() = ClusterMapEncoder.capable()
@@ -159,6 +164,11 @@ object RustCoreBridge {
     external fun nativeStopCarWith(owner: Long)
     /** 首次 CMD 连接后永久为 false；用于防止延迟到达的启动请求打断源端。 */
     external fun nativeCarWithAwaitingStartup(owner: Long): Boolean
+    external fun nativeCarWithInitialLaunchFinished(owner: Long)
+    external fun nativeCarWithNeedsInitialEntry(owner: Long): Boolean
+    external fun nativeCarWithReopenCurrent(owner: Long, ticket: Long): Boolean
+    external fun nativeCarWithSubmitReopen(owner: Long, ticket: Long): Boolean
+    external fun nativeCarWithFinishReopen(owner: Long, ticket: Long)
 
     // JNI asks only when a cached or live receiver viewport becomes available.
     private fun resolveCarWithSourceMode(width: Int, height: Int, fps: Int): IntArray {
@@ -208,7 +218,7 @@ object RustCoreBridge {
     external fun nativeCanKeepWifiSession(): Boolean
     external fun nativeSendIap2(id: Long, generation: Long, bytes: ByteArray, hudMessageId: Int,
         hudSerial: Long, writeTicket: Long, hudFirst: Boolean, firstWriteDeadline: Long, liveFirst: Boolean,
-        hudReplayRoute: Long, hudReplayComponent: Int, hudLaneRoute: Long, hudLaneGrant: Long): Boolean
+        hudReplayRoute: Long, hudReplayComponent: Int, hudReplayManeuverIndex: Int, hudLaneRoute: Long, hudLaneGrant: Long): Boolean
     external fun nativeWifiIap2SendCapacity(id: Long, generation: Long): Int
     external fun nativeCancelWifiIap2Write(id: Long, generation: Long, ticket: Long)
     external fun nativeTakeWifiIap2Writes(id: Long, generation: Long): LongArray?
@@ -217,7 +227,7 @@ object RustCoreBridge {
     external fun nativeWifiIap2DestinationCurrent(id: Long, generation: Long): Boolean
     external fun nativeWifiIap2NavigationConfirmed(id: Long, generation: Long, route: Long): Boolean
     external fun nativeWifiIap2NavigationGrant(id: Long, generation: Long, route: Long): Long
-    external fun nativeWifiIap2HudReplayWritten(id: Long, route: Long, component: Int, messageId: Int): Boolean
+    external fun nativeWifiIap2HudReplayWritten(id: Long, route: Long, component: Int, messageId: Int, maneuverIndex: Int): Boolean
     external fun nativeWifiIap2HudWriteStarted(id: Long, generation: Long, ticket: Long): Boolean
     external fun nativePublishCarWithGps(id: Long, fields: LongArray?)
     external fun nativeWifiIap2PeerSyn(id: Long)
@@ -231,21 +241,24 @@ object RustCoreBridge {
     /** Bounded claim for a new playback action; the core preserves receiver constraints. */
     external fun nativeRequestAudioOwnership(): Boolean
     external fun nativeNotifyMediaPlayback(playing: Boolean): Boolean
+    external fun nativeNotifyMediaBoundary(): Boolean
 
     /** 投喂一帧 H.264（Annex B，本机 MediaCodec 编码输出）。[ptsUs] 为微秒时间戳。 */
     external fun nativePushVideoFrame(data: ByteArray, ptsUs: Long)
 
     /** Explicit actual codec: 0=H.264, 1=HEVC; Annex B access unit. */
-    external fun nativePushVideoFrameWithCodec(data: ByteArray, ptsUs: Long, codec: Int)
+    external fun nativePushVideoFrameWithCodec(data: ByteArray, ptsUs: Long, codec: Int,
+                                               traceId: Long, engineToken: Long)
 
     /** 投喂画面新尺寸（对齐 AirPlay VideoConfig）。 */
-    external fun nativeSetVideoSize(width: Int, height: Int)
+    external fun nativeSetVideoSize(width: Int, height: Int, engineToken: Long)
 
     /** 投喂一包 PCM（16-bit 小端交错；本机采集的音频）。 */
     external fun nativePushAudioPcm(pcm: ShortArray, rate: Int, channels: Int, captureNanos: Long)
 
     /** UID-isolated navigation utterances, independent from continuous media PCM. */
     external fun nativeStartNavigationAudio(rate: Int, channels: Int)
+    external fun nativeSetCarRingtone(state: Long): Boolean
     external fun nativeCallAudioArmed(token: Long): Boolean
     external fun nativeOfferCallAudio(token: Long, attempt: Long, rate: Int, socketFd: Int): Boolean
     external fun nativeTryCallOutputJournalLock(fd: Int): Boolean
@@ -255,6 +268,9 @@ object RustCoreBridge {
     external fun nativeTakeCallAudioResult(token: Long, attempt: Long): Int
     external fun nativePushNavigationAudioPcm(pcm: ShortArray, rate: Int, channels: Int)
     external fun nativeStopNavigationAudio()
+    external fun nativeResetNavigationAudio()
+    external fun nativeBeginNavigationRoute()
+    external fun nativeEndNavigationRoute()
 
     /** Rust 侧是否在运行（诊断）。 */
     external fun nativeIsRunning(): Boolean

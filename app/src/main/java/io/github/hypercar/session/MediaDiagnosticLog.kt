@@ -25,7 +25,11 @@ internal class MediaDiagnosticLog(
     }
 
     fun tryOffer(line: String): Boolean {
-        if (entries.trySend(Entry.Line(line, eventClock?.invoke())).isSuccess) return true
+        return tryOffer(line, eventClock?.invoke())
+    }
+
+    fun tryOffer(line: String, eventWallMs: Long?): Boolean {
+        if (entries.trySend(Entry.Line(line, eventWallMs)).isSuccess) return true
         dropped.incrementAndGet()
         return false
     }
@@ -75,9 +79,18 @@ internal class MediaDiagnosticLog(
         private val wifiAuthEvents = setOf("RX", "QUEUED", "WAIT")
 
         fun queuesInputLine(line: String): Boolean =
-            line.startsWith("AUDIO-LEVEL: ") || line.startsWith("AAC-LEVEL: ") ||
+            line.startsWith("AUDIO-LEVEL: ") || line.startsWith("AUDIO-RTP-LEVEL: ") || line.startsWith("AAC-LEVEL: ") ||
                 line.startsWith("AUDIO-CLOCK: ") || line.startsWith("AAC-SELFCHECK: ") ||
-                line.startsWith("CARWITH-CHANNEL: ") ||
+                line.startsWith("AUDIO-PACING: ") || line.startsWith("AV-CLOCK: ") ||
+                line.startsWith("AUDIO: 发包 ") ||
+                line.startsWith("CARUI-AUDIO: samples=") ||
+                line.startsWith("CARWITH-MEDIA: ") ||
+                line.startsWith("CARWITH-CHANNEL: ") || line.startsWith("CARLINK-AUDIO: ") ||
+                line.startsWith("MAIN-FIRST-FRAME: ") ||
+                line.startsWith("CARUI-MAP-PERF: ") ||
+                line.startsWith("WIFI-RESUME: ") || line.startsWith("CAR-WIFI-RESUME: ") ||
+                line.startsWith("BMW-RESUME: ") ||
+                line.startsWith("SPIKE: [HyperCar-CarUI] ") || line.startsWith("SPIKE: [CARUI-MAP] ") ||
                 line.startsWith("PHONE-HID: ") || line.startsWith("HID-INPUT: ") ||
                 line.startsWith("HID-KEY: ") || line.startsWith("HID-LAYOUT: ") ||
                 line.startsWith("PHONE-KEY: ") || line.startsWith("VOICE-KEY: ") ||
@@ -100,7 +113,8 @@ internal class MediaDiagnosticLog(
                     " iap2 rx=0x6800 non-media/undeclared HID " in line || iap2HidFrame.containsMatchIn(line))
 
         fun queuesNativeLine(line: String): Boolean = queuesInputLine(line) ||
-            line.startsWith("BMW-AUDIO-ROUTE: ") ||
+            line.startsWith("NAV-RECOVERY: ") || line.startsWith("CALL-STATE: ") ||
+            line.startsWith("BMW-AUDIO-ROUTE: ") || line.startsWith("AUDIO-QOS: ") ||
             line.startsWith("M2PRO: ") ||
             line.startsWith("VIDEO-FEEDBACK: ") || line.startsWith("VIDEO-QUEUE: ") ||
             line.startsWith("VIDEO-QOS: ") || line.startsWith("VIDEO: reset source ") ||

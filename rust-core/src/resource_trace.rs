@@ -44,6 +44,7 @@ impl AudioModeRequest {
 
 /// Transport ACK only. Empty bodies are legal, but never confirm resource ownership.
 pub(crate) fn validate_ack(stage:&str, reply:&RtspMessage)->Result<(),String> {
+    if !reply.first_line.starts_with("RTSP/") { return Err(format!("{stage} non-RTSP response")); }
     if reply.status()!=200 {return Err(format!("{stage} rejected RTSP status={}",reply.status()));}
     if reply.body.is_empty() {
         crate::emit_log(&format!("ACTIVATION: {stage} RTSP=200 business_status=absent_empty_body; receiver activation unconfirmed"));
@@ -389,7 +390,7 @@ mod tests {
     }
 
     fn reply(status: u16, body: Vec<u8>) -> RtspMessage {
-        RtspMessage { received_at: std::time::Instant::now(), hid_screen_grant: None, main_audio_return: None, first_line: format!("RTSP/1.0 {status} Test"), headers: HashMap::new(), body }
+        RtspMessage { received_at: std::time::Instant::now(), response_order: 0, hid_screen_grant: None, main_audio_return: None, first_line: format!("RTSP/1.0 {status} Test"), headers: HashMap::new(), body }
     }
 
     #[test]

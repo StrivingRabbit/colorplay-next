@@ -75,6 +75,7 @@
         </intent>
         <intent><action android:name="android.speech.RecognitionService" /></intent>
         <package android:name="com.miui.carlink" />
+        <package android:name="com.tencent.mm" />
         <package android:name="com.oplus.ocar" />
         <package android:name="com.oplus.carplus" />
         <package android:name="com.coloros.carplus" />
@@ -82,6 +83,7 @@
         <package android:name="com.vivo.carlauncher" />
         <package android:name="com.vivo.car.networking" />
         <package android:name="com.baidu.carlife.vivo" />
+        <package android:name="com.baidu.carlife.xiaomi" />
         <package android:name="com.android.incallui" />
         <package android:name="com.samsung.android.carlink" />
         <package android:name="com.samsung.android.smartcarlink" />

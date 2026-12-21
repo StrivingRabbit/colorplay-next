@@ -2,6 +2,7 @@
 
 import android.content.Context
 import android.content.SharedPreferences
+import io.github.hypercar.bluetooth.CarTargetPolicy
 import io.github.hypercar.net.PhoneIdentitySnapshot
 import io.github.hypercar.yadea.YadeaSettings
 
@@ -57,6 +58,7 @@ object SettingsStore {
     private const val KEY_TARGET_MAC = "target_car_mac"
     private const val KEY_TARGET_NAME = "target_car_name"
     private const val KEY_AUTO_CONNECT = "auto_connect_on_bt"
+    private const val KEY_COMPATIBILITY_CAFF = "compatibility_caff."
     private const val KEY_MANUAL_BT_MAC = "manual_bt_mac"
     private const val KEY_MANUAL_BT_MAC_EXPLICIT = "manual_bt_mac_explicit"
     private const val KEY_MANUAL_BT_MAC_SOURCE = "manual_bt_mac_source"
@@ -78,19 +80,18 @@ object SettingsStore {
     private const val KEY_PAIRED_CARS = "paired_cars"
     private const val KEY_BMW_ID85_PHONE_IDENTITY = "bmw_id85_phone_identity_"
 
-    /** MAC 格式（字段写入前先大写归一，再按此校验；不合法直接存 null）。 */
+    /** The retired manual target field could leave malformed addresses in existing installs. */
+    val targetCarMac: String?
+        get() = CarTargetPolicy.normalizeAddress(p().getString(KEY_TARGET_MAC, null))
 
-    /** 目标车机（多车场景）：null = 自动（来者不拒）。 */
-    var targetCarMac: String?
-        get() = p().getString(KEY_TARGET_MAC, null)
-        set(v) = p().edit().putString(KEY_TARGET_MAC, v).apply()
-
-    var targetCarName: String?
-        get() = p().getString(KEY_TARGET_NAME, null)
-        set(v) = p().edit().putString(KEY_TARGET_NAME, v).apply()
+    val targetCarName: String?
+        get() = if (targetCarMac != null) p().getString(KEY_TARGET_NAME, null) else null
 
     fun setTargetCar(mac: String?, name: String?) {
-        p().edit().putString(KEY_TARGET_MAC, mac).putString(KEY_TARGET_NAME, name).apply()
+        val target = CarTargetPolicy.normalizeAddress(mac)
+        p().edit().putString(KEY_TARGET_MAC, target)
+            .putString(KEY_TARGET_NAME, name?.takeIf { target != null && it.isNotBlank() })
+            .apply()
     }
 
     /** 清理临时排查版留下的组件禁用；正式行为仅由 autoConnect 控制。 */
@@ -110,6 +111,23 @@ object SettingsStore {
         }
         p().edit().remove("listening_disabled").apply()
     }
+
+    val developerModeEnabled: Boolean
+        get() = p().getBoolean("developer_mode_enabled", false)
+
+    fun showDeveloperMenu() {
+        if (developerMenuVisible) return
+        p().edit().putBoolean("developer_mode_enabled", true).putBoolean("developer_menu_visible", true).apply()
+        SettingsRevision.bump()
+    }
+
+    var developerMenuVisible: Boolean
+        get() = developerModeEnabled && p().getBoolean("developer_menu_visible", true)
+        set(value) {
+            if (!developerModeEnabled || developerMenuVisible == value) return
+            p().edit().putBoolean("developer_menu_visible", value).apply()
+            SettingsRevision.bump()
+        }
 
     var appThemeMode: AppThemeMode
         get() = AppThemeMode.fromValue(p().getString("app_theme_mode", null))
@@ -138,6 +156,20 @@ object SettingsStore {
     var autoConnect: Boolean
         get() = p().getBoolean(KEY_AUTO_CONNECT, true)
         set(v) = p().edit().putBoolean(KEY_AUTO_CONNECT, v).apply()
+
+    internal fun compatibilityCaffEnabled(mac: String?): Boolean =
+        io.github.hypercar.session.PairingEvidence.receiverKey(mac)?.let {
+            p().getBoolean(KEY_COMPATIBILITY_CAFF + it, false)
+        } ?: false
+
+    internal fun setCompatibilityCaffEnabled(mac: String, enabled: Boolean) {
+        val peer = io.github.hypercar.session.PairingEvidence.receiverKey(mac) ?: return
+        val editor = p().edit()
+        if (enabled) editor.putBoolean(KEY_COMPATIBILITY_CAFF + peer, true)
+        else editor.remove(KEY_COMPATIBILITY_CAFF + peer)
+        editor.apply()
+        SettingsRevision.bump()
+    }
 
     /** 实验：根据主屏使用权建立或释放视频通道。 */
     var screenResourceLifecycle: Boolean
@@ -308,7 +340,8 @@ object SettingsStore {
             .remove(KEY_LAST_AIRPLAY_ENDPOINT).remove("known_car_networks")
         p().all.keys.filter {
             it.startsWith("${KEY_PAIRING_IDENTITY}_bt_") || it.startsWith(KEY_BMW_ID85_PHONE_IDENTITY) ||
-                it.startsWith("toyota_library_route.")
+                it.startsWith("toyota_library_route.") ||
+                it.startsWith(KEY_COMPATIBILITY_CAFF)
         }.forEach { editor.remove(it) }
         editor.apply()
     }
@@ -322,6 +355,7 @@ object SettingsStore {
             .putStringSet("known_car_networks", io.github.hypercar.session.PairingResetRecords.networks(knownCarNetworks, mac))
             .remove("${KEY_PAIRING_IDENTITY}_$key")
             .remove(KEY_BMW_ID85_PHONE_IDENTITY + key)
+            .remove(KEY_COMPATIBILITY_CAFF + key)
             .remove("${KEY_BMW_ID85_PHONE_IDENTITY}$key.evidence")
             .remove("toyota_library_route.$key")
             .apply()
@@ -392,7 +426,7 @@ object SettingsStore {
         }
 
     var videoFps: Int
-        get() = p().getInt(KEY_FPS, 60)
+        get() = p().getInt(KEY_FPS, VideoEncodingPlan.DEFAULT_FPS)
         set(v) = p().edit().putInt(KEY_FPS, v.coerceIn(20, 60)).apply()
 
     internal var projectionTarget: ProjectionTarget
@@ -413,6 +447,19 @@ object SettingsStore {
     val carWithMode: Boolean get() = carSource == "carwith"
     val systemCarLifeMode: Boolean get() = io.github.hypercar.session.CarLifeSourcePolicy.isSystem(carSource)
     val carLifeMode: Boolean get() = io.github.hypercar.session.CarLifeSourcePolicy.isGateway(carSource)
+
+    var carRingtone: Boolean
+        get() = p().getBoolean("car_ringtone", true)
+        set(value) = p().edit().putBoolean("car_ringtone", value).apply()
+
+    // Existing CarWith/Car+ users keep automatic map output. System CarLife+ is opt-in.
+    var carWithInstrumentMap: Boolean
+        get() = p().getBoolean("carwith_instrument_map", true)
+        set(value) = p().edit().putBoolean("carwith_instrument_map", value).apply()
+
+    var systemCarLifeInstrumentMap: Boolean
+        get() = p().getBoolean("system_carlife_instrument_map", false)
+        set(value) = p().edit().putBoolean("system_carlife_instrument_map", value).apply()
 
     var systemCarLifeCallAudio: Boolean
         get() = p().getBoolean("system_carlife_call_audio", false)

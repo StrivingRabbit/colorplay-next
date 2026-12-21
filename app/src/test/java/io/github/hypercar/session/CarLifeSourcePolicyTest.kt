@@ -6,13 +6,37 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
-    @Test fun onlyXiaomiCarWithCanOfferItsPrivateInstrumentMap() {
+    @Test fun mapNeedsTheSelectedSourceItsOwnSettingAndShizuku() {
+        val vendor = CarWithSourceProvider.Xiaomi
+        val pkg = "com.baidu.carlife.vivo"
+        for (source in listOf("carwith", "system_carlife", "car_ui")) {
+            for (enabled in listOf(false, true)) for (ready in listOf(false, true)) {
+                val gate = CarWithEntryGate {}
+                val candidate = CarLifeSourcePolicy.instrumentMapCandidate(source, vendor, pkg, enabled)
+                gate.begin(1, vendor, candidate)
+                val owner = gate.mapAccess(1, enabled) { if (ready) this else null }?.owner
+                val expected = when (source) {
+                    "carwith" -> vendor.packageName
+                    "system_carlife" -> pkg
+                    else -> null
+                }
+                assertEquals(if (enabled && ready) expected else null, owner)
+                assertEquals(source != "car_ui", CarLifeSourcePolicy.allowsLinkTrip(source))
+            }
+        }
+        assertNull(CarLifeSourcePolicy.instrumentMapCandidate("system_carlife", vendor, vendor.packageName, true))
+        assertNull(CarLifeSourcePolicy.instrumentMapCandidate("system_carlife", null, null, true))
+        assertNull(CarLifeSourcePolicy.instrumentMapCandidate("carwith", null, pkg, true))
+    }
+
+    @Test fun onlyNativeCarWithAndCarPlusCanOfferTheirPrivateInstrumentMap() {
         assertTrue(CarLifeSourcePolicy.allowsInstrumentMap("carwith", CarWithSourceProvider.Xiaomi))
-        assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("carwith", CarWithSourceProvider.Oppo))
+        assertTrue(CarLifeSourcePolicy.allowsInstrumentMap("carwith", CarWithSourceProvider.Oppo))
+        assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("system_carlife", CarWithSourceProvider.Oppo))
+        assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("car_ui", CarWithSourceProvider.Oppo))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("carwith", null))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("system_carlife", CarWithSourceProvider.Xiaomi))
         assertFalse(CarLifeSourcePolicy.allowsInstrumentMap("car_ui", CarWithSourceProvider.Xiaomi))
-        assertTrue(CarLifeSourcePolicy.allowsLinkTrip("carwith"))
     }
 
     @Test fun profileFallbackKeepsItsOriginalCarLifeIdentityWhenTheDisplayLanguageChanges() {
@@ -21,12 +45,6 @@ class CarLifeSourcePolicyTest {
         assertEquals("丰田 Toyota", CarLifeSourcePolicy.huIdentity(mac, null, null, setOf(row))?.name)
     }
 
-    @Test fun systemCarLifeCanSupplyTripsForAnyReceiverThatNegotiatesHud() {
-        assertTrue(CarLifeSourcePolicy.allowsLinkTrip("carwith"))
-        assertTrue(CarLifeSourcePolicy.allowsLinkTrip("system_carlife"))
-        assertFalse(CarLifeSourcePolicy.allowsLinkTrip("car_ui"))
-        assertFalse(CarLifeSourcePolicy.allowsLinkTrip("unknown"))
-    }
     @Test fun id85CanHoldItsReceiversSocketWhileThePhoneSourceStarts() {
         val peer = "20:30:40:50:60:70"
         for (source in listOf("carwith", "system_carlife")) {
@@ -41,27 +59,38 @@ class CarLifeSourcePolicyTest {
         assertFalse(CarLifeSourcePolicy.canPrepareBmwInbound("mirror", HeadUnitProfiles.GENERIC, peer))
     }
 
+    @Test fun savedCallSettingsNeedLiveAuthorizationButNativeCarWithCallsRemainAvailable() {
+        assertFalse(CarLifeSourcePolicy.allowsSelfCallAudio("car_ui", true, shizukuReady = false))
+        assertFalse(CarLifeSourcePolicy.allowsCallAudio("system_carlife", true, shizukuReady = false))
+        assertTrue(CarLifeSourcePolicy.allowsCallAudio("carwith", false, shizukuReady = false))
+    }
+
     @Test fun systemCallAudioRequiresOptIn() {
-        assertTrue(CarLifeSourcePolicy.allowsCallAudio("carwith", false))
-        assertTrue(CarLifeSourcePolicy.allowsCallAudio("carwith", true))
-        assertFalse(CarLifeSourcePolicy.allowsCallAudio("system_carlife", false))
-        assertTrue(CarLifeSourcePolicy.allowsCallAudio("system_carlife", true))
-        assertFalse(CarLifeSourcePolicy.allowsCallAudio("car_ui", true))
+        assertTrue(CarLifeSourcePolicy.allowsCallAudio("carwith", false, shizukuReady = true))
+        assertTrue(CarLifeSourcePolicy.allowsCallAudio("carwith", true, shizukuReady = true))
+        assertFalse(CarLifeSourcePolicy.allowsCallAudio("system_carlife", false, shizukuReady = true))
+        assertTrue(CarLifeSourcePolicy.allowsCallAudio("system_carlife", true, shizukuReady = true))
+        assertFalse(CarLifeSourcePolicy.allowsCallAudio("car_ui", true, shizukuReady = true))
     }
 
     @Test fun selfRenderedCallAudioOptInWorksForEveryProfile() {
-        assertTrue(CarLifeSourcePolicy.allowsSelfCallAudio("car_ui", true))
-        assertFalse(CarLifeSourcePolicy.allowsSelfCallAudio("car_ui", false))
-        assertFalse(CarLifeSourcePolicy.allowsSelfCallAudio("carwith", true))
-        assertFalse(CarLifeSourcePolicy.allowsSelfCallAudio("system_carlife", true))
+        assertTrue(CarLifeSourcePolicy.allowsSelfCallAudio("car_ui", true, shizukuReady = true))
+        assertFalse(CarLifeSourcePolicy.allowsSelfCallAudio("car_ui", false, shizukuReady = true))
+        assertFalse(CarLifeSourcePolicy.allowsSelfCallAudio("carwith", true, shizukuReady = true))
+        assertFalse(CarLifeSourcePolicy.allowsSelfCallAudio("system_carlife", true, shizukuReady = true))
     }
 
     private val first="10:11:12:13:14:15"
     private val second="20:21:22:23:24:25"
-    @Test fun onlyCarLifeSourcesShareTheGateway() {
-        assertTrue(CarLifeSourcePolicy.isGateway("carwith"))
-        assertTrue(CarLifeSourcePolicy.isGateway("system_carlife"))
-        for (source in listOf("car_ui","dex","unknown","")) assertFalse(CarLifeSourcePolicy.isGateway(source))
+    @Test fun onlyCarLifeSourcesUseTheGatewayAndSupplyLinkTrips() {
+        for (source in listOf("carwith", "system_carlife")) {
+            assertTrue(source, CarLifeSourcePolicy.isGateway(source))
+            assertTrue(source, CarLifeSourcePolicy.allowsLinkTrip(source))
+        }
+        for (source in listOf("car_ui", "dex", "unknown", "")) {
+            assertFalse(source, CarLifeSourcePolicy.isGateway(source))
+            assertFalse(source, CarLifeSourcePolicy.allowsLinkTrip(source))
+        }
     }
     @Test fun carPlusUsesSystemGatewayButDoesNotReopenSource() {
         assertTrue(CarLifeSourcePolicy.isGateway("carplus"))
@@ -90,10 +119,9 @@ class CarLifeSourcePolicyTest {
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("carwith", generic, CarWithSourceProvider.Oppo))
         assertFalse(CarLifeSourcePolicy.recoverMissingFirstFrame("system_carlife", generic, xiaomi))
     }
-    @Test fun systemPrewarmUsesTheReceiverCacheThenTheManualCanvas() {
+    @Test fun carWithPrewarmUsesTheReceiverCacheOrTheDefaultCanvas() {
         val manual = 2880 to 900
-        assertEquals(2736 to 800, CarLifeSourcePolicy.prewarmSize(true, CarWithDisplay(2736, 800, 60), manual))
-        assertEquals(manual, CarLifeSourcePolicy.prewarmSize(true, null, manual))
+        assertEquals(2736 to 800, CarLifeSourcePolicy.prewarmSize(false, CarWithDisplay(2736, 800, 60), manual))
         assertEquals(1920 to 1080, CarLifeSourcePolicy.prewarmSize(false, null, manual))
     }
 

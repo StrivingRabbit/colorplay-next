@@ -3,6 +3,7 @@ package io.github.hypercar.navigation
 import android.app.Notification
 import android.os.SystemClock
 import android.service.notification.StatusBarNotification
+import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.HyperCarRepo
 
 /** Reuses the existing notification permission; never binds a private AMap partner service. */
@@ -23,7 +24,8 @@ internal object AmapNavigation {
 
     private fun update(notification: StatusBarNotification, generation: Long, fromActiveSnapshot: Boolean) {
         if (notification.packageName != "com.autonavi.minimap") return
-        if (!HyperCarRepo.hudNavigationAllowed || HyperCarRepo.carWithHudNavigationAllowed) { clear(); return }
+        if (!HyperCarRepo.hudNavigationAllowed || HyperCarRepo.carWithHudNavigationAllowed ||
+            HyperCarRepo.googleHudNavigationAllowed) { clear(); return }
         val n = notification.notification
         if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
         val scope = n.group?.takeIf { it.isNotBlank() && n.category == Notification.CATEGORY_NAVIGATION }
@@ -35,15 +37,27 @@ internal object AmapNavigation {
             extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES).orEmpty().map { it.toString() }
         val canGuide = notification.isOngoing && n.category != Notification.CATEGORY_PROMO &&
             n.category != Notification.CATEGORY_RECOMMENDATION
-        val notice = AmapNotificationParser.parseNotice(texts, canGuide)
+        val notice = AmapNotificationParser.parseNotice(texts, canGuide, notification.postTime / 1000)
         val cue = notice.cue
         // Replaying an old notification after a reconnect must not make it fresh again.
         val age = (System.currentTimeMillis() - notification.postTime).coerceAtLeast(0)
         val now = SystemClock.elapsedRealtime()
         val accepted = HudSourceWrites.publish {
+            val previousEnd = store.explicitRouteEnd()
+            val previousRoute = AmapLinkNavigation.ownedRouteGeneration(now, store.clusterRoute(now))
             store.applyAmapNotice(generation, notification.key, notification.postTime, now - age, now,
                 notice, fromActiveSnapshot, scope).also {
-                if (it) AmapLinkNavigation.observeNotification(now, store.clusterRoute(now))
+                if (it) {
+                    val observation = store.clusterRoute(now)
+                    AmapLinkNavigation.observeNotification(now, observation)
+                    if (!fromActiveSnapshot && HyperCarRepo.mapNavigationAllowed) {
+                        val route = AmapLinkNavigation.ownedRouteGeneration(now, observation)
+                        if (route != null && route != previousRoute) RustCoreBridge.nativeBeginNavigationRoute()
+                        if (route == null && store.explicitRouteEnd() > previousEnd && AmapLinkNavigation.routeInProgress() != true) {
+                            RustCoreBridge.nativeEndNavigationRoute()
+                        }
+                    }
+                }
             }
         }
         if (cue == null) {
