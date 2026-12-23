@@ -36,12 +36,16 @@ fn repeated_borrow_tightening_return_constraint_blocks_request_ui() {
 }
 
 #[test]
-fn latest_receiver_return_constraint_is_used_in_both_directions() {
+fn strictest_receiver_return_constraint_is_used_in_both_directions() {
     let mut modes = Modes::initial();
     assert!(modes.change(&borrow(1000)));
     assert!(modes.change(&borrow(100)));
     modes.request_ui();
-    assert!(modes.screen_owned(), "receiver explicitly relaxed the current return constraint");
+    assert!(!modes.screen_owned(), "a later relaxed borrow must not drop the strictest hold");
+    assert!(modes.change(&unborrow()));
+    assert!(!modes.screen_owned(), "the earlier strict borrow remains until it is returned");
+    assert!(modes.change(&unborrow()));
+    assert!(modes.screen_owned(), "returning both borrows restores the screen");
 }
 
 #[test]
@@ -51,12 +55,9 @@ fn nested_borrow_balances_returns_before_restoring_video_grant() {
     assert!(modes.change(&borrow(1000)));
     let grant = modes.screen_grant_generation();
     assert!(modes.change(&unborrow()));
-    assert!(!modes.screen_owned());
+    assert!(!modes.screen_owned(), "one nested ANYTIME borrow still holds the screen");
     modes.request_ui();
-    assert!(!modes.screen_owned());
-    assert_eq!(modes.screen_grant_generation(), grant);
-    assert!(modes.change(&unborrow()));
-    assert!(modes.screen_owned());
+    assert!(modes.screen_owned(), "an ANYTIME borrow can be reclaimed by requestUI");
     assert_ne!(modes.screen_grant_generation(), grant);
 }
 

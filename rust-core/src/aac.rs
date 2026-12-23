@@ -171,7 +171,14 @@ impl AacEncoder {
         if let Some((rate, _)) = self.fake { return rate; }
         48000
     }
-    pub fn realtime(rate: u32) -> io::Result<Self> { Self::at_rate(rate) }
+    pub fn realtime(rate: u32) -> io::Result<Self> {
+        // Host-only state-machine tests drive the realtime AAC path without an Android media codec.
+        #[cfg(all(test, not(target_os = "android")))]
+        {
+            if matches!(rate, 44_100 | 48_000) { return Ok(Self::fake_for_test(rate)); }
+        }
+        Self::at_rate(rate)
+    }
     pub fn encode(&mut self, _pcm: &[i16]) -> io::Result<Vec<Vec<u8>>> {
         #[cfg(test)]
         if let Some((_, pending)) = self.fake.as_mut() {

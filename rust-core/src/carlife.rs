@@ -806,7 +806,6 @@ impl CarLifeHub {
                     match result {
                         Ok(socket) => {
                             if sockets.is_empty() {
-                                startup_refusals = 0;
                                 stop.source_connected.store(true, std::sync::atomic::Ordering::Release);
                             }
                             if automatic { stop.end_listener_refusal(); }
@@ -827,9 +826,12 @@ impl CarLifeHub {
                             }
                             let may_recover = automatic || startup_reopen_requested || stop.reused_initial_entry.load(Ordering::Acquire) ||
                                 if recover_startup { startup_recovery_pending } else { first_round_pending };
+                            // Count a refused startup round both when CMD itself is refused and
+                            // when CMD connects but the remaining channels never come up; the
+                            // receiver-gated recovery needs one startup reopen in either case.
                             if !stop.startup_reopen_spent() && !stop.reopen_pending() && !deferred_reopen.waiting() &&
                                 stop.can_reopen_source() && may_recover &&
-                                listener_refused {
+                                listener_refused && (sockets.is_empty() || sockets.len() == 1) {
                                 startup_refusals += 1;
                                 if startup_refusals == 8 {
                                     startup_refusals = 0;
