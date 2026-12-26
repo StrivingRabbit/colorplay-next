@@ -4,7 +4,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -221,9 +220,6 @@ private fun formatBitrate(kbps: Long): String = if (kbps >= 1000L) {
 } else {
     "$kbps kbps"
 }
-
-/** 芯片最小宽度，保证短文案芯片不至于太窄。 */
-private val ChipMinWidth = 110.dp
 
 
 

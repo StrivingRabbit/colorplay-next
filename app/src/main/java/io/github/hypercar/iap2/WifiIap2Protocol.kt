@@ -17,8 +17,9 @@ internal class WifiIap2Protocol(
     private val navigationEnabled: () -> Boolean = { false },
     private val navigationCue: () -> NavigationCue? = { null },
     private val deviceName: String = "HyperCar",
-    private val onMediaKey: (Int, () -> Boolean) -> Unit = { _, _ -> },
+    private val onMediaKey: (Int, Long, () -> Boolean) -> Unit = { _, _, _ -> },
     private val nowPlayingProvider: () -> Iap2NowPlaying = { Iap2NowPlaying() },
+    instrumentEvent: (io.github.hypercar.session.InstrumentEvent) -> Unit = {},
     private val nowPlayingArtworkProvider: () -> Iap2NowPlaying = nowPlayingProvider,
     private val onSeek: (Long, Iap2NowPlayingTrack, () -> Boolean) -> Unit = { _, _, _ -> },
     private val nowPlayingTrack: () -> Iap2NowPlayingTrack = { nowPlayingProvider().track() },
@@ -103,7 +104,10 @@ internal class WifiIap2Protocol(
             val generation = outputGeneration
             onSeek(position, track) { phase == "READY" && outputGeneration == generation &&
                 destinationTransportCurrent(generation) && current() }
-        }, artworkSnapshot = nowPlayingArtworkProvider)
+        }, artworkSnapshot = nowPlayingArtworkProvider,
+        displayCurrent = Iap2NowPlayingSource::displayCurrent,
+        onStart = { instrumentEvent(io.github.hypercar.session.InstrumentEvent.WifiStart) },
+        onWrittenUpdate = { instrumentEvent(io.github.hypercar.session.InstrumentEvent.WifiWritten) })
     @Volatile private var mediaControlPending = false
     private val artworkOutput = object : Iap2NowPlayingSession.QueuedOutput {
         override fun queueMetadata(metadata: ByteArray, progressOnly: Boolean, canStart: () -> Boolean,
@@ -164,7 +168,8 @@ internal class WifiIap2Protocol(
     private val hudReplayHistory = HudReplayHistory()
     private val receiverTripCache = if (profileId in setOf("bmw_id85", "bmw_id6", "bmw_id9"))
         RouteGuidanceSession.ReceiverTripCache() else null
-    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log = log)
+    private val includeJunctionGeometry = profileId == "audi_mib3"
+    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, includeJunctionGeometry, log = log)
     private val destination = Iap2DestinationSession(log) { destinationTransportCurrent(outputGeneration) }
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = callSample, observeCalls = { callStateSource?.setSubscribed(it) }, wifi = true, clock = callClock,
@@ -312,7 +317,7 @@ internal class WifiIap2Protocol(
             verifiedMfiKey = null
             authenticated = false
             subscriptions.reset()
-            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log = log)
+            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, includeJunctionGeometry, log = log)
             phase = "LINK"
             // Replacing an unconfirmed offer must not extend the initial handshake indefinitely.
             awaitingFreshSyn = trigger != Iap2LinkEngine.SYN_REPLACEMENT
@@ -323,6 +328,9 @@ internal class WifiIap2Protocol(
         }
         // Metadata only: never log CSM certificate/challenge/signature payloads.
         engine.onFrameReceived = { ctl, seq, ack, session, size -> trace("RX", ctl, seq, ack, session, size) }
+        engine.onId9SyncReply = { sessions ->
+            if (tracedFrames <= 128) log("LINK ID9 SYN|ACK reply_sessions=$sessions")
+        }
         engine.onWifiSynAckConfirmation = { detail ->
             if (tracedFrames <= 128) log("LINK $synAckConfirmationLabel final SYN|ACK $detail")
         }
@@ -334,7 +342,11 @@ internal class WifiIap2Protocol(
             }
             deviceUuidLink.connect()
             peerSynSeen = true
-            if (audiMib3) onPeerSynAccepted()
+            if (audiMib3) {
+                // Ignore a reflected startup DETECT until the first SYN/ACK is confirmed.
+                engine.deferInitialDetectEcho = true
+                onPeerSynAccepted()
+            }
             log("LINK sessions=${sync.sessions.joinToString { "${it.id}/${it.kind}/${it.version}" }} peerWindow=${sync.maxOutgoing} localWindow=32 maxLength=${sync.maxLength} retry=${sync.retransmissionTimeoutMillis} maxRetries=${sync.maxRetransmissions} ack=${sync.acknowledgementTimeoutMillis} maxCumAck=${sync.maxAcknowledgements}")
         }
     }
@@ -342,11 +354,15 @@ internal class WifiIap2Protocol(
     fun screenSetupAccepted() {
         if (!audiMib3 || screenSetupSeen) return
         screenSetupSeen = true
+        // Once screen SETUP is accepted, peer DETECT is no longer an early probe:
+        // echo it so MIB3 proceeds to its SYN. Keeping the defer forever leaves the
+        // Wi-Fi iAP2 link at phase=LINK and prevents 0x5000/0x5001 NowPlaying.
+        engine.deferInitialDetectEcho = peerSynSeen
         if (peerSynSeen) log("LINK startup DETECT skipped: peer SYN already accepted")
     }
 
     fun tryQueueStartupDetect(enqueue: () -> Boolean): Boolean {
-        if (!screenSetupSeen || startupDetectTaken || peerSynSeen || engine.hasPartialInput || failed) return false
+        if (!screenSetupSeen || startupDetectTaken || peerSynSeen || engine.hasEchoedDetect || engine.hasPartialInput || failed) return false
         startupDetectTaken = enqueue()
         return startupDetectTaken
     }
@@ -419,9 +435,9 @@ internal class WifiIap2Protocol(
         destinationTarget = null
     }
 
-    private fun forwardMediaKey(usage: Int, registrationCurrent: () -> Boolean) {
+    private fun forwardMediaKey(usage: Int, receivedNanos: Long, registrationCurrent: () -> Boolean) {
         val generation = outputGeneration
-        onMediaKey(usage) {
+        onMediaKey(usage, receivedNanos) {
             usage == ConsumerReport.VOICE_UP ||
                 (outputGeneration == generation && registrationCurrent() && destinationTransportCurrent(generation))
         }
@@ -694,15 +710,24 @@ internal class WifiIap2Protocol(
             return
         }
         lastReceivedMessage = id
+        if (id == 0x415a && !callControlEnabled) log("CALL-DIAL: id=0x415a result=control_disabled")
         if (callControlEnabled && Iap2CallCommand.handles(id)) {
             val generation = callCommandGeneration
             val command = if (generation != null) Iap2CallCommand.parse(id, frame.body) else null
+            if (id == 0x415a) {
+                val result = when {
+                    generation == null -> "not_ready"
+                    command == null -> "invalid_fields_or_destination"
+                    else -> "parsed"
+                }
+                log("CALL-DIAL: id=0x415a result=$result")
+            }
             if (command != null && generation != null) {
                 onCallCommand(command, firstIngressAtMillis) {
                     callCommandGeneration == generation && destinationTransportCurrent(generation)
                 }
             }
-            if (seen.add(id)) log("CALL-CONTROL: id=0x${id.toString(16)} dispatch=${command != null}")
+            if (id != 0x415a && seen.add(id)) log("CALL-CONTROL: id=0x${id.toString(16)} dispatch=${command != null}")
             return
         }
         if (id == Iap2MessageIds.START_NOW_PLAYING_UPDATES) receivedNowPlayingStarts++
@@ -924,6 +949,7 @@ internal class WifiIap2Protocol(
         navigation.declareReceiveSupport(peer)
         declareDestinationReceiveSupport(peer)
         subscriptions.identifyLibraryPeer(peer)
+        subscriptions.declareCallStateUpdateSupport(peer.declaredReceiveIds.takeIf { peer.validMessageLists })
         subscriptions.identify(peer.model, peer.manufacturer)
         cancelStaleOutput()
         updateDestinationTarget()

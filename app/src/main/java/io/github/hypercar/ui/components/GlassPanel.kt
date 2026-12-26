@@ -56,6 +56,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.hypercar.ui.theme.LocalAppPalette
@@ -191,6 +193,7 @@ fun CapsuleButton(
      * （20dp × 2 + 图标 + 两个汉字会超宽，系统把最后一个字吞掉，2026-10-25 诊断页截图）。
      */
     horizontalPadding: Dp = 20.dp,
+    textStyle: TextStyle = MaterialTheme.typography.labelLarge,
 ) {
     val shape = RoundedCornerShape(24.dp)
     val palette = LocalAppPalette.current
@@ -238,9 +241,10 @@ fun CapsuleButton(
         }
         Text(
             text = text,
-            style = MaterialTheme.typography.labelLarge,
+            style = textStyle,
             color = tint,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

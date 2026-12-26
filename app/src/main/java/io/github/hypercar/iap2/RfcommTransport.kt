@@ -31,6 +31,16 @@ internal class RfcommTransport<S : Closeable>(
     }
 
     internal val registration = registrations.incrementAndGet()
+    @Volatile private var admittedAttempt = 0L
+    internal fun confirmsId9U12(peer: String?, attempt: Long): Boolean {
+        val source = endpointSource
+        val owner = admittedAttempt.takeIf { it != 0L } ?: standbyDiscoveryAttempt.get()
+        return attempt > 0 && attempt == owner && source.confirmsId9U12(peer) &&
+            endpointSource === source && io.get().end == null
+    }
+    internal var discoveryAttempt = 0L
+    internal var allowStandbyDiscovery = false
+    private val standbyDiscoveryAttempt = java.util.concurrent.atomic.AtomicLong()
     // Optional ownership check for queued endpoints, including DETECT successors.
     @Volatile private var endpointOwner: (() -> Boolean)? = null
     fun bindEndpointOwner(current: () -> Boolean) { endpointOwner = current }
@@ -87,12 +97,13 @@ internal class RfcommTransport<S : Closeable>(
             if (stamp != null) record(stamp, step) else if (!claimed) pending.add(step)
         }
 
-        @Synchronized fun claim(stamp: RfcommStamp, target: String?) {
+        @Synchronized fun claim(stamp: RfcommStamp, target: String?, adopted: () -> Unit) {
             if (claimed || stamp.attempt == 0L) return
             claimed = true
             if (current() && arrival.isForCarSelection(stamp.carSelection) &&
                 io.github.hypercar.bluetooth.CarTargetPolicy.acceptsIncoming(target, peer)) {
                 owner = stamp
+                adopted()
                 // The journal timestamps these at adoption, not at the original wire time.
                 if (pending.isNotEmpty()) record(stamp, BluetoothStep.STANDBY_REPLAY)
                 pending.forEach { record(stamp, it) }
@@ -111,7 +122,7 @@ internal class RfcommTransport<S : Closeable>(
     }
 
     fun claimStandbySteps(stamp: RfcommStamp, target: String?) {
-        standbySteps?.claim(stamp, target)
+        standbySteps?.claim(stamp, target) { standbyDiscoveryAttempt.compareAndSet(0L, stamp.attempt) }
     }
 
     fun sessionSteps(
@@ -127,6 +138,7 @@ internal class RfcommTransport<S : Closeable>(
             return standby::observe
         }
         if (origin != null && origin.attempt != 0L && origin.attempt != admitted.attempt) return {}
+        admittedAttempt = admitted.attempt
         // The transport can still be the registered owner while close() is pending.
         return { step -> if (current() && io.get().end == null) record(admitted, step) }
     }
@@ -191,7 +203,19 @@ internal class RfcommTransport<S : Closeable>(
     fun sendMfiControl(engine: Iap2LinkEngine, bytes: ByteArray, nowMillis: Long, awaitAck: Boolean,
                        result: Boolean, drain: () -> IOException?): Boolean {
         val accepted = try {
-            commitMfi { engine.sendMfiControl(bytes, nowMillis, awaitAck, result) }
+            // A queued AA05 may still be waiting for a transmit window. Capture its
+            // logical link so a delayed write cannot authorize a DETECT successor.
+            val attempt = discoveryAttempt
+            val source = endpointSource
+            commitMfi {
+                engine.sendMfiControl(bytes, nowMillis, awaitAck, result,
+                    when {
+                        !result -> null
+                        attempt > 0 -> ({ source.markDiscoverySuccessWritten(attempt) })
+                        allowStandbyDiscovery -> ({ source.markStandbySuccessWritten(standbyDiscoveryAttempt) })
+                        else -> null
+                    })
+            }
         } catch (cancelled: InterruptedIOException) {
             if (result) engine.mfiLog?.invoke("MFi RFCOMM cancelled id=0xaa05 before_enqueue")
             throw cancelled

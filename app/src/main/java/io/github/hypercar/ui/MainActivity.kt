@@ -298,6 +298,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
     }
     val tabs = AppTab.entries
     val current = tabs[tabIndex.coerceIn(tabs.indices)]
+    val tabStateHolder = rememberSaveableStateHolder()
 
     // 权限快照：permVersion 变更即重算（申请结果回来后、或从系统设置返回时）
     var permVersion by remember { mutableIntStateOf(0) }
@@ -446,6 +447,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                 animationSpec = tween(300),
                 label = "tab-crossfade",
             ) { tab ->
+                tabStateHolder.SaveableStateProvider(tab.name) {
                 when (tab) {
                     AppTab.Home -> if (showingBrowser) {
                         io.github.hypercar.webcast.BrowserHome(browser)
@@ -498,6 +500,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                     )
 
                     AppTab.About -> AboutScreen()
+                }
                 }
             }
         }

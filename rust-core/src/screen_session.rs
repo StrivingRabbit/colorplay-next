@@ -47,6 +47,7 @@ pub struct ScreenSession {
     pub factory: Arc<dyn SocketProvider>,
     pub params: AirplayParams,
     pub software_receiver: bool,
+    pub(crate) startup_claim: Option<&'static str>,
     pub shared: Option<[u8;32]>,
     pub uuid: String,
     pub keep_stats: bool,
@@ -132,12 +133,18 @@ impl ScreenSession {
         let (_,write)=socket.into_split();
         let (w,h)=*self.params.encoder_size.lock();
         let mut sender=ScreenSender::new(write,cipher,w,h,self.keep_stats);
+        if self.params.ccnc_session(self.software_receiver, self.shared.is_some()) {
+            sender.delay_ccnc_first_keep_alive();
+            sender.enable_ccnc_retained_lifecycle();
+        }
         // #367: CarPlayBox firmware (CarLifeProxy 0x5bd6c) only posts
         // EVENT_ARIPLAY_SWITCH_DISPLAY (enabling touch & forceKeyFrame) when the
         // first Annex-B NAL of OP_FRAME is IDR (type 5). Keep standard avcC + bare IDR.
         sender.set_receiver_size(self.display);
         sender.set_hevc_allowed(self.hevc_allowed);
         sender.attach_diagnostics(self.params.pipeline.clone(),conn_id as u64);
+        sender.carwith_startup = self.control.carwith_startup().map(|trace| (trace, conn_id as u64));
+        sender.live_start = self.startup_claim.is_some();
         if self.params.carwith_stretch { sender.set_display_target(self.display.0,self.display.1); }
         sender.set_ownership(self.owned.clone());
         sender.first_frame_written = self.first_frame_written.clone();

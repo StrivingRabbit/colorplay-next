@@ -181,11 +181,18 @@
     <string name="phone_export">"导出"</string>
     <string name="phone_clear_log">"清空"</string>
     <string name="phone_feedback">"反馈"</string>
-    <string name="phone_feedback_opened">"已复制完整日志并打开 GitHub（需已登录）：在正文末尾粘贴、点 Submit 即可（可再把导出的 .txt 拖进去）"</string>
-    <string name="phone_feedback_no_browser">"完整日志已复制，但没有可打开链接的应用——请到 github.com/%1$s/issues 新建后粘贴"</string>
+    <string name="phone_feedback_opened">"请优先上传「下载/HyperCar」中的最新 TXT 日志，无法上传时请粘贴日志摘要。"</string>
+    <string name="phone_feedback_no_browser">"请前往 github.com/%1$s/issues 反馈，优先上传最新 TXT 日志或粘贴日志摘要。"</string>
     <string name="phone_exported_to">"已导出 "</string>
     <string name="phone_no_logs_yet">"暂无日志"</string>
     <string name="phone_empty_log_hint">"连接一次车机后，这里会显示完整链路轨迹"</string>
+    <string name="phone_log_search_placeholder">"搜索关键词（如 AUDIO、IAP2、ERROR）"</string>
+    <string name="phone_log_filter_all">"全部"</string>
+    <string name="phone_log_filter_error">"错误"</string>
+    <string name="phone_log_filter_warn">"警告"</string>
+    <string name="phone_log_no_matches">"没有匹配的日志"</string>
+    <string name="phone_log_line_copied">"已复制该条日志"</string>
+    <string name="phone_log_scroll_top">"回到最新日志"</string>
     <string name="phone_current_projection_target">"当前投屏目标"</string>
     <string name="phone_disconnect_to_change_target">"结束当前会话后可切换投屏目标。"</string>
     <string name="phone_use">"使用 %1$s"</string>
@@ -268,7 +275,7 @@
     <string name="phone_choose_a_setting">"选择要调整的功能"</string>
     <string name="phone_car_settings_summary">"车机型号、目标设备与上车自动连接"</string>
     <string name="phone_display_settings_summary">"画面来源、音频格式与显示参数"</string>
-    <string name="phone_selected_apps_count">"仅对自绘车机 UI 生效 · 已选 %1$s 个"</string>
+    <string name="phone_selected_apps_count">"已选 %1$s 个 · 在车机「更多应用」中打开"</string>
     <string name="phone_appearance_settings_summary">"跟随系统、液态玻璃浅色与深色"</string>
     <string name="phone_permission_settings_summary">"系统权限、后台运行与 Shizuku 授权"</string>
     <string name="phone_advanced_settings_summary">"启动时检查更新、手动蓝牙地址与配对重置"</string>
@@ -394,6 +401,15 @@
     <string name="phone_open_baidu_carlife">"打开百度 CarLife+ 独立版"</string>
     <string name="phone_carlife_wireless_instructions">"在手机车联中打开 CarLife+ 的无线连接并开始连接，保持页面等待，HyperCar 会自动接入。"</string>
     <string name="phone_carwith_scaling_hint">"%1$s 画面按车机屏幕自动换算并按需拉伸，源画面最高 2560×2560，无需手动设置。"</string>
+    <string name="phone_short_video_keys">短视频切换键</string>
+    <string name="phone_short_video_keys_hint">仅在投屏前台为支持的短视频应用时，用上一首、下一首切换视频。需启动并授权 Shizuku，请在停车时使用。</string>
+    <string name="phone_projection_force_fill">强制铺满全屏</string>
+    <string name="phone_projection_force_fill_hint">画面已自动全屏时无需开启。仅在画面留边时尝试，可能拉伸画面、增加耗电。Car+、CarWith 和 CarLife+ 共用，下次连接生效。</string>
+    <string name="phone_projection_fill_insufficient">按上次车机参数检测，手机硬件编解码能力可能不足。强制铺满可能导致音画卡顿、音画不同步，建议保持关闭。</string>
+    <string name="phone_projection_fill_limited">手机可能无法按车机分辨率稳定转码。强制铺满可能导致音画卡顿、音画不同步，建议保持关闭。</string>
+    <string name="phone_projection_fill_unknown">暂时无法确认手机能否按车机分辨率稳定转码。强制铺满可能导致音画卡顿、音画不同步，是否继续？</string>
+    <string name="phone_projection_fill_warning">如果画面已自动全屏，无需开启。需要转码时会增加手机负担，可能导致音画卡顿、音画不同步。是否继续？</string>
+    <string name="phone_projection_fill_confirm">继续开启</string>
     <string name="phone_hypercar_authorization_needed">"自绘 UI 需先在「权限与后台」完成 Shizuku 授权。"</string>
     <string name="phone_hypercar_display_hint">"自绘 UI 使用下方显示设置。"</string>
     <string name="phone_carwith_unavailable">"启用系统 CarWith 或 Car+ 后可使用此画面来源。"</string>
@@ -431,6 +447,9 @@
     <string name="phone_calls_require_shizuku">"请先启动 Shizuku 并授权 HyperCar，才能使用车机通话。"</string>
     <string name="phone_hypercar_calls_hint">"使用车机扬声器和麦克风，需设备支持并授权 Shizuku。自绘界面可在 Android 17 及以上试用微信通话。下次连接生效。"</string>
     <string name="phone_carlife_calls_experimental">"CarLife+ 车机通话（实验）"</string>
+    <string name="phone_carplus_calls">"Car+ 车机通话"</string>
+    <string name="phone_xiaomi_calls">小米 CarWith 车机通话</string>
+    <string name="phone_carplus_calls_hint">"仅控制当前车机档案的蜂窝通话桥接，不影响语音助手和地图。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_carlife_calls_hint">"使用车机扬声器和麦克风进行蜂窝通话。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_open_vehicle_connectivity">"打开手机车联"</string>
     <string name="phone_open_jovi_wireless">"打开 Jovi 无线连接页"</string>
@@ -473,9 +492,9 @@
     <string name="phone_display_details">"%1$s × %2$s · %3$s fps（%4$s）"</string>
     <string name="phone_brand_yadea">雅迪</string>
     <string name="phone_feedback_title">"[反馈] %1$s · %2$s · %3$s"</string>
-    <string name="phone_feedback_body">"**环境**\n- HyperCar：%1$s\n- 设备：%2$s\n- 车机：%3$s（档案 %4$s）\n\n**现象**：&lt;!-- 一句话：连不上 / 图标不出现 / 黑屏 / 触摸 / 声音 --&gt;\n\n**日志**：完整日志已在剪贴板（点正文末尾粘贴），也可把「导出」生成的 .txt 拖进来。\n\n&gt; 日志可能含车机名/SSID/蓝牙 MAC，介意可自行打码。"</string>
+    <string name="phone_feedback_body">"**环境**\n- HyperCar：%1$s\n- 设备：%2$s\n- 车机：%3$s（档案 %4$s）\n\n**现象**：&lt;!-- 一句话：连不上 / 图标不出现 / 黑屏 / 触摸 / 声音 --&gt;\n\n**日志**：请优先上传「下载/HyperCar」中最新的 .txt 日志，方便定位问题。无法上传时，请粘贴剪贴板中的日志摘要。\n\n&gt; 日志可能含车机名/SSID/蓝牙 MAC，介意可自行打码。"</string>
     <string name="phone_feedback_compact_device">"%1$s｜Android %2$s（SDK %3$d）"</string>
-    <string name="phone_feedback_compact_body">"**环境**\n- HyperCar：%1$s\n- 设备：%2$s\n- 车机：%3$s（档案 %4$s）\n\n**日志**：完整日志已在剪贴板，粘贴在正文末尾（也可拖入导出的 .txt）。"</string>
+    <string name="phone_feedback_compact_body">"**环境**\n- HyperCar：%1$s\n- 设备：%2$s\n- 车机：%3$s（档案 %4$s）\n\n**现象**：\n\n**日志**：请优先上传「下载/HyperCar」中最新的 .txt 日志，方便定位问题。无法上传时，请粘贴剪贴板中的日志摘要。\n\n&gt; 提交前请检查并遮盖隐私信息。"</string>
     <string name="phone_feedback_product">"、product=%1$s"</string>
     <string name="phone_feedback_build">"（编译 %1$s）"</string>
     <string name="phone_feedback_device_summary">"%1$s（device=%2$s%3$s）｜Android %4$s（SDK %5$d）｜系统版本 %6$s%7$s"</string>
@@ -488,9 +507,7 @@
     <string name="phone_no_developer_options">暂无开发者选项</string>
     <string name="phone_car_ringtone">车机来电铃声</string>
     <string name="phone_car_ringtone_hint">支持的车机会在手机静音或振动时照常播放固定来电铃声。自绘界面开启通知访问后也支持微信来电。下次连接生效。</string>
-    <string name="phone_voice_assistant">语音助手（自绘界面）</string>
-    <string name="phone_voice_assistant_summary">车机麦收音、云端语音识别与大模型</string>
-    <string name="phone_voice_mode_title">助手模式</string>
+    <string name="phone_voice_mode_title">语音助手</string>
     <string name="phone_voice_mode_hint">仅对自绘界面生效。手机麦克风与唤醒小德使用手机麦克风，云端大模型优先使用车机麦克风（不支持时自动回退手机麦），并经车机低延迟语音通道播报。下次连接生效。</string>
     <string name="phone_voice_mic_missing_hint">尚未授予麦克风权限。使用手机麦识别或车机麦回退时必须开启，建议现在授权。</string>
     <string name="phone_voice_grant_microphone">授予麦克风权限</string>
@@ -523,4 +540,15 @@
     <string name="phone_enter_mac_manually">"手动输入 MAC…"</string>
     <string name="phone_manual_target_hint">"简化实现：手动输入蓝牙 MAC 与名称（与系统蓝牙设置一致）"</string>
     <string name="phone_manual_target_name">"车机名称（如 BMW X6 ID8.5）"</string>
+    <string name="phone_amap_auto_gps">向高德车机版发送车机 GPS 和轮速</string>
+    <string name="phone_amap_auto_gps_hint">仅在自绘界面发送车机能提供的数据。需高德开启后端融合，9.5 版配置见使用文档。不会修改高德权限或系统定位。</string>
+    <string name="phone_car_map_pending">默认导航将在下次连接时生效，当前导航保持不变。</string>
+    <string name="phone_car_ui">车机界面</string>
+    <string name="phone_car_ui_summary">默认应用、音乐卡、自定义投屏应用和语音助手</string>
+    <string name="phone_default_apps">默认应用</string>
+    <string name="phone_instrument_music">仪表音乐</string>
+    <string name="phone_instrument_music_hint">需车机订阅歌曲信息。歌词模式显示当前歌词和歌名，混合模式显示歌名和当前歌词。中控可能同步变化，无歌词时恢复歌名和歌手。断开后可修改。</string>
+    <string name="phone_instrument_standard">标准</string>
+    <string name="phone_instrument_lyrics">歌词</string>
+    <string name="phone_instrument_mixed">混合</string>
 </resources>

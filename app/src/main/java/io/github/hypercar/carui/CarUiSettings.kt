@@ -4,22 +4,41 @@ import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 enum class CarThemeMode { AUTO, LIGHT, DARK }
+
+/** 音乐卡内容：信息卡（媒体会话）还是投屏某个 App 的原生界面。 */
+enum class MusicCardMode {
+    INFO, PROJECTION;
+
+    companion object {
+        fun fromPreference(value: String?) = entries.firstOrNull { it.name == value } ?: INFO
+    }
+}
 
 /**
  * 车机 UI 自己的偏好（与手机 App 的 SettingsStore 分开，避免车机设置污染手机侧）。
  */
 object CarUiSettings {
     private const val PREFS = "car_ui_settings"
+    private const val VIDEO_AUDIO = "restricted_video_audio_v1"
 
     private var prefs: android.content.SharedPreferences? = null
 
     var defaultMap: MapProvider by mutableStateOf(MapProvider.AMAP)
         private set
+    // Phone settings can change while the car is actively guiding.
+    var savedMap: MapProvider by mutableStateOf(MapProvider.AMAP)
+        private set
     var defaultMusicPackage: String by mutableStateOf("")
         private set
+    var autoVehicleGps by mutableStateOf(false)
+        private set
     var autoPlayOnConnect: Boolean by mutableStateOf(false)
+        private set
+    internal var videoAudio by mutableStateOf(VideoAudioPreference.UNCONFIRMED)
         private set
     var projectionPackages: Set<String> by mutableStateOf(emptySet())
         private set
@@ -27,18 +46,29 @@ object CarUiSettings {
         private set
     var themeMode: CarThemeMode by mutableStateOf(CarThemeMode.AUTO)
         private set
+    private val _themeModeFlow = MutableStateFlow(CarThemeMode.AUTO)
+    internal val themeModeFlow = _themeModeFlow.asStateFlow()
     internal var drivingMode: CarDrivingMode by mutableStateOf(CarDrivingMode.AUTO)
         private set
     var wallpaper: CarWallpaper by mutableStateOf(CarWallpaper.GUANGYING)
         private set
+    var musicCardMode: MusicCardMode by mutableStateOf(MusicCardMode.INFO)
+        private set
+    /** 投屏模式下指定的包名；空 = 跟随当前/默认音乐 App。 */
+    var musicCardProjectionPackage: String by mutableStateOf("")
+        private set
+
     fun init(context: Context) {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs = p
         homeMusicRatio = p.getFloat("home_music_ratio", Float.NaN).takeIf { it.isFinite() }
         defaultMap = MapApps.fromId(p.getString("default_map", MapProvider.AMAP.id))
+        savedMap = defaultMap
         defaultMusicPackage = p.getString("default_music", "").orEmpty()
+        autoVehicleGps = p.getBoolean("amap_auto_vehicle_gps", false)
         autoPlayOnConnect = p.getBoolean("auto_play", false)
+        videoAudio = VideoAudioPreference.saved(if (p.contains(VIDEO_AUDIO)) p.getBoolean(VIDEO_AUDIO, false) else null)
         projectionPackages = ProjectionApps.eligiblePackages(
             p.getStringSet("projection_packages", emptySet()).orEmpty(), context.packageName,
         ).toSet()
@@ -46,8 +76,11 @@ object CarUiSettings {
         themeMode = runCatching {
             CarThemeMode.valueOf(p.getString("theme_mode", CarThemeMode.AUTO.name)!!)
         }.getOrDefault(CarThemeMode.AUTO)
+        _themeModeFlow.value = themeMode
         drivingMode = CarDrivingMode.fromPreference(p.getString("driving_mode", null))
         wallpaper = CarWallpapers.fromId(p.getString("wallpaper", CarWallpaper.GUANGYING.id))
+        musicCardMode = MusicCardMode.fromPreference(p.getString("music_card_mode", null))
+        musicCardProjectionPackage = p.getString("music_card_projection_package", "").orEmpty()
     }
 
     internal var homeMusicRatio by mutableStateOf<Float?>(null)
@@ -70,21 +103,46 @@ object CarUiSettings {
         prefs?.edit()?.putFloat("map_buttons_x", position.x)?.putFloat("map_buttons_y", position.y)?.apply()
     }
 
-    fun updateDefaultMap(provider: MapProvider) {
+    @Synchronized fun updateDefaultMap(provider: MapProvider, fromPhone: Boolean = false) {
+        savedMap = provider
+        prefs?.edit()?.putString("default_map", provider.id)?.apply()
+        if (!fromPhone || !CarUiCaster.running && MapPreview.currentDisplayId <= 0) applySavedMap()
+    }
+
+    @Synchronized internal fun applySavedMap() {
+        val provider = savedMap
+        if (provider == defaultMap) return
+        val samePhoneTask = provider == MapProvider.AMAP && defaultMap == MapProvider.AMAP_AUTO &&
+            MapPreview.projectedProvider.value == MapProvider.AMAP && MapPreview.currentDisplayId > 0
         defaultMap = provider
+        if (samePhoneTask) return
+        MapApps.resetLaunchSession()
         io.github.hypercar.navigation.AmapNavigation.clear()
         io.github.hypercar.navigation.GoogleNavigation.clear()
-        prefs?.edit()?.putString("default_map", provider.id)?.apply()
     }
 
     fun updateDefaultMusicPackage(packageName: String) {
         defaultMusicPackage = packageName
+        MusicBridge.setDefaultPackage(packageName)
         prefs?.edit()?.putString("default_music", packageName)?.apply()
+    }
+
+    fun updateAutoVehicleGps(value: Boolean) {
+        autoVehicleGps = value
+        prefs?.edit()?.putBoolean("amap_auto_vehicle_gps", value)?.apply()
     }
 
     fun updateAutoPlayOnConnect(value: Boolean) {
         autoPlayOnConnect = value
         prefs?.edit()?.putBoolean("auto_play", value)?.apply()
+    }
+
+    internal fun updateVideoAudio(enabled: Boolean, agreed: Boolean = false) {
+        val next = videoAudio.change(enabled, agreed)
+        if (next == videoAudio) return
+        // The key is created only after consent. A stored false keeps consent when switched off.
+        prefs?.edit()?.putBoolean(VIDEO_AUDIO, next.enabled)?.apply()
+        videoAudio = next
     }
 
     fun updateProjectionPackage(packageName: String, enabled: Boolean) {
@@ -106,6 +164,7 @@ object CarUiSettings {
 
     fun updateThemeMode(mode: CarThemeMode) {
         themeMode = mode
+        _themeModeFlow.value = mode
         prefs?.edit()?.putString("theme_mode", mode.name)?.apply()
     }
 
@@ -114,4 +173,15 @@ object CarUiSettings {
         drivingMode = mode
         prefs?.edit()?.putString("driving_mode", mode.name)?.apply()
     }
+
+    fun updateMusicCardMode(mode: MusicCardMode) {
+        musicCardMode = mode
+        prefs?.edit()?.putString("music_card_mode", mode.name)?.apply()
+    }
+
+    fun updateMusicCardProjectionPackage(packageName: String) {
+        musicCardProjectionPackage = packageName
+        prefs?.edit()?.putString("music_card_projection_package", packageName)?.apply()
+    }
+
 }

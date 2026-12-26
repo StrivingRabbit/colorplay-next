@@ -1,5 +1,6 @@
 package io.github.hypercar.spike
 
+import io.github.hypercar.session.AsyncLogcat
 import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -70,7 +71,7 @@ internal class SplitPlaybackAudio {
             cleanup.close()
             if (session === current) session = null
             status = "split capture failed: ${error.cause?.message ?: error.message}; policy and both lanes released"
-            android.util.Log.w("HyperCar", "CARUI-AUDIO: $status")
+            AsyncLogcat.w("HyperCar", "CARUI-AUDIO: $status")
             null
         }
     }
@@ -142,6 +143,7 @@ internal class SplitPlaybackAudio {
     }
 
     private fun read(current: Session, lane: Int, record: AudioRecord, output: ParcelFileDescriptor, timed: Boolean) {
+        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
         try {
             ParcelFileDescriptor.AutoCloseOutputStream(output).use { stream ->
                 var activeRecord = record
@@ -170,7 +172,7 @@ internal class SplitPlaybackAudio {
                     if (lane == 0 && now - lastLog >= 5000) {
                         val detail = "split UID=${current.uid} MEDIA bytes=${current.bytes.get(0)} nonzero=${current.nonzero.get(0)} NAV bytes=${current.bytes.get(1)} nonzero=${current.nonzero.get(1)}; cumulative, no content"
                         synchronized(this) { if (session === current) status = detail }
-                        android.util.Log.i("HyperCar", "CARUI-AUDIO: $detail")
+                        AsyncLogcat.i("HyperCar", "CARUI-AUDIO: $detail")
                         lastLog = now
                     }
                 }
@@ -186,7 +188,7 @@ internal class SplitPlaybackAudio {
         if (session === current) {
             session = null
             status = "split stopped: $reason; both lanes and policy released"
-            android.util.Log.i("HyperCar", "CARUI-AUDIO: $status")
+            AsyncLogcat.i("HyperCar", "CARUI-AUDIO: $status")
         }
     }
 

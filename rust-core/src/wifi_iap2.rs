@@ -290,6 +290,8 @@ impl Handoff {
     }
 
     fn register_packet(&mut self, event: bool, data: &[u8], standalone: bool, reply_generation: Option<u64>) -> u64 {
+        // The ingress fence only guards an existing SYN. A late echo during the
+        // first SYN/ACK must not retire it, even after MIB3 screen SETUP.
         let defer_initial_detect = self.startup_detect.is_some() && !self.link_previously_established;
         self.next_ingress += 1;
         // Separate whole records share link identity, never the unfinished bytes
@@ -813,7 +815,7 @@ async fn run_control_ingress(
             // updateViewArea is applied once by the RTSP reader on either socket.
             if matches!(kind, "showUI" | "stopUI" | "setLimitedUI" | "accessoryGiveFocus" | "accessoryAcquireFocus" |
                 "forceKeyFrame" | "requestUI" | "changeUIContext" | "setNightMode" | "uiAppearanceUpdate" | "mapAppearanceUpdate" |
-                "updateVehicleInformation") {
+                "updateVehicleInformation") || crate::rtsp::control_audio_change(&command) {
                 if message.received_at >= ui_since { ui(message); }
                 continue;
             }
@@ -1745,6 +1747,32 @@ pub(crate) mod tests {
         assert!(ui.recv().await.is_none());
     }
     #[tokio::test]
+    async fn control_ingress_routes_only_live_standalone_audio_transfers_for_feedback() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let change = |ids: &[i64], navigation: bool| {
+            let resources = ids.iter().map(|&id| Value::dict(vec![
+                ("resourceID", Value::int(id)), ("transferType", Value::int(2)),
+            ])).collect();
+            let apps = if navigation { vec![Value::dict(vec![("appStateID", Value::int(3)), ("state", Value::Bool(true))])] }
+                else { Vec::new() };
+            incoming(bplist::encode(&Value::dict(vec![("type", Value::str("changeModes")),
+                ("params", Value::dict(vec![("resources", Value::array(resources)), ("appStates", Value::array(apps))]))])))
+        };
+        let since = std::time::Instant::now();
+        let mut old = change(&[2], false);
+        old.received_at = since - Duration::from_millis(1);
+        for message in [old, change(&[1], false), change(&[1, 2], false), change(&[2], true), change(&[2], false)] {
+            tx.send(message).unwrap();
+        }
+        drop(tx);
+        let mut count = 0;
+        let result = run_control_ingress(rx, 9, Arc::new(Notify::new()), since, || true,
+            |_| panic!("unexpected iAP"), |_| count += 1).await;
+        assert_eq!(result, "closed");
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
     async fn control_ingress_filters_invalid_and_delivers_only_iap_data() {
         let (tx,rx)=mpsc::unbounded_channel();
         for data in [vec![0],iap(vec![]),iap(vec![0;65536]),bplist::encode(&Value::dict(vec![("type",Value::str("requestSiri"))])),
@@ -1878,6 +1906,25 @@ pub(crate) mod tests {
         let id = guard.id;
         drop(guard);
         assert!(!send(id, 1, vec![7], 0, 0));
+    }
+
+    #[test]
+    fn audi_setup_does_not_turn_reflected_detect_into_pending_syn_reset() {
+        let mut state = Handoff::new_session(933);
+        state.startup_detect = Some(StartupDetect::default());
+        state.link_ingress.peer_syn = Some(PeerSyn { sequence: 1, offer: Vec::new() });
+        let ticket = state.register_packet(true, &DETECT, false, None);
+        let fence = state.ingress.get(&ticket).unwrap();
+        assert!(fence.established_only && !fence.reset);
+        state.startup_detect.as_mut().unwrap().screen_setup_seen = true;
+        state.link_ingress.peer_syn = Some(PeerSyn { sequence: 2, offer: Vec::new() });
+        let ticket = state.register_packet(true, &DETECT, false, None);
+        let fence = state.ingress.get(&ticket).unwrap();
+        assert!(fence.established_only && !fence.reset);
+        assert_eq!(state.link_ingress.peer_syn.as_ref().unwrap().sequence, 2);
+        state.link_previously_established = true;
+        let ticket = state.register_packet(true, &DETECT, false, None);
+        assert!(state.ingress[&ticket].reset);
     }
 
     #[test]

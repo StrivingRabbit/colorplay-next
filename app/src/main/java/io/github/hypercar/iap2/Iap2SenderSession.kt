@@ -148,8 +148,9 @@ class Iap2SenderSession internal constructor(
     private val navigationEnabled: () -> Boolean = { false },
     private val navigationCue: () -> io.github.hypercar.navigation.NavigationCue? = { null },
     private val onMediaKey: (Int) -> Unit = {},
-    private val onGuardedMediaKey: ((Int, () -> Boolean) -> Unit)? = null,
+    private val onGuardedMediaKey: ((Int, Long, () -> Boolean) -> Unit)? = null,
     private val nowPlayingProvider: () -> Iap2NowPlaying = { Iap2NowPlaying() },
+    instrumentEvent: (io.github.hypercar.session.InstrumentEvent) -> Unit = {},
     private val nowPlayingArtworkProvider: () -> Iap2NowPlaying = nowPlayingProvider,
     private val onSeek: (Long, Iap2NowPlayingTrack, () -> Boolean) -> Unit = { _, _, _ -> },
     private val pairedReceiver: Boolean = false,
@@ -209,16 +210,19 @@ class Iap2SenderSession internal constructor(
     private var pendingHudStopDeadline = 0L
     private var pendingStatusStopOffset: Long? = null
     private var pendingStatusStopDeadline = 0L
-    private val media = Iap2MediaSession(log, { usage, current ->
+    private val media = Iap2MediaSession(log, { usage, receivedNanos, current ->
         val generation = linkGeneration
         val valid = { usage == ConsumerReport.VOICE_UP ||
             (channel.isAlive && channel.linkGeneration == generation && current()) }
-        onGuardedMediaKey?.invoke(usage, valid) ?: if (valid()) onMediaKey(usage) else Unit
+        onGuardedMediaKey?.invoke(usage, receivedNanos, valid) ?: if (valid()) onMediaKey(usage) else Unit
     })
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log, requestSeek = { position, track, current ->
         val generation = linkGeneration
         onSeek(position, track) { channel.isAlive && channel.linkGeneration == generation && current() }
-    }, artworkSnapshot = nowPlayingArtworkProvider)
+    }, artworkSnapshot = nowPlayingArtworkProvider,
+        displayCurrent = Iap2NowPlayingSource::displayCurrent,
+        onStart = { instrumentEvent(io.github.hypercar.session.InstrumentEvent.BtStart) },
+        onWrittenUpdate = { instrumentEvent(io.github.hypercar.session.InstrumentEvent.BtWritten) })
     // null keeps RFCOMM's legacy Start behavior until the peer explicitly advertises 0x5001.
     private var nowPlayingAdvertised: Boolean? = null
     private fun newNavigationSession() = RouteGuidanceSession(log = log,
@@ -316,6 +320,8 @@ class Iap2SenderSession internal constructor(
     private var verifiedAppsV1Required = false
     @Volatile private var linkGeneration = 0L
     @Volatile private var endpointGeneration = channel.endpointGeneration(linkGeneration)
+    private var id9IdentificationStart = Long.MAX_VALUE
+    private var latestId9Frame: Iap2Csm.Frame? = null
     private var bringUpTimeoutMillis = 60_000L
 
     private class LinkRestart : IOException()
@@ -455,7 +461,7 @@ class Iap2SenderSession internal constructor(
         rememberAppsAuthenticationPolicy(initialIdentity)
         authenticatedAppsV1Early = authFirst && !visteon
         if (authenticatedAppsV1Early) log("MGU-AUTH: v1 identification ordinaryApps=${isBmwAppsOnly(initialIdentity)} wirelessCarPlay=${isCarPlayProfileB(initialIdentity)}")
-        applyIdentification(initialIdentity)
+        applyIdentification(initialIdentity, identFrame)
         observeNowPlayingSupport(initialIdentity)
         observeGreetingSupport(initialIdentity)
         logIdentification(initialIdentity, identFrame)
@@ -1089,7 +1095,7 @@ class Iap2SenderSession internal constructor(
         if (acknowledgeBeforeApply) observeNowPlayingSupport(ident)
         if (acknowledgeBeforeApply) send(Iap2MessageIds.IDENTIFICATION_ACCEPTED)
         rememberAppsAuthenticationPolicy(ident)
-        applyIdentification(ident)
+        applyIdentification(ident, frame)
         if (confirmsCredentialIdentification) observeGreetingSupport(ident)
         if (greetingsSent && previous?.requestsTransportIdentifier != true && bmwTransportIdentifierRequested()) {
             sendBmwTransportIdentifier()
@@ -1223,13 +1229,22 @@ class Iap2SenderSession internal constructor(
         } else send(request)
     }
 
-    private fun applyIdentification(ident: Iap2Messages.Identification) {
+    private fun applyIdentification(ident: Iap2Messages.Identification, frame: Iap2Csm.Frame) {
         peerIdentification = ident
+        if (profile.id == HeadUnitProfiles.BMW_ID9.id) {
+            val current = latestId9Frame === frame
+            if (current) {
+                endpointGeneration.identifyId9(receiverAddress, ident)
+                latestId9Frame = null
+            }
+            log("ID9: BT 0x1D01 link=$linkGeneration U12_26_11=${current && ident.id9U12} current=$current")
+        }
         if (profile.id == io.github.hypercar.headunit.HeadUnitProfiles.TOYOTA_WILDLANDER_ID &&
             receiverAddress != null && ToyotaLibraryIdentity.confirms(ident, receiverBluetoothName)) {
             endpointGeneration.confirmWildlander(receiverAddress)
         }
         navigation.declareReceiveSupport(ident)
+        subscriptions.declareCallStateUpdateSupport(ident.declaredReceiveIds.takeIf { ident.validMessageLists })
         subscriptions.identify(ident.model, ident.manufacturer)
         media.identify(ident.hidComponents)
         onIdentification(ident)
@@ -1881,7 +1896,11 @@ class Iap2SenderSession internal constructor(
                 Iap2MessageIds.MFI_REQUEST_CHALLENGE ->
                     replies?.sendRequest(part, awaitAck, challenge = true) ?: channel.sendMfiControl(part, awaitAck)
                 Iap2MessageIds.START_IDENTIFICATION ->
-                    replies?.sendRequest(part, awaitAck, challenge = false) ?: channel.sendControl(part, awaitAck)
+                    if (profile.id == HeadUnitProfiles.BMW_ID9.id && end == frame.size) {
+                        val pending = channel.sendRequestAtBoundary(part, awaitAck, false)
+                        if (pending != null) id9IdentificationStart = parser.receivedBytes + pending
+                        pending != null
+                    } else replies?.sendRequest(part, awaitAck, challenge = false) ?: channel.sendControl(part, awaitAck)
                 Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED -> channel.sendMfiResult(part, awaitAck)
                 0x5201, 0x5202, 0x5204 -> channel.sendHudControl(part, awaitAck, messageId)
                 else -> channel.sendControl(part, awaitAck)
@@ -2083,6 +2102,7 @@ class Iap2SenderSession internal constructor(
                     observeNowPlayingSupport(ident)
                     observeGreetingSupport(ident)
                     navigation.declareReceiveSupport(ident)
+                    subscriptions.declareCallStateUpdateSupport(ident.declaredReceiveIds.takeIf { ident.validMessageLists })
                     subscriptions.identify(ident.model, ident.manufacturer)
                     media.identify(ident.hidComponents)
                 }
@@ -2108,6 +2128,13 @@ class Iap2SenderSession internal constructor(
             }
             if (bytes.isEmpty()) throw LinkRestart()
             parser.offerWithOffsets(bytes) { frame, offset ->
+                // MFi can defer a valid update and discard a later malformed one.
+                // Revoke in wire order, before either frame reaches those queues.
+                if (frame.messageId == Iap2MessageIds.IDENTIFICATION_INFORMATION &&
+                    profile.id == HeadUnitProfiles.BMW_ID9.id) {
+                    endpointGeneration.invalidateId9Model()
+                    latestId9Frame = frame.takeIf { offset >= id9IdentificationStart }
+                }
                 if (visteonReplies?.arrivedEarly(frame.messageId, offset) == true) {
                     log("VISTEON-AUTH: ignored 0x${frame.messageId.toString(16)} started before request")
                     return@offerWithOffsets
@@ -2123,6 +2150,8 @@ class Iap2SenderSession internal constructor(
     }
 
     private fun resetBusinessLink() {
+        latestId9Frame = null
+        id9IdentificationStart = Long.MAX_VALUE
         parser = Iap2Csm.Parser()
         visteonReplies = null
         pendingHudStopOffset = null

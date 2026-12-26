@@ -37,6 +37,35 @@ internal object CarHotspotReconnect {
     private const val ACL_CACHE_WINDOW_MILLIS = 30_000L
     private const val SHORT_ACL_MILLIS = 1_000L
 
+    /** Final check after scanning and shell setup, also used by channel retries.
+     * The caller holds the ctrl publisher's monitor through requestNetwork. */
+    class LiveJoinGate(private val replacingCredentials: Boolean, private val allowStation: Boolean,
+                       private val singleSubmission: Boolean = false) {
+        private var submitted = false
+        var stationPending = false
+            private set
+        var invitationPending = false
+            private set
+
+        fun submit(stationMatches: () -> Boolean, verifiedInvite: () -> Boolean,
+                   current: () -> Boolean, request: () -> Unit): Boolean {
+            if ((singleSubmission && submitted) || stationPending || invitationPending || !current()) return false
+            if (!replacingCredentials) {
+                stationPending = allowStation && stationMatches()
+                invitationPending = verifiedInvite()
+                if (stationPending || invitationPending || !current()) return false
+            }
+            submitted = true
+            request()
+            return true
+        }
+    }
+
+    // An already joining/connected STA is always checked, even when the grace period is zero.
+    fun preferLocalRequest(specifierReady: Boolean, defaultValidated: Boolean, defaultInternet: Boolean,
+                           defaultVpn: Boolean, possibleCarWifi: Boolean = false): Boolean =
+        specifierReady && defaultValidated && defaultInternet && !defaultVpn && !possibleCarWifi
+
     fun systemAutojoinWaitMillis(edge: AclTrigger.Edge?, now: Long, savedAutojoin: Boolean): Long =
         if (edge == null || !savedAutojoin) 0L
         else (SYSTEM_AUTOJOIN_GRACE_MILLIS - (now - edge.observedAt)).coerceIn(0, SYSTEM_AUTOJOIN_GRACE_MILLIS)
@@ -198,6 +227,14 @@ internal object CarHotspotReconnect {
         private class SubmittedAp(val bssid: String?, val frequency: Int?, val unavailable: (() -> Boolean)?)
         @Volatile private var submittedAp: SubmittedAp? = null
         val submitted: Boolean get() = submittedAp != null
+
+        // Called only under the ctrl/credential admission locks. A channel fallback needs
+        // fresh admission, but the ACL edge was consumed by the first Android request.
+        fun submitAfterAdmission(claim: (() -> Unit) -> Boolean, request: () -> Unit): Boolean {
+            if (!submitted) return claim(request)
+            request()
+            return true
+        }
 
         fun markSubmitted(bssid: String?, frequency: Int?, unavailable: (() -> Boolean)? = null) {
             submittedAp = SubmittedAp(CarWifiApMemory.normalize(bssid), frequency, unavailable)
@@ -488,6 +525,17 @@ internal object CarHotspotReconnect {
 
         fun latestFreshCredentials(): CarPlayEndpoint? = synchronized(lock) {
             newestPendingCredentials() ?: latestReceivedCredentials?.takeIf { canQueue(it) && eligibleCredentials(it) }
+        }
+
+        // offer() commits under this lock before the diagnostic publisher updates the late
+        // address. At FD transfer the newest queued report on this exact link wins.
+        fun handoffReport(route: AirplayTarget, published: CarPlayEndpoint?): CarPlayEndpoint? = synchronized(lock) {
+            if (closed || route.sourceGeneration == null || !route.sourceIsCurrent) return@synchronized null
+            fun matches(e: CarPlayEndpoint) = e.sourceGeneration === route.sourceGeneration &&
+                e.airPlayPort in 1..65535 && e.ipAddresses.isNotEmpty() &&
+                (e.verifiedAirplayNetworkHandle == null || e.verifiedAirplayNetworkHandle == route.verifiedNetworkHandle) &&
+                canQueue(e)
+            pending.lastOrNull { matches(it.endpoint) }?.endpoint ?: published?.takeIf(::matches)
         }
 
         fun hasPendingActivation(): Boolean = synchronized(lock) {

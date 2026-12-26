@@ -67,6 +67,9 @@
     <string name="profile_hcp3_keep_audio">2 Keep BT audio</string>
     <string name="profile_hcp3_auto">3 Auto</string>
     <string name="profile_hcp3_trials">All modes disable EA. Modes 2 and 3 keep Bluetooth audio after the control link opens. Mode 3 also tries alternate message formats if the head unit stays silent. Applies on the next connection.</string>
+    <string name="profile_audi_mhi2q_notes">Experimental support for MHI2Q with luka-dev or kamgurgul patches. Uses the advertised port first, with fallback to 5000 and 7000.</string>
+    <string name="profile_audi_mhi2q_rate">MHI2Q cluster map frame rate</string>
+    <string name="profile_audi_mhi2q_rate_hint">For AMap in the custom UI. Limited by the receiver. The left roller zooms both maps together. Disconnect to change.</string>
     <string name="profile_audi_mib3_notes">Keeps the Bluetooth control connection open. Supports mDNS endpoint discovery and late 0x4301 messages.</string>
     <string name="profile_audi_mib3_pairing_hint">Select Apple CarPlay in MMI and confirm your phone. Accept the Bluetooth and Wi-Fi prompts, then wait for the head unit’s invitation.</string>
     <string name="profile_volkswagen_label">Volkswagen</string>
@@ -99,6 +102,11 @@
     <string name="profile_lincoln_nautilus">Nautilus</string>
     <string name="profile_lincoln_notes">Based on Yanfeng Visteon SYNC4. Keeps Bluetooth connected and waits for the head unit to initiate CarPlay.</string>
     <string name="profile_lincoln_hint">Start the connection in HyperCar, select Apple CarPlay on the head unit, then confirm the hotspot connection prompt on your phone.</string>
+    <string name="profile_lincoln_corsair_label">Lincoln Corsair</string>
+    <string name="profile_lincoln_corsair_model">SYNC+ (Desay SV) wireless CarPlay · Adapted by Jiaduobao Su Xi</string>
+    <string name="profile_lincoln_corsair_platform_name">SYNC+ (Desay SV)</string>
+    <string name="profile_lincoln_corsair_notes">The phone never keeps dialing out; when Bluetooth connects it drops only media audio and keeps the call link (calls and steering-wheel keys use the native Bluetooth link, no Shizuku needed); if the head unit does not connect within 8 seconds, the phone knocks once (up to 3 times).</string>
+    <string name="profile_lincoln_corsair_hint">Start the connection in HyperCar and leave it waiting; after Bluetooth connects the phone waits 8 seconds and then knocks once; if it still does not connect, tap Apple CarPlay on the head unit once.</string>
     <string name="profile_honda_hft1_label">Honda Generic</string>
     <string name="profile_honda_brand_name">Honda</string>
     <string name="profile_honda_hft1_notes">Based on the Alpine HFT1 (8A250-30A).</string>
@@ -111,12 +119,16 @@
     <string name="profile_gm_cadillac_notes">Based on the 2024 Cadillac CT4 (GM / Cinemo). The phone starts iAP2 with HFP/A2DP retained.</string>
     <string name="profile_gm_cadillac_hint">Start the connection in HyperCar, then choose to connect a new device in the Cadillac mobile devices menu.</string>
     <string name="profile_lantonda_t113_label">Lantonda T113</string>
-    <string name="profile_lantonda_t113_model">NFCK aftermarket</string>
+    <string name="profile_lantonda_t113_model">NFCK series</string>
     <string name="profile_lantonda_brand_name">Lantonda</string>
-    <string name="profile_lantonda_platform_name">T113 / NFCK</string>
-    <string name="profile_lantonda_t113_notes">Waits for a head unit invitation after receiving hotspot credentials over Bluetooth. Supports ColorOS Car+.</string>
+    <string name="profile_lantonda_platform_name">T113 · First choice for aftermarket Linux head units</string>
+    <string name="profile_lantonda_t113_notes">Try this profile first for aftermarket Linux head units. It receives hotspot details over Bluetooth and waits for the head unit to connect. Supports ColorOS Car+.</string>
     <string name="profile_lantonda_t113_hint">Pair the head unit in Bluetooth settings and select it as the target. On ColorOS, you can select Car+ as the display source. After disconnecting, tap Connect to request fresh hotspot credentials.</string>
     <string name="profile_legacy_idrive_hint">For the first connection, select this device as your CarPlay phone in iDrive and confirm on the head unit.</string>
     <string name="profile_legacy_carplay_hint">For the first connection, select this phone as the CarPlay device on the head unit and confirm if prompted.</string>
     <string name="profile_legacy_wildlander_notes">For the 2023 Wildlander with a Hangsheng head unit. Uses the generic connection sequence and pauses empty media library updates to investigate disconnections.</string>
+    <string name="profile_chery_label">Chery Cloudrive H3</string>
+    <string name="profile_chery_brand">Chery</string>
+    <string name="profile_chery_notes">Keeps Bluetooth calls and music connected. Waits for an incoming connection and a CarPlay invitation.</string>
+    <string name="profile_chery_hint">Add a new device on the head unit and select Apple CarPlay. Keep Bluetooth and Wi-Fi enabled.</string>
 </resources>

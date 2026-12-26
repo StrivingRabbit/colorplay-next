@@ -1,6 +1,8 @@
 package io.github.hypercar.carui
 
 import android.content.Context
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
@@ -29,9 +31,18 @@ object MusicApps {
         "com.spotify.music",        // Spotify
         "com.apple.android.music",  // Apple Music
         "com.google.android.apps.youtube.music", // YouTube Music
+        "ru.yandex.music",          // Yandex 音乐
         "cmccwm.mobilemusic",       // 咪咕音乐
         "com.huawei.music",         // 华为音乐
     )
+
+    // Serialize the check and launch with a simultaneous automatic music-card projection.
+    private val launches = CANDIDATES.associateWith { Mutex() }
+
+    internal suspend fun <T> withLaunchLock(pkg: String, action: suspend () -> T): T {
+        val lock = launches[pkg] ?: return action()
+        return lock.withLock { action() }
+    }
 
     internal fun isKnownPlayer(packageName: String) = packageName in CANDIDATES
 

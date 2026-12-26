@@ -18,7 +18,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
-import android.util.Log
+import io.github.hypercar.session.AsyncLogcat as Log
 import io.github.hypercar.core.RustCoreBridge
 import java.io.DataInputStream
 import java.io.EOFException
@@ -29,7 +29,6 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 internal enum class CallAudioOfferEnd {
@@ -176,6 +175,24 @@ internal class CallOutputReadbacks(
     companion object { const val MAX_READERS = 2 }
 }
 
+/** Resolve the built-in handset call output, falling back when communicationDevice is unset. */
+internal fun resolveHandsetCallDevice(
+    mode: Int,
+    communicationDeviceType: Int?,
+    speakerphoneOn: Boolean,
+    bluetoothScoOn: Boolean,
+    externalOutputPresent: Boolean,
+): Int? {
+    if (mode != AudioManager.MODE_IN_CALL) return null
+    if (communicationDeviceType == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+        communicationDeviceType == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+        return communicationDeviceType
+    }
+    if (communicationDeviceType != null) return null
+    if (bluetoothScoOn || externalOutputPresent) return null
+    return if (speakerphoneOn) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+}
+
 /** A verified, temporary mute over the existing handset route and volume. */
 internal class LocalCallMute(
     private val elapsed: () -> Long,
@@ -189,6 +206,14 @@ internal class LocalCallMute(
     private val dispatchCurrent: () -> Boolean = { true },
     private val commitDispatch: () -> Boolean = { true },
     private val cancelUndispatched: () -> Unit = { persist(CallOutputJournal.State.CLEAR) },
+    private val handsetDevice: () -> Int? = { if (handsetRoute()) AudioDeviceInfo.TYPE_BUILTIN_EARPIECE else null },
+    private val describeNonHandset: () -> String? = { null },
+    private val readVolumeReduction: (Int) -> CallVolumeReduction? = { null },
+    private val reduceVolume: ((CallVolumeReduction) -> Unit)? = null,
+    private val isVolumeReduced: ((CallVolumeReduction) -> Boolean)? = null,
+    private val restoreVolume: ((CallVolumeReduction) -> Unit)? = null,
+    private val persistVolume: ((CallOutputJournal.State, CallVolumeReduction?) -> Boolean)? = null,
+    private val renewVolumeScope: ((CallVolumeReduction?) -> Boolean)? = null,
 ) {
     // Serialize disk updates for this owner independently of watchdog and platform writes.
     private val journalLock = Any()
@@ -200,24 +225,104 @@ internal class LocalCallMute(
     private var muteUnconfirmed = false
     private var muteGeneration = 0L
     private var loggedRestoreFailure = false
+    private var streamMuteUnsupported = false
+    private var lastSkipTrace: String? = null
+    @Volatile private var activeVolume: CallVolumeReduction? = null
     private var until = 0L
+    private var compatibility = false
+    private var compatibilitySuppressed = false
+    private var rtcpConfirmed = false
+    private var pendingDeadline = 0L
+    private var reservedUntil = 0L
     private var nextRouteCheck = 0L
     private var nextScopeRenewal = 0L
     private var uncertainUntil = 0L
     private var restoreUntil: Long? = null
-    val restoration = CallOutputRestoration(isMuted, { setMuted(false) }, ::finishRestore)
+    val restoration = CallOutputRestoration(
+        isMuted = { activeVolume?.let { isVolumeReduced?.invoke(it) ?: false } ?: isMuted() },
+        unmute = { activeVolume?.let { restoreVolume?.invoke(it) } ?: setMuted(false) },
+        finish = ::finishRestore,
+    )
+
+    private fun persistState(state: CallOutputJournal.State, volume: CallVolumeReduction? = activeVolume): Boolean =
+        persistVolume?.invoke(state, volume) ?: persist(state)
+
+    private fun renewScope(volume: CallVolumeReduction? = activeVolume): Boolean =
+        renewVolumeScope?.invoke(volume) ?: renewRecoveryScope()
+
+    private fun traceSkip(reason: String) {
+        val emit = synchronized(this) {
+            if (lastSkipTrace == reason) false else {
+                lastSkipTrace = reason
+                true
+            }
+        }
+        if (emit) trace(reason)
+    }
+
+    // Rust tags missing-controlPort receipts with the high bit. Only reserve
+    // an already confirmed mute, never initiate one on the audio thread.
+    @Synchronized fun receiveReceipt(raw: Long) {
+        if (retiring || suppressed || restoreRequested) return
+        val now = elapsed()
+        val deadline = raw and Long.MAX_VALUE
+        val compat = raw < 0
+        if (deadline <= now || deadline - now > (if (compat) 350L else LEASE_MS)) return
+        if (compat && (rtcpConfirmed || compatibilitySuppressed)) return
+        if (!compat) rtcpConfirmed = true
+        compatibility = compat
+        if (compat && ownsMute && !muteInFlight && !muteUnconfirmed) {
+            if (now > maxOf(until, reservedUntil)) {
+                expire()
+                return
+            }
+            // At most two watchdog ticks for the worker to recheck the route
+            // and identity. Repeated arrivals cannot slide this bound forward.
+            reservedUntil = maxOf(reservedUntil, minOf(deadline, until + 100))
+        }
+        pendingDeadline = maxOf(pendingDeadline, deadline)
+    }
+
+    fun confirmPending(authorize: () -> Boolean) {
+        val deadline = synchronized(this) {
+            if (pendingDeadline == 0L) return
+            pendingDeadline.also { pendingDeadline = 0L }
+        }
+        try {
+            confirm(deadline, authorize)
+        } finally {
+            synchronized(this) { if (pendingDeadline == 0L) reservedUntil = 0L }
+        }
+    }
 
     fun confirm(validUntil: Long, authorize: () -> Boolean) {
+        // Binder reads may return after the watchdog has already restored this mute.
+        val (observedGeneration, heldVolume, useVolumeFallback) = synchronized(this) {
+            if (retiring || restoreRequested || suppressed) return
+            Triple(muteGeneration, activeVolume, streamMuteUnsupported)
+        }
         val now = elapsed()
         if (validUntil <= now || validUntil - now > LEASE_MS || !authorize()) return
-        if (!onHandset()) {
-            requestRestore()
+        val device = currentHandsetDevice()
+        if (device == null || (heldVolume != null && device != heldVolume.device)) {
+            if (synchronized(this) { ownsMute }) requestRestore()
+            else traceSkip(runCatching(describeNonHandset).getOrNull() ?: "local_output skip_not_handset")
             return
         }
         expire()
-        val muted = runCatching(isMuted).getOrNull()
+        val muted = if (heldVolume != null) {
+            runCatching { isVolumeReduced?.invoke(heldVolume) ?: false }.getOrNull()
+        } else if (useVolumeFallback) {
+            false
+        } else {
+            runCatching(isMuted).getOrNull()
+        }
+        // The call or socket can change during the volume read. Recheck the
+        // live endpoint outside the watchdog lock before extending a lease.
+        if (muted == true && !runCatching(authorize).getOrDefault(false)) return
         val ownedGeneration = synchronized(this) {
-            if (retiring || restoreRequested || suppressed) return
+            if (compatibility) expire()
+            if (muteGeneration != observedGeneration || retiring || restoreRequested || suppressed) return
             if (ownsMute) {
                 if (muted == false) {
                     suppressed = true
@@ -232,6 +337,7 @@ internal class LocalCallMute(
             } else {
                 if (muted != false) {
                     suppressed = muted == true
+                    if (muted == true) traceSkip("local_output skip_already_muted")
                     return
                 }
                 null
@@ -244,30 +350,51 @@ internal class LocalCallMute(
                     if (muted == true && restoreRequested) return
                 }
                 if (muted == true) {
-                    if (!renewRecoveryScope()) failOpen()
+                    if (!renewScope(heldVolume)) failOpen()
                 } else {
-                    val cleared = persist(CallOutputJournal.State.CLEAR)
+                    val cleared = persistState(CallOutputJournal.State.CLEAR, null)
                     synchronized(this) {
                         if (muteGeneration == ownedGeneration && ownsMute) {
-                            if (cleared) ownsMute = false else restoreRequested = true
+                            if (cleared) {
+                                ownsMute = false
+                                activeVolume = null
+                            } else restoreRequested = true
                         }
                     }
                 }
             }
             return
         }
-        if (!onHandset() || !runCatching(authorize).getOrDefault(false) || elapsed() >= validUntil) return
+        val currentDevice = currentHandsetDevice()
+        if (currentDevice == null || !runCatching(authorize).getOrDefault(false) || elapsed() >= validUntil) return
+        val candidateVolume = if (useVolumeFallback) {
+            val reducer = reduceVolume
+            if (reducer == null) {
+                synchronized(this) { suppressed = true }
+                traceSkip("local_output mute_rejected_by_platform")
+                return
+            }
+            val reduction = runCatching { readVolumeReduction(currentDevice) }.getOrNull()
+            if (reduction == null) {
+                synchronized(this) { suppressed = true }
+                traceSkip("local_output volume_fallback_unavailable device=$currentDevice")
+                return
+            }
+            reduction
+        } else null
         synchronized(journalLock) {
             synchronized(this) { if (retiring || restoreRequested || ownsMute || suppressed) return }
-            if (!persist(CallOutputJournal.State.MUTE_UNCONFIRMED)) return
+            if (!persistState(CallOutputJournal.State.MUTE_UNCONFIRMED, candidateVolume)) return
             // The Android route query can block. Run it after all journal I/O and outside the
             // watchdog monitor, then fence cancellation, cached identity and time at dispatch.
-            val handset = onHandset()
+            val latestDevice = currentHandsetDevice()
+            val routeMatches = if (candidateVolume != null) latestDevice == candidateVolume.device else latestDevice != null
             val dispatched = synchronized(this) {
-                val current = handset && !retiring && !restoreRequested && dispatchCurrent()
+                val current = routeMatches && !retiring && !restoreRequested && dispatchCurrent()
                 val dispatchTime = elapsed()
                 if (current && dispatchTime < validUntil && commitDispatch()) {
                     ownsMute = true
+                    activeVolume = candidateVolume
                     muteInFlight = true
                     muteGeneration++
                     until = validUntil
@@ -282,7 +409,10 @@ internal class LocalCallMute(
                 return
             }
         }
-        val applied = runCatching { setMuted(true) }.isSuccess
+        val applied = runCatching {
+            if (candidateVolume != null) checkNotNull(reduceVolume).invoke(candidateVolume)
+            else setMuted(true)
+        }.isSuccess
         synchronized(journalLock) {
             synchronized(this) {
                 muteUnconfirmed = !applied
@@ -291,22 +421,92 @@ internal class LocalCallMute(
                 muteInFlight = false
                 muteGeneration++
             }
-            if (applied && !persist(CallOutputJournal.State.RESTORE)) {
+            if (applied && !persistState(CallOutputJournal.State.RESTORE, candidateVolume)) {
                 failOpen()
                 return
             }
         }
+        if (!applied && candidateVolume == null && reduceVolume != null && authorize() &&
+            elapsed() < validUntil && currentHandsetDevice() != null &&
+            runCatching(isMuted).getOrDefault(false) == false) {
+            // Platform threw on ADJUST_MUTE for STREAM_VOICE_CALL; clear this unconfirmed record
+            // and re-queue the current lease so the next watchdog tick applies volume fallback.
+            var cleared = false
+            synchronized(journalLock) {
+                val active = synchronized(this) { ownsMute && !restoreRequested && activeVolume == null }
+                if (active) {
+                    cleared = persistState(CallOutputJournal.State.CLEAR, null)
+                    synchronized(this) {
+                        if (cleared && ownsMute && activeVolume == null) {
+                            ownsMute = false
+                            muteUnconfirmed = false
+                            streamMuteUnsupported = true
+                            muteGeneration++
+                            pendingDeadline = maxOf(pendingDeadline, validUntil)
+                        }
+                    }
+                }
+            }
+            if (cleared) {
+                trace("local_output mute_rejected_by_platform fallback=volume")
+            } else {
+                failOpen()
+            }
+            return
+        }
         if (!applied || !authorize() || elapsed() >= validUntil) {
             requestRestore()
-        } else if (runCatching(isMuted).getOrDefault(false) && onHandset()) {
+            return
+        }
+        if (candidateVolume != null) {
+            val verified = runCatching { isVolumeReduced?.invoke(candidateVolume) == true }.getOrDefault(false) &&
+                currentHandsetDevice() == candidateVolume.device
+            if (verified) {
+                trace("local_output volume_reduced device=${candidateVolume.device} from=${candidateVolume.original} to=${candidateVolume.minimum}")
+            } else {
+                synchronized(this) { suppressed = true }
+                trace("local_output volume_fallback_rejected device=${candidateVolume.device}")
+                requestRestore()
+            }
+        } else if (runCatching(isMuted).getOrDefault(false) && currentHandsetDevice() != null) {
             trace("local_output muted")
+        } else if (reduceVolume != null && runCatching(isMuted).getOrDefault(true) == false && currentHandsetDevice() != null) {
+            // Platform silently ignored ADJUST_MUTE on STREAM_VOICE_CALL; clear this no-op record
+            // and re-queue the current lease so the next watchdog tick applies volume fallback.
+            var cleared = false
+            synchronized(journalLock) {
+                val active = synchronized(this) { ownsMute && !restoreRequested && activeVolume == null }
+                if (active) {
+                    cleared = persistState(CallOutputJournal.State.CLEAR, null)
+                    synchronized(this) {
+                        if (cleared && ownsMute && activeVolume == null) {
+                            ownsMute = false
+                            streamMuteUnsupported = true
+                            muteGeneration++
+                            pendingDeadline = maxOf(pendingDeadline, validUntil)
+                        }
+                    }
+                }
+            }
+            if (cleared) {
+                trace("local_output mute_rejected_by_platform fallback=volume")
+            } else {
+                failOpen()
+            }
         } else {
+            traceSkip("local_output mute_rejected_by_platform")
             requestRestore()
         }
     }
 
     @Synchronized fun expire() {
-        if (ownsMute && elapsed() >= until) restoreRequested = true
+        if (ownsMute && elapsed() >= maxOf(until, reservedUntil)) {
+            restoreRequested = true
+            if (compatibility) {
+                compatibilitySuppressed = true
+                pendingDeadline = 0L
+            }
+        }
     }
 
     @Synchronized private fun failOpen() {
@@ -316,12 +516,14 @@ internal class LocalCallMute(
     }
 
     fun checkRoute() {
-        synchronized(this) {
+        val heldVolume = synchronized(this) {
             val now = elapsed()
             if (!ownsMute || restoreRequested || now < nextRouteCheck) return
             nextRouteCheck = now + ROUTE_CHECK_MS
+            activeVolume
         }
-        if (!onHandset()) requestRestore()
+        val current = currentHandsetDevice()
+        if (current == null || (heldVolume != null && current != heldVolume.device)) requestRestore()
     }
 
     @Synchronized fun requestRestore(retire: Boolean = false) {
@@ -359,14 +561,18 @@ internal class LocalCallMute(
             if (!ownsMute) return true
             !muteInFlight && !muteUnconfirmed && muteGeneration == generation
         }
-        val cleared = current && persist(CallOutputJournal.State.CLEAR)
+        val cleared = current && persistState(CallOutputJournal.State.CLEAR, null)
         synchronized(this) {
             if (cleared && muteGeneration == generation) {
+                val restoredVolume = activeVolume
+                muteGeneration++
                 ownsMute = false
+                activeVolume = null
                 restoreRequested = false
                 restoreUntil = null
                 loggedRestoreFailure = false
-                trace("local_output restored")
+                trace(restoredVolume?.let { "local_output volume_restored device=${it.device} to=${it.original}" }
+                    ?: "local_output restored")
             } else if (!loggedRestoreFailure) {
                 loggedRestoreFailure = true
                 trace("local_output restore_unconfirmed")
@@ -375,7 +581,7 @@ internal class LocalCallMute(
         }
     }
 
-    private fun onHandset() = runCatching(handsetRoute).getOrDefault(false)
+    private fun currentHandsetDevice() = runCatching(handsetDevice).getOrNull()
 
     companion object {
         const val LEASE_MS = 650L
@@ -565,11 +771,11 @@ internal class CallOutputJournal(
 
     private fun stage(state: State, scope: CallOutputRecoveryScope?, finish: (Byte, Byte) -> Unit) {
         require(state == State.CLEAR || scope != null)
-        require(scope?.volume == null)
+        val volume = scope?.volume
         val marker = when (state) {
             State.CLEAR -> 0L
-            State.RESTORE -> confirmed
-            State.MUTE_UNCONFIRMED -> -boot
+            State.RESTORE -> volume?.let { encodeVolume(state, it) } ?: confirmed
+            State.MUTE_UNCONFIRMED -> volume?.let { encodeVolume(state, it) } ?: -boot
         }
         val previous = selected()
         val next = if (slot(previous) == 0) 1 else 0
@@ -581,6 +787,13 @@ internal class CallOutputJournal(
         check(writeAt(slotOffset(next), bytes) == bytes.size)
         sync()
         finish(previous, (if (next == 0) SELECT_A else SELECT_B).toByte())
+    }
+
+    private fun encodeVolume(state: State, change: CallVolumeReduction): Long {
+        val flag = if (state == State.RESTORE) 1L else 2L
+        val header = VOLUME_TAG or (flag shl 20) or (change.device.toLong() shl 16) or
+            (change.original.toLong() shl 8) or change.minimum.toLong()
+        return (header shl 32) or (boot and 0xffffffffL)
     }
 
     private fun decodeVolume(marker: Long): CallVolumeReduction? {
@@ -641,6 +854,20 @@ internal fun callUplinkPrimeFrames(rate: Int, startThresholdFrames: Int, bufferF
     return maxOf(rate / 50, startThresholdFrames).coerceAtMost(minOf(bufferFrames, startupBudgetFrames))
 }
 
+// The first message is length-prefixed and must remain a single short capture.
+// After READY, drain only already available PCM when the read took less than
+// half a normal capture period. Rust owns the single backlog/drop decision.
+internal inline fun readCallDownlink(
+    ready: Boolean, rate: Int, frameBytes: Int, capacity: Int,
+    elapsedNs: () -> Long, read: (offset: Int, size: Int, mode: Int) -> Int,
+): Int {
+    val start = elapsedNs()
+    val count = read(0, frameBytes, AudioRecord.READ_BLOCKING)
+    if (!ready || count != frameBytes || elapsedNs() - start >= frameBytes * 250_000_000L / rate) return count
+    val extra = read(count, capacity - count, AudioRecord.READ_NON_BLOCKING)
+    return if (extra < 0) extra else count + extra
+}
+
 /** Live PSTN downlink/extraction and uplink/injection owned by the authorized shell service. */
 internal class ShellCallAudio(
     private val callIdentity: ShellCallIdentity,
@@ -656,7 +883,6 @@ internal class ShellCallAudio(
         val endpoint: ShellCallEndpoint, val outputMute: LocalCallMute,
     ) {
         val endReason = AtomicReference<String?>()
-        val muteDeadline = AtomicLong(0)
     }
 
     private data class ClosedOffer(val token: Long, val offer: Long, val status: String)
@@ -711,12 +937,14 @@ internal class ShellCallAudio(
                     val handset by lazy { HandsetCallVolume() }
                     val change = scope.volume
                     val issuedUnmute = AtomicBoolean(false)
-                    state.recover({ change?.let { handset.reduced(it) }
-                        ?: volume.isStreamMute(AudioManager.STREAM_VOICE_CALL) }, retryWhenMuted = change != null) {
+                    state.recover({
+                        change?.let { isHandsetVolumeReduced(volume, handset, it) }
+                            ?: volume.isStreamMute(AudioManager.STREAM_VOICE_CALL)
+                    }, retryWhenMuted = change != null) {
                         val confirmed = pending == CallOutputJournal.State.RESTORE
                         check(canRestoreCallOutput(scope, confirmed, volume) && recoveryWindowOpen())
                         if (change != null) {
-                            handset.restore(change)
+                            restoreHandsetVolume(volume, handset, change)
                         } else {
                             check(issuedUnmute.compareAndSet(false, true))
                             setHandsetMute(volume, false)
@@ -745,20 +973,33 @@ internal class ShellCallAudio(
 
     fun hasOutputJournal(): Boolean = !stopping && journal != null
 
-    private fun callRecoveryScope(identity: String, pid: Int?): CallOutputRecoveryScope? = runCatching {
+    private fun callRecoveryScope(identity: String, pid: Int?, volume: CallVolumeReduction? = null): CallOutputRecoveryScope? = runCatching {
         val number = callIdentity.verifiedCallNumber(identity) ?: return@runCatching null
-        CallOutputRecoveryScope(number, SystemClock.elapsedRealtime() + CallOutputRecoveryScope.WINDOW_MS, pid)
+        CallOutputRecoveryScope(number, SystemClock.elapsedRealtime() + CallOutputRecoveryScope.WINDOW_MS, pid, volume)
     }.getOrNull()
 
     private fun recoveryWindowOpen() = SystemClock.elapsedRealtime() < reconnectUntil
 
-    private fun persistLocalMute(owner: Any, scope: AtomicReference<CallOutputRecoveryScope?>,
-                                 callId: String, telecomPid: Int?, state: CallOutputJournal.State): Boolean {
-        val ledger = journal ?: return false
+    private fun persistLocalMute(
+        owner: Any, scope: AtomicReference<CallOutputRecoveryScope?>,
+        callId: String, telecomPid: Int?, state: CallOutputJournal.State,
+        volume: CallVolumeReduction? = null,
+        onSkip: (String) -> Unit = {},
+    ): Boolean {
+        val ledger = journal ?: run { onSkip("local_output skip_journal_unavailable"); return false }
         if (state == CallOutputJournal.State.MUTE_UNCONFIRMED) {
-            if (recoverOnConnect != null || !readbacks.hasCapacity()) return false
-            val evidence = callRecoveryScope(callId, telecomPid) ?: return false
-            if (!ledger.arm(owner, evidence)) return false
+            if (recoverOnConnect != null || !readbacks.hasCapacity()) {
+                onSkip("local_output skip_recovery_busy")
+                return false
+            }
+            val evidence = callRecoveryScope(callId, telecomPid, volume) ?: run {
+                onSkip("local_output skip_call_number_missing")
+                return false
+            }
+            if (!ledger.arm(owner, evidence)) {
+                onSkip("local_output skip_journal_arm_failed")
+                return false
+            }
             scope.set(evidence)
             return true
         }
@@ -768,13 +1009,63 @@ internal class ShellCallAudio(
         return ledger.persistFor(owner, state, completed)
     }
 
+    @Suppress("DEPRECATION")
+    private fun currentHandsetDevice(manager: AudioManager): Int? {
+        val commType = manager.communicationDevice?.type
+        val externalOutputPresent = if (commType == null) {
+            runCatching {
+                manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                }
+            }.getOrDefault(true)
+        } else false
+        return resolveHandsetCallDevice(
+            mode = manager.mode,
+            communicationDeviceType = commType,
+            speakerphoneOn = runCatching { manager.isSpeakerphoneOn }.getOrDefault(false),
+            bluetoothScoOn = runCatching { manager.isBluetoothScoOn }.getOrDefault(false),
+            externalOutputPresent = externalOutputPresent,
+        )
+    }
+
+    private fun readHandsetVolumeReduction(manager: AudioManager, device: Int): CallVolumeReduction? {
+        val minimum = manager.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL).coerceIn(0, 254)
+        val original = manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+        if (original <= minimum) return null
+        return runCatching { CallVolumeReduction(device, original, minimum) }.getOrNull()
+    }
+
+    private fun isHandsetVolumeReduced(manager: AudioManager, handset: HandsetCallVolume, change: CallVolumeReduction): Boolean {
+        if (currentHandsetDevice(manager) == change.device) {
+            return manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) == change.minimum
+        }
+        return runCatching { handset.reduced(change) }.getOrDefault(false)
+    }
+
+    private fun restoreHandsetVolume(manager: AudioManager, handset: HandsetCallVolume, change: CallVolumeReduction) {
+        if (currentHandsetDevice(manager) == change.device &&
+            manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) == change.minimum) {
+            manager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, change.original, 0)
+            if (manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) != change.minimum) return
+        }
+        handset.restore(change)
+    }
+
     private fun canRestoreCallOutput(scope: CallOutputRecoveryScope, confirmed: Boolean, manager: AudioManager): Boolean {
-        val mode = manager.mode
+        val before = session
         val pid = scope.telecomPid?.let { ShellCallIdentity.recoveryTelecomPid() }
         if (scope.telecomPid != null && pid != scope.telecomPid) return false
-        val call = ShellCallIdentity.recoveryCallNumber() ?: return false
-        return scope.allows(SystemClock.elapsedRealtime(), call, confirmed, pid) &&
-            mode == if (call == ShellCallIdentity.NO_RECOVERY_CALL) AudioManager.MODE_NORMAL else AudioManager.MODE_IN_CALL
+        val call = callIdentity.checkedRecoveryCall {
+            val reported = ShellCallIdentity.recoveryCallNumber() ?: return@checkedRecoveryCall null
+            val expected = if (reported == ShellCallIdentity.NO_RECOVERY_CALL) AudioManager.MODE_NORMAL else AudioManager.MODE_IN_CALL
+            reported.takeIf { manager.mode == expected }
+        } ?: return false
+        return session === before && scope.allows(SystemClock.elapsedRealtime(), call, confirmed, pid)
     }
 
     fun hasActiveResources(): Boolean = session != null || outputWatchdogRunning.get() ||
@@ -827,8 +1118,7 @@ internal class ShellCallAudio(
             muteExecutor.execute {
                 try {
                     active.outputMute.checkRoute()
-                    val deadline = active.muteDeadline.getAndSet(0)
-                    if (deadline != 0L) active.outputMute.confirm(deadline) {
+                    active.outputMute.confirmPending {
                         !stopping && session === active && active.endpoint.runWhileAuthorized(startBefore = Long.MAX_VALUE) {
                             runCatching { socketOpen(active.socket.fileDescriptor) }.getOrDefault(false)
                         } == true
@@ -932,11 +1222,12 @@ internal class ShellCallAudio(
         var sockets: Array<ParcelFileDescriptor>? = null
         var death: IBinder.DeathRecipient? = null
         var routeManager: AudioManager? = null
-        var stage = "eligibility"
+        var stage = "audio_service"
         return try {
             val shellContext = PlaybackAudioContext(context)
             val manager = audioManager(context)
             routeManager = manager
+            stage = "telecom_service"
             // TelecomManager.isInEmergencyCall() returns false on IPC failure.
             // Query its service directly so a failed or missing reply closes the bridge.
             val telecomBinder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
@@ -947,11 +1238,18 @@ internal class ShellCallAudio(
             val emergency = Class.forName("com.android.internal.telecom.ITelecomService")
                 .getMethod("isInEmergencyCall")
             fun safeCall() = manager.mode == AudioManager.MODE_IN_CALL && emergency.invoke(telecomService) == false
-            check(safeCall()) { "regular cellular call unavailable" }
+            stage = "check_call_mode"
+            check(manager.mode == AudioManager.MODE_IN_CALL) { "regular cellular call unavailable" }
+            stage = "check_call_safety"
+            check(emergency.invoke(telecomService) == false) { "regular cellular call unavailable" }
+            stage = "check_call_identity"
             if (!callIdentity.confirmsNewOffer(callId)) throw UnconfirmedCallIdentity()
-            check(AudioManager::class.java.getMethod("isPstnCallAudioInterceptable").invoke(manager) == true) {
-                "cellular call audio unavailable on this device"
-            }
+            stage = "query_pstn_interception"
+            val interceptable = AudioManager::class.java.getMethod("isPstnCallAudioInterceptable").invoke(manager) == true
+            trace("route pstn token=$token offer=$offer sdk=${Build.VERSION.SDK_INT} interceptable=$interceptable " +
+                "api=${if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) "AudioManager" else "Builder"}")
+            stage = "pstn_unavailable"
+            check(interceptable) { "cellular call audio unavailable on this device" }
             stage = "select telephony uplink"
             val outputs = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             val telephony = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }
@@ -965,6 +1263,7 @@ internal class ShellCallAudio(
             trace("route select token=$token offer=$offer requested_rate=$rate " +
                 "output_types=${outputs.map { it.type }.distinct().sorted()} selected_type=${telephony?.type} " +
                 "device_rates=${rates?.contentToString()} result=$selection")
+            stage = selection
             checkNotNull(telephony) { "telephony output unavailable" }
             check(rateSupported) { "telephony output does not support $rate" }
             fun format(mask: Int) = AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask)
@@ -972,24 +1271,31 @@ internal class ShellCallAudio(
             stage = "create downlink"
             val downlink = createDownlink(shellContext, manager, format(AudioFormat.CHANNEL_IN_MONO))
             record = downlink
-            stage = "create uplink"
+            stage = "recheck_call_before_uplink"
             check(safeCall()) { "regular cellular call ended while opening endpoints" }
+            stage = "create uplink"
             val uplink = createUplink(shellContext, manager, format(AudioFormat.CHANNEL_OUT_MONO))
             track = uplink
             stage = "validate endpoints"
             trace("route format token=$token offer=$offer record_state=${downlink.state} record_rate=${downlink.sampleRate} " +
                 "record_mask=0x${downlink.channelConfiguration.toString(16)} record_encoding=${downlink.audioFormat} " +
+                "record_buffer_frames=${downlink.bufferSizeInFrames} " +
                 "track_state=${uplink.state} track_rate=${uplink.sampleRate} " +
                 "track_mask=0x${uplink.channelConfiguration.toString(16)} track_encoding=${uplink.audioFormat}")
             check(downlink.state == AudioRecord.STATE_INITIALIZED && uplink.state == AudioTrack.STATE_INITIALIZED)
             check(downlink.sampleRate == rate && uplink.sampleRate == rate && downlink.channelCount == 1 && uplink.channelCount == 1)
+            stage = "prefer_telephony_uplink"
             val preferred = uplink.setPreferredDevice(telephony)
             trace("route preferred token=$token offer=$offer selected_type=${telephony.type} accepted=$preferred")
             check(preferred) { "telephony uplink route rejected" }
             stage = "attach endpoints"
             val pair = ParcelFileDescriptor.createSocketPair()
             sockets = pair
-            val ownerDeath = IBinder.DeathRecipient { close(token, "owner_disconnected") }
+            val ownerDeath = IBinder.DeathRecipient {
+                synchronized(this) {
+                    session?.takeIf { it.socket === pair[0] }?.let { close(it, "owner_disconnected") }
+                }
+            }
             death = ownerDeath
             owner.linkToDeath(ownerDeath, 0)
             check(owner.isBinderAlive && safeCall())
@@ -997,28 +1303,77 @@ internal class ShellCallAudio(
             if (!callIdentity.confirmsOpen(callId)) throw UnconfirmedCallIdentity()
             val localRecoveryScope = AtomicReference<CallOutputRecoveryScope?>()
             val journalOwner = Any()
+            val handsetVolume by lazy { HandsetCallVolume() }
+            val lastSkipLog = AtomicReference<String?>(null)
+            fun traceSkipOnce(reason: String) {
+                if (lastSkipLog.getAndSet(reason) != reason) trace("$reason token=$token offer=$offer")
+            }
             val endpoint = ShellCallEndpoint(callIdentity, callId, lifetime, ::ensureOutputWatchdog)
-            val outputMute = LocalCallMute({ System.nanoTime() / 1_000_000 }, {
-                val device = manager.communicationDevice?.type
-                manager.mode == AudioManager.MODE_IN_CALL &&
-                    (device == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || device == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
-            }, { manager.isStreamMute(AudioManager.STREAM_VOICE_CALL) }, { setHandsetMute(manager, it) },
-                { trace("$it token=$token offer=$offer") }, { state ->
-                    persistLocalMute(journalOwner, localRecoveryScope, callId, telecomPid, state)
-                }, renewRecoveryScope = {
+            val outputMute = LocalCallMute(
+                elapsed = { System.nanoTime() / 1_000_000 },
+                handsetRoute = { currentHandsetDevice(manager) != null },
+                isMuted = { manager.isStreamMute(AudioManager.STREAM_VOICE_CALL) },
+                setMuted = { setHandsetMute(manager, it) },
+                trace = { trace("$it token=$token offer=$offer") },
+                persist = { state ->
+                    persistLocalMute(journalOwner, localRecoveryScope, callId, telecomPid, state, onSkip = ::traceSkipOnce)
+                },
+                renewRecoveryScope = {
                     val renewed = callRecoveryScope(callId, telecomPid)
                     if (renewed != null && journal?.persistFor(journalOwner, CallOutputJournal.State.RESTORE, renewed) == true) {
                         localRecoveryScope.set(renewed)
                         true
                     } else false
-                }, authorizeRestore = { confirmed ->
-                    localRecoveryScope.get()?.let { canRestoreCallOutput(it, confirmed, manager) } == true
-                }, dispatchCurrent = {
+                },
+                authorizeRestore = { confirmed ->
+                    val current = session
+                    (current == null || current.callId == callId) &&
+                        localRecoveryScope.get()?.let { canRestoreCallOutput(it, confirmed, manager) } == true &&
+                        session === current
+                },
+                dispatchCurrent = {
                     runCatching { socketOpen(pair[0].fileDescriptor) }.getOrDefault(false) &&
                         !stopping && session?.endpoint === endpoint && endpoint.isLive() &&
                         callIdentity.muteDispatchCurrent(callId)
-                }, commitDispatch = { journal?.commitArm(journalOwner) == true },
-                cancelUndispatched = { journal?.abortArm(journalOwner) })
+                },
+                commitDispatch = { journal?.commitArm(journalOwner) == true },
+                cancelUndispatched = { journal?.abortArm(journalOwner) },
+                handsetDevice = { currentHandsetDevice(manager) },
+                describeNonHandset = {
+                    "local_output skip_not_handset mode=${manager.mode} comm_device=${manager.communicationDevice?.type}"
+                },
+                readVolumeReduction = { device ->
+                    readHandsetVolumeReduction(manager, device).also { candidate ->
+                        if (candidate == null) {
+                            val min = runCatching { manager.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL) }.getOrNull()
+                            val cur = runCatching { manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) }.getOrNull()
+                            traceSkipOnce("local_output volume_already_minimum device=$device index=$cur min=$min")
+                        }
+                    }
+                },
+                reduceVolume = { change ->
+                    manager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, change.minimum, 0)
+                    if (manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) != change.minimum) {
+                        runCatching { handsetVolume.setIndex(change.device, change.minimum) }
+                    }
+                },
+                isVolumeReduced = { change ->
+                    isHandsetVolumeReduced(manager, handsetVolume, change)
+                },
+                restoreVolume = { change ->
+                    restoreHandsetVolume(manager, handsetVolume, change)
+                },
+                persistVolume = { state, volume ->
+                    persistLocalMute(journalOwner, localRecoveryScope, callId, telecomPid, state, volume, onSkip = ::traceSkipOnce)
+                },
+                renewVolumeScope = { volume ->
+                    val renewed = callRecoveryScope(callId, telecomPid, volume)
+                    if (renewed != null && journal?.persistFor(journalOwner, CallOutputJournal.State.RESTORE, renewed) == true) {
+                        localRecoveryScope.set(renewed)
+                        true
+                    } else false
+                },
+            )
             val active = Session(token, offer, callId, owner, ownerDeath, pair[0], downlink, uplink, endpoint, outputMute)
             if (endpoint.runWhileAuthorized(startBefore = Long.MAX_VALUE) {
                 lifetime.whileRunning { session = active } != null
@@ -1039,6 +1394,7 @@ internal class ShellCallAudio(
                 finally { close(active, reason) }
             }, "hypercar-call-state")
             val transport = Thread({
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
                 var reason = "uplink_closed"
                 try {
                     transfer(active, rate, manager, route) {
@@ -1056,19 +1412,23 @@ internal class ShellCallAudio(
             Log.i("HyperCar", "CALL-AUDIO: shell endpoints ready rate=$rate")
             pair[1]
         } catch (error: Exception) {
-            close(token)
+            close(token, offer)
             death?.let { runCatching { owner.unlinkToDeath(it, 0) } }
             runCatching { record?.release() }
             runCatching { track?.release() }
             sockets?.forEach { runCatching { it.close() } }
             status = if (error is UnconfirmedCallIdentity) OPEN_IDENTITY_UNCONFIRMED
-                else failureStatus("${stage.replace(' ', '_')}_rate_$rate", error)
-            if (error !is UnconfirmedCallIdentity && stage != "eligibility") {
+                else callRouteFailure(stage, rate, error)
+            if (error !is UnconfirmedCallIdentity) {
                 val cause = error.cause ?: error
                 val platformFrame = cause.stackTrace.firstOrNull { it.className.startsWith("android.media.") }
                 trace("route open_failed token=$token offer=$offer endpoint=$status " +
                     "platform=${platformFrame?.let { "${it.className}.${it.methodName}" } ?: "none"}")
-                routeManager?.let { traceInputRoutes(it, token, offer) }
+                if (stage == "pstn_unavailable" || stage == "no_telephony_output" ||
+                    stage == "rate_not_advertised" || stage.startsWith("create ") ||
+                    stage == "validate endpoints" || stage == "prefer_telephony_uplink") {
+                    routeManager?.let { traceInputRoutes(it, token, offer) }
+                }
             }
             Log.i("HyperCar", "CALL-AUDIO: $status")
             null
@@ -1154,14 +1514,18 @@ internal class ShellCallAudio(
         }
         Log.i("HyperCar", "CALL-AUDIO: shell uplink routed to telephony rate=$rate")
         Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
             var reason = "downlink_call_no_longer_eligible"
             try {
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
                 val writable = arrayOf(StructPollfd().apply { this.fd = fd; events = OsConstants.POLLOUT.toShort() })
                 val frames = if (rate >= 44100) 352 else rate / 50
-                val buffer = ByteArray(frames * 2)
+                val buffer = ByteArray(rate * 160 / 1000 * 2)
                 var ready = false
                 while (active.endpoint.isLive()) {
-                    val count = active.record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                    val count = readCallDownlink(ready, rate, frames * 2, buffer.size, System::nanoTime) { offset, size, mode ->
+                        active.record.read(buffer, offset, size, mode)
+                    }
                     if (count <= 0 || count % 2 != 0) {
                         reason = "downlink_read_$count"
                         break
@@ -1200,7 +1564,13 @@ internal class ShellCallAudio(
             }
             if (count == OUTPUT_RECEIPT_FRAME) {
                 val validUntil = input.readLong()
-                if (ownsEndpoint()) active.muteDeadline.set(validUntil)
+                if (ownsEndpoint() && session === active) {
+                    // A live identity may be refreshing. The worker still requires
+                    // a fully verified lease before dispatching any volume change.
+                    active.endpoint.runWhileAuthorized {
+                        active.outputMute.receiveReceipt(validUntil)
+                    }
+                }
                 continue
             }
             check(count in 2..buffer.size && count % 2 == 0) { "invalid call microphone frame" }
@@ -1276,8 +1646,8 @@ internal class ShellCallAudio(
     }
 
     @Synchronized
-    fun close(token: Long, reason: String = "controller_closed") {
-        session?.takeIf { it.token == token }?.let { close(it, reason) }
+    fun close(token: Long, offer: Long) {
+        session?.takeIf { it.token == token && it.offer == offer }?.let { close(it, "controller_closed") }
     }
 
     @Synchronized

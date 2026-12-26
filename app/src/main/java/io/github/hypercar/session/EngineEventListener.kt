@@ -2,6 +2,15 @@ package io.github.hypercar.session
 
 import io.github.hypercar.core.RustCoreBridge
 
+// A request for the phone UI is not permission to answer or end a call.
+internal fun prepareIdleDialer(epoch: () -> Any, idle: () -> Boolean): java.util.function.BooleanSupplier? {
+    val initial = epoch()
+    val guard = java.util.function.BooleanSupplier {
+        runCatching { epoch() == initial && idle() && epoch() == initial }.getOrDefault(false)
+    }
+    return guard.takeIf { it.asBoolean }
+}
+
 /** Rust retains this exact delegate for the engine and all its child tasks. */
 internal class EngineEventListener(
     private val gate: EngineCallbackGate,
@@ -39,13 +48,24 @@ internal class EngineEventListener(
     override fun onEventChannel(rtsp: Long, uptime: Long, cause: String, videoTcp: String) =
         target.onEventChannel(rtsp, uptime, cause, videoTcp)
     override fun onCarWithNavigation(token: Long, json: String) = deliver { target.onCarWithNavigation(token, json) }
-    override fun onCarLifeMedia(json: String) = deliver { target.onCarLifeMedia(json) }
+    override fun onCarLifeMedia(json: String, artwork: ByteArray?) = deliver { target.onCarLifeMedia(json, artwork) }
+    override fun onCarLifeStatus(status: Int) = deliver { target.onCarLifeStatus(status) }
     override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) =
         deliver { target.onStats(fps, frames, kbps, audioPlaying, ducking) }
     override fun onNightMode(night: Boolean) = deliver { target.onNightMode(night) }
+    override fun prepareCarWithDialer(): java.util.function.BooleanSupplier? {
+        if (!gate.isCurrent(owner)) return null
+        val guard = target.prepareCarWithDialer() ?: return null
+        return java.util.function.BooleanSupplier { gate.isCurrent(owner) && guard.asBoolean && gate.isCurrent(owner) }
+    }
     override fun onReceiverUi(kind: String, payload: String) = deliver { target.onReceiverUi(kind, payload) }
     override fun onMediaKey(usage: Int) {
         prepareMediaKeyInput(usage).run()
+    }
+    override fun prepareSamsungTrack(usage: Int, receivedNs: Long, ticket: Long): Runnable? {
+        if (!gate.isCurrent(owner)) return null
+        val action = target.prepareSamsungTrack(usage, receivedNs, ticket) ?: return null
+        return Runnable { if (gate.isCurrent(owner)) action.run() }
     }
     override fun prepareMediaKeyInput(usage: Int): Runnable {
         val action = target.prepareMediaKey(usage)

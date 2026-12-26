@@ -6,7 +6,7 @@ import android.os.*
 import android.system.Os
 import android.system.OsConstants.*
 import android.system.StructPollfd
-import android.util.Log
+import io.github.hypercar.session.AsyncLogcat as Log
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal class WechatCallAudio(
@@ -57,6 +57,7 @@ internal class WechatCallAudio(
     private fun prepare() {
         if (!live() || !busy.compareAndSet(false, true)) return
         Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
             val cleanup = PlaybackCaptureCleanup()
             try {
                 val token = offer.currentToken()

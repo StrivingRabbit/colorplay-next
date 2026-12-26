@@ -626,6 +626,7 @@ struct SampleClock {
 
 impl SampleClock {
     fn estimate(&mut self, stream: &Value, nominal_rate: u32) -> Option<(f64, i128)> {
+        if !media_rate_valid(stream, f64::from(nominal_rate)) { return None; }
         let sample = feedback_sample_time(stream)?;
         let raw_ns = u64::try_from(stream.get("timestampRawNs")?.as_int()?).ok().filter(|n| *n != 0)?;
         let Some((previous_sample, previous_ns)) = self.previous else {
@@ -710,7 +711,7 @@ impl FeedbackTrace {
         if target.rtsp != rtsp || target.rate == 0 { return None; }
         let stream = unique_stream(streams, target)?;
         let rate = f64::from(target.rate);
-        if feedback_rate(stream).is_some_and(|reported| !(0.95 * rate..=1.05 * rate).contains(&reported)) {
+        if !media_rate_valid(stream, rate) {
             return None;
         }
         let sample_time = feedback_sample_time(stream)?;
@@ -757,8 +758,7 @@ impl FeedbackTrace {
                 if let Some((target,generation,position,request_ns))=&self.feedback_sink {
                     if target.rtsp==rtsp && matches!(target.stream_type,100|102) {
                         if let Some(stream)=unique_stream(streams,*target) {
-                            let rate=feedback_rate(stream);
-                            if rate.is_none_or(|rate| (0.95*f64::from(target.rate)..=1.05*f64::from(target.rate)).contains(&rate)) {
+                            if media_rate_valid(stream, f64::from(target.rate)) {
                                 if let (Some(position),Some(sample))=(position.upgrade(),feedback_sample_time(stream)) {
                                     // Feedback processing runs on the control worker, never the media pump.
                                     let mut latest=position.receiver.lock();
@@ -779,7 +779,7 @@ impl FeedbackTrace {
                     if target.rtsp != rtsp || target.rate == 0 { return None; }
                     let stream = unique_stream(streams, target)?;
                     let rate = f64::from(target.rate);
-                    if feedback_rate(stream).is_some_and(|rate_field| !(0.95 * rate..=1.05 * rate).contains(&rate_field)) {
+                    if !media_rate_valid(stream, rate) {
                         return None;
                     }
                     let received = feedback_sample_time(stream)?;
@@ -879,12 +879,43 @@ impl FeedbackTrace {
 }
 
 fn unique_stream(streams: &[Value], target: ClockTarget) -> Option<&Value> {
+    unique_stream_id(streams, target.stream_type, target.stream_id)
+}
+
+fn unique_stream_id(streams: &[Value], kind: i64, id: i64) -> Option<&Value> {
     let mut matches = streams.iter().filter(|stream| {
-        stream.get("type").and_then(Value::as_int) == Some(target.stream_type) &&
-            stream.get("streamConnectionID").and_then(Value::as_int) == Some(target.stream_id)
+        stream.get("type").and_then(Value::as_int) == Some(kind) &&
+            stream.get("streamConnectionID").and_then(Value::as_int) == Some(id)
     });
     let stream = matches.next()?;
     matches.next().is_none().then_some(stream)
+}
+
+pub(crate) fn call_sample(streams: &[Value], stream_id: i64, rate: u32, format: i64) -> Option<u32> {
+    let row = unique_stream_id(streams, 100, stream_id)?;
+    if row.get("audioType").is_some_and(|v| v.as_str() != Some("telephony")) ||
+        row.get("audioFormat").is_some_and(|v| v.as_int() != Some(format)) ||
+        row.get("status").is_some_and(|v| v.as_int() != Some(0)) ||
+        !call_rate_matches(row, rate) {
+        return None;
+    }
+    feedback_sample_time(row)
+}
+
+// R14G17 /feedback reports a moving DAC clock estimate, not the SETUP
+// format. Allow 1000 ppm here only. Both aliases must agree with the offer.
+fn call_rate_matches(row: &Value, rate: u32) -> bool {
+    let nominal = f64::from(rate);
+    let tolerance = nominal / 1000.0;
+    let allowed = nominal - tolerance..=nominal + tolerance;
+    let mut found = false;
+    for value in ["sr", "sampleRate"].into_iter().filter_map(|key| row.get(key)) {
+        if !rate_number(value).is_some_and(|v| allowed.contains(&v)) {
+            return false;
+        }
+        found = true;
+    }
+    found
 }
 
 fn rate_number(value: &Value) -> Option<f64> {
@@ -903,8 +934,29 @@ fn feedback_sample_time(stream: &Value) -> Option<u32> {
     u32::try_from(stream.get("sampleTime")?.as_exact_int()?).ok()
 }
 
-fn feedback_rate(stream: &Value) -> Option<f64> {
-    feedback_rate_value(stream).and_then(rate_number)
+// A missing estimate is allowed. A malformed or contradictory estimate must
+// never advance the media clock. Telephone mute uses its own stricter policy.
+fn media_rate_valid(stream: &Value, nominal: f64) -> bool {
+    let mut first: Option<f64> = None;
+    for value in ["sr", "sampleRate"].into_iter().filter_map(|key| stream.get(key)) {
+        let Some(rate) = rate_number(value) else { return false };
+        if !(0.95 * nominal..=1.05 * nominal).contains(&rate)
+            || first.is_some_and(|other| (other - rate).abs() > 1.0) { return false; }
+        first = Some(rate);
+    }
+    true
+}
+
+#[test]
+fn media_rate_aliases_allow_rounding_but_reject_bad_feedback() {
+    let valid = |fields| media_rate_valid(&Value::dict(fields), 48000.0);
+    assert!(valid(vec![]));
+    assert!(valid(vec![("sr",Value::real(47999.7)),("sampleRate",Value::int(48000))]));
+    assert!(!valid(vec![("sr",Value::int(48000)),("sampleRate",Value::int(47000))]));
+    for bad in [Value::int(0),Value::int(-1),Value::real(f64::NAN),Value::real(f64::INFINITY),Value::str("48000"),Value::int(44100)] {
+        assert!(!valid(vec![("sr",bad.clone())]));
+        assert!(!valid(vec![("sr",Value::int(48000)),("sampleRate",bad)]));
+    }
 }
 
 #[cfg(test)]
@@ -959,6 +1011,14 @@ mod tests {
         set(&mut trace,4,1,1);trace.observe(7,Some(4),&body(42,1000,1,48_000));
         assert_eq!(position.receiver_reading(1).unwrap().sample,1000);
         assert!(position.receiver_reading(0).is_none());
+        let no_rate = bplist::encode(&Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![
+            ("type",Value::int(100)),("streamConnectionID",Value::int(42)),("sampleTime",Value::int(1100))])]))]));
+        set(&mut trace,5,1,1);
+        trace.observe(7,Some(5),&no_rate);
+        assert_eq!(position.receiver_reading(1).unwrap().sample,1100);
+        set(&mut trace,6,1,1);
+        trace.observe(7,Some(6),&body(42,1200,1,0));
+        assert_eq!(position.receiver_reading(1).unwrap().sample,1100);
     }
 
     #[test]

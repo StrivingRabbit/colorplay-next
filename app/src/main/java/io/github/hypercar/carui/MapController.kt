@@ -3,6 +3,9 @@ package io.github.hypercar.carui
 import android.content.Context
 import android.os.SystemClock
 import android.view.MotionEvent
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
 import io.github.hypercar.R
 import io.github.hypercar.core.MainScreenFirstFrame
 import io.github.hypercar.session.HyperCarRepo
@@ -37,7 +40,7 @@ object MapController {
     @Volatile private var mapCaster: SpikeCaster? = null
     @Volatile private var mapOverlay: MapHomeOverlay? = null
     @Volatile private var imeDiagnostics: MapImeDiagnostics? = null
-    private var mapDisplayId = -1
+    @Volatile private var mapDisplayId = -1
     internal val fullscreenDisplayId: Int get() = if (mapActive) mapDisplayId else -1
     internal val lastFullscreenFrameAtMs: Long? get() = mapOverlay?.lastFrameAtMs
     internal val fullscreenEncoder get() = mapCaster.takeIf { fullscreenInputActive }
@@ -99,8 +102,51 @@ object MapController {
             }
             true
         }
-    private class PageRequest(val fullscreen: Boolean) {
+    internal class PageRequest(val fullscreen: Boolean) {
         var wasShown = false // Written under transitions.
+    }
+
+    /** One voice turn can promote only the page it observed, never a newer home request. */
+    internal class VoicePage(
+        private val pages: AtomicReference<PageRequest>,
+        private val display: () -> MapPreview.ProjectionDisplay? = { null },
+        private val valid: () -> Boolean,
+    ) {
+        private val initial = pages.get()
+        private val fullscreen = if (initial.fullscreen) initial else PageRequest(true)
+        val initialDisplay = display()
+
+        fun current(): Boolean {
+            val page = pages.get()
+            return (page === initial || page === fullscreen) && valid() &&
+                (initialDisplay == null || display() === initialDisplay)
+        }
+
+        fun promote(queue: (PageRequest) -> Unit): Boolean {
+            if (!current()) return false
+            if (pages.get() === fullscreen) return true
+            if (!pages.compareAndSet(initial, fullscreen)) return false
+            queue(fullscreen)
+            return true
+        }
+
+        suspend fun awaitFullscreen(active: () -> Boolean, queue: (PageRequest) -> Unit, exit: (PageRequest) -> Unit): Boolean {
+            if (!promote(queue)) return false
+            var ready = false
+            try {
+                ready = kotlinx.coroutines.withTimeoutOrNull(12_000) {
+                    while (current() && !active()) kotlinx.coroutines.delay(100)
+                    current() && active()
+                } == true
+                return ready
+            } finally {
+                // Never cancel a manual entry we joined, or an entry that superseded ours.
+                if (!ready && fullscreen !== initial) {
+                    val home = PageRequest(false)
+                    if (pages.compareAndSet(fullscreen, home)) exit(home)
+                }
+            }
+        }
     }
     private val pageRequest = AtomicReference(PageRequest(false))
     private val fullscreenRequested get() = pageRequest.get().fullscreen
@@ -132,8 +178,8 @@ object MapController {
         MapPreview.visibleRecoveryCard()?.let { MapRecoveryTarget(pageRequest.get(), it) }
 
     internal suspend fun rebindRetainedCard(output: MapPreview.ProjectionOutput, expected: MapRecoveryTarget,
-                                            sessionCurrent: () -> Boolean, unlocked: () -> Boolean) = transitions.withLock {
-        fun canStart() = sessionCurrent() && unlocked() && homeCaster != null && !mapPausedForLock &&
+                                            sessionCurrent: () -> Boolean, canDetach: () -> Boolean) = transitions.withLock {
+        fun canStart() = sessionCurrent() && canDetach() && homeCaster != null && !mapPausedForLock &&
             !mapActive && !fullscreenRequested && recoveryTarget() == expected
         if (canStart()) MapPreview.rebindRetainedCard(output, sessionCurrent, ::canStart)
     }
@@ -155,6 +201,11 @@ object MapController {
     private val touchExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "carui-map-touch").apply { isDaemon = true }
     }
+    private val zoomDispatcher by lazy { touchExecutor.asCoroutineDispatcher() }
+
+    internal suspend fun zoomWhenIdle(action: () -> Boolean): Boolean =
+        withContext(zoomDispatcher) { injectedDownAt == null && fullscreenInputActive && action() }
+
     private var lastMoveInjectAt = 0L
     // Accessed only by touchExecutor, including cancellation on a receiver limit change.
     private var injectedDownAt: Long? = null
@@ -188,10 +239,15 @@ object MapController {
         if (mapPausedForLock || touchPage.snapshot() != expectedPage) return
         val request = PageRequest(true)
         if (pageRequest.updateAndGet { if (it.fullscreen) it else request } !== request) return
+        queueEnter(expectedHome, expectedPage, request)
+    }
+
+    private fun queueEnter(expectedHome: SpikeCaster, expectedPage: CarTouchPage.Stamp, request: PageRequest,
+                           allowed: () -> Boolean = { true }) {
         scope.launch {
             transitions.withLock {
                 fun current() = pageRequest.get() === request && !mapPausedForLock &&
-                    touchPage.snapshot() == expectedPage && homeCaster === expectedHome
+                    touchPage.snapshot() == expectedPage && homeCaster === expectedHome && allowed()
                 if (current() && !mapActive) {
                     HyperCarRepo.log("CARUI-MAP: ${enter(::current)}")
                 }
@@ -208,31 +264,64 @@ object MapController {
         finishExitRequest(expectedHome, request)
     }
 
-    /** Launch or stop navigation from the built-in CarUI voice assistant on the map virtual display. */
-    suspend fun navigateFromVoice(
+    internal enum class VoiceMapResult {
+        NAVIGATION, SEARCH, SEARCH_LIMIT, UNSUPPORTED_FAVORITE, EXITED_MAP, ALREADY_HOME, STOP_SENT, FAILED
+    }
+
+    internal suspend fun navigateFromVoice(
         context: Context,
+        isCurrent: () -> Boolean,
         destination: String? = null,
         homeOrWork: String? = null,
         stop: Boolean = false,
-    ): Boolean {
+    ): VoiceMapResult {
         val appCtx = context.applicationContext
-        val provider = MapApps.selected(appCtx) ?: return false
+        val home = homeCaster ?: return VoiceMapResult.FAILED
+        val page = VoicePage(pageRequest, MapPreview::diagnosticDisplay) { isCurrent() && homeCaster === home && !mapPausedForLock }
+        val origin = touchPage.snapshot()
+        val provider = MapApps.selected(appCtx) ?: return VoiceMapResult.FAILED
+        if (!isCurrent() || provider == MapProvider.AMAP_AUTO) return VoiceMapResult.FAILED
         if (stop) {
-            if (provider == MapProvider.AMAP) {
+            val stopSent = provider == MapProvider.AMAP &&
                 runCatching {
                     appCtx.sendBroadcast(android.content.Intent("AUTONAVI_STANDARD_BROADCAST_RECV").apply {
                         setPackage(provider.packageName)
                         putExtra("KEY_TYPE", 10010)
                     })
+                }.isSuccess
+            if (!isCurrent() || homeCaster !== home) return VoiceMapResult.FAILED
+            val request = PageRequest(false)
+            pageRequest.set(request)
+            // Finish the transition on the map owner's scope even if the voice turn is cancelled.
+            return scope.async {
+                transitions.withLock {
+                    if (pageRequest.get() !== request || homeCaster !== home) return@withLock VoiceMapResult.FAILED
+                    val wasActive = mapActive
+                    if (wasActive) exit()
+                    when {
+                        pageRequest.get() !== request || homeCaster !== home || mapActive -> VoiceMapResult.FAILED
+                        wasActive -> VoiceMapResult.EXITED_MAP
+                        stopSent -> VoiceMapResult.STOP_SENT
+                        else -> VoiceMapResult.ALREADY_HOME
+                    }
                 }
-            }
-            requestExit()
-            return true
+            }.await()
         }
         val query = destination?.trim().orEmpty()
-        val targetDisplayId = mapDisplayId.takeIf { it > 0 } ?: MapPreview.currentDisplayId.takeIf { it > 0 } ?: -1
-        val uri = buildNavigationUri(provider, query, homeOrWork) ?: return false
-        val launched = if (targetDisplayId > 0 && io.github.hypercar.shizuku.ShizukuTools.isReady) {
+        val uri = buildNavigationUri(provider, query, homeOrWork) ?: return if (provider == MapProvider.YANDEX && homeOrWork != null)
+            VoiceMapResult.UNSUPPORTED_FAVORITE else VoiceMapResult.FAILED
+        if (!page.current() || (mapActive && !fullscreenRequested)) return VoiceMapResult.FAILED
+        fun queue(request: PageRequest) = queueEnter(home, origin, request, page::current)
+        if (page.initialDisplay == null || (fullscreenRequested && !mapActive)) {
+            if (!page.awaitFullscreen({ mapActive }, ::queue, { finishExitRequest(home, it) })) return VoiceMapResult.FAILED
+        }
+        val display = MapPreview.diagnosticDisplay() ?: return VoiceMapResult.FAILED
+        val targetDisplayId = display.id
+        fun current() = page.current() && MapPreview.diagnosticDisplay() === display &&
+            (!mapActive || fullscreenDisplayId == targetDisplayId) && MapPreview.projectedProvider.value == provider
+        if (!current() || !io.github.hypercar.shizuku.ShizukuTools.isReady) return VoiceMapResult.FAILED
+        // A normal startActivity fallback can deliver the destination to the phone instead.
+        val ok = run {
             val cmd = if (provider == MapProvider.AMAP) {
                 val ucarUri = uri.replaceFirst("androidamap://", "amapuriucar://")
                 "am start --display $targetDisplayId -a com.ucar.intent.action.UCAR " +
@@ -245,26 +334,29 @@ object MapController {
                 "am start --display $targetDisplayId -a android.intent.action.VIEW " +
                     "-p ${provider.packageName} -d ${io.github.hypercar.shizuku.shellQuote(uri)}"
             }
-            runCatching { io.github.hypercar.shizuku.ShizukuTools.exec(cmd).ok }.getOrDefault(false)
-        } else false
-        val ok = launched || runCatching {
-            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(uri)).apply {
-                setPackage(provider.packageName)
-                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            appCtx.startActivity(intent)
-            true
-        }.getOrDefault(false)
+            runCatching {
+                suspend fun start(guard: () -> Boolean) = io.github.hypercar.shizuku.ShizukuTools.exec(cmd, canStart = guard)
+                val result = if (provider == MapProvider.YANDEX) {
+                    YandexSearchBudget.launch(appCtx, ::current, ::start)
+                        ?: return if (current()) VoiceMapResult.SEARCH_LIMIT else VoiceMapResult.FAILED
+                } else start(::current)
+                result.ok && !result.err.contains("Error") && !result.out.contains("Error")
+            }.getOrElse { if (it is CancellationException) throw it else false }
+        } && current()
         if (ok) {
+            if (!current() || !page.promote { queueEnter(home, origin, it, ::current) }) return VoiceMapResult.FAILED
             val targetKind = when {
                 !homeOrWork.isNullOrBlank() -> homeOrWork
                 query.isNotBlank() -> "destination"
                 else -> "none"
             }
-            HyperCarRepo.log("CARUI-VOICE: 导航已触发 provider=${provider.id} display=$targetDisplayId target=$targetKind")
-            requestEnter()
+            HyperCarRepo.log("CARUI-VOICE: 地图请求已发送 provider=${provider.id} display=$targetDisplayId target=$targetKind")
         }
-        return ok
+        return when {
+            !ok -> VoiceMapResult.FAILED
+            provider == MapProvider.YANDEX -> VoiceMapResult.SEARCH
+            else -> VoiceMapResult.NAVIGATION
+        }
     }
 
     @Volatile private var cachedAmapVoiceButton: Triple<Int, Int, Pair<Int, Int>>? = null
@@ -348,6 +440,7 @@ object MapController {
                     val label = if (homeOrWork == "home") "home" else "work"
                     "google.navigation:q=${android.net.Uri.encode(label)}"
                 }
+                MapProvider.YANDEX, MapProvider.AMAP_AUTO -> null
             }
         }
         if (destination.isBlank()) return null
@@ -356,6 +449,8 @@ object MapController {
             MapProvider.AMAP -> "androidamap://keywordNavi?sourceApplication=hypercar&keyword=$encoded&style=2"
             MapProvider.BAIDU -> "baidumap://map/navi?query=$encoded&src=hypercar"
             MapProvider.GOOGLE -> "google.navigation:q=$encoded"
+            MapProvider.YANDEX -> "yandexnavi://map_search?text=$encoded"
+            MapProvider.AMAP_AUTO -> null
         }
     }
 
@@ -370,10 +465,14 @@ object MapController {
 
     internal fun cancelPendingFullscreen(): Boolean {
         val expectedHome = homeCaster ?: return false
-        val pending = pageRequest.get()
-        if (!pending.fullscreen || (mapActive && !mapPausedForLock)) return false
+        if (mapActive && !mapPausedForLock) return false
         val exit = PageRequest(false)
-        if (!pageRequest.compareAndSet(pending, exit)) return false
+        // Either invalidate the card's voice launch or cancel the entry that just won
+        // promotion. Never displace an exit already in progress or consume HOME's BACK.
+        val pending = pageRequest.getAndUpdate {
+            if (!it.fullscreen && (mapActive || switchingVideoSource)) it else exit
+        }
+        if (!pending.fullscreen) return false
         finishExitRequest(expectedHome, exit)
         return true
     }
@@ -405,16 +504,17 @@ object MapController {
         }
     }
 
-    internal suspend fun recoverMapAfterUnlock(action: MapUnlockRecovery.Action, current: () -> Boolean): Boolean =
+    internal suspend fun recoverMapAfterUnlock(action: MapUnlockRecovery.Action, canStart: () -> Boolean,
+                                              current: () -> Boolean): Boolean =
         transitions.withLock {
-            if (!current() || !mapPausedForLock || mapActive || homeCaster == null) return@withLock false
+            if (!current() || !mapPausedForLock || mapActive || homeCaster == null || !canStart()) return@withLock false
             if (action == MapUnlockRecovery.Action.OFFER_RETRY) {
                 lockState.value = LockState.RETRY
-                HyperCarRepo.log("CARUI-MAP: 解锁后自动恢复未出帧，保留首页并允许重试")
+                HyperCarRepo.log("CARUI-MAP: 解锁后未确认地图窗口与画面均已恢复，保留首页并允许重试")
             } else {
                 lockState.value = LockState.RECOVERING
                 val result = try {
-                    MapPreview.recoverCardAfterUnlock(action, current)
+                    MapPreview.recoverCardAfterUnlock(action, current, canStart) ?: return@withLock false
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -528,7 +628,7 @@ object MapController {
                 cleanupFailed("未等到全屏地图的编码首帧")
                 return "继续显示地图卡片"
             }
-            if (provider == MapProvider.AMAP) imeDiagnostics = MapImeDiagnostics(id)
+            if (MapPreview.projectedProvider.value == MapProvider.AMAP) imeDiagnostics = MapImeDiagnostics(id)
             home.setPushing(false)
             home.setSuspended(true)
             CarUiCaster.independentVideoPageChanged()
@@ -540,7 +640,8 @@ object MapController {
             if (c.videoEngineToken != 0L) overlay.refreshFrame()
             report("pushing")
             CarUiCaster.cancelRetiredHomeTouches()
-            return "ok display=$id（保留${ctx.getString(provider.labelRes)}任务）"
+            val displayed = MapPreview.projectedProvider.value ?: provider
+            return "ok display=$id（保留${ctx.getString(displayed.labelRes)}任务）"
         } catch (cancelled: CancellationException) {
             report("cancelled")
             observedOverlay?.stopPerformanceSampling()
@@ -917,7 +1018,9 @@ object MapController {
     }
 
     /** Stop projection only; retain the map display, task, route and native camera. */
-    suspend fun stop() = transitions.withLock {
+    suspend fun stop(claim: () -> Boolean = { true }): Boolean = transitions.withLock {
+        // A page switch or map recovery can hold this lock past a frame timeout.
+        if (!claim()) return@withLock false
         pageRequest.set(PageRequest(false))
         mapOverlay?.stopPerformanceSampling()
         mapCaster?.setPushing(false)
@@ -939,6 +1042,7 @@ object MapController {
         lockState.value = LockState.NORMAL
         MapPreview.pauseInstrumentMapForLock(false)
         nextLockRestoreAt = 0L
+        true
     }
 
     private fun stopImeDiagnostics() {

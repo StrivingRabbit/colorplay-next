@@ -1,5 +1,6 @@
 package io.github.hypercar.iap2
 
+import io.github.hypercar.navigation.AmapAutoNavigationState
 import io.github.hypercar.navigation.HudSignal
 import io.github.hypercar.navigation.AmapTrafficSignal
 import io.github.hypercar.R
@@ -10,6 +11,48 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RouteGuidanceSessionTest {
+    @Test fun autoCountdownCannotReplaceAPrimaryTurnOrSurviveAnIdenticalTurnOnANewRoute() {
+        val auto = AmapAutoNavigationState()
+        fun guide(at: Long, icon: Int, total: Int) = auto.receive(at, 10000, mapOf(
+            "KEY_TYPE" to 10001, "TYPE" to 0, "NEW_ICON" to icon, "CUR_SEG_NUM" to 1,
+            "ROUTE_ALL_DIS" to total, "ROUTE_REMAIN_DIS" to 1600, "ROUTE_REMAIN_TIME" to 120,
+            "SEG_REMAIN_DIS" to 74, "NEXT_ROAD_NAME" to "甲路")::get)
+        fun light(at: Long) = auto.receive(at, 10000, mapOf(
+            "KEY_TYPE" to 60073, "trafficLightStatus" to 1, "redLightCountDownSeconds" to 30)::get)
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        guide(0, 3, 2000)
+        light(1)
+        val first = session.updates(2, true, auto.snapshot(2, true))
+        assertEquals(listOf(0x5202, 0x5201), first.map { it.messageId })
+        assertEquals("右转 甲路", label(first.first()))
+        var live = auto.snapshot(3, true)
+        val delayed = session.queuedUpdates(3, true, live, liveCue = { true to live }).single()
+        assertEquals("右转 甲路 · 红灯30秒", label(delayed.frame))
+        auto.receive(4, 10000, mapOf("KEY_TYPE" to 12103, "EXTRA_NAVI_REROUTE_RESULT" to true)::get)
+        live = auto.snapshot(4, true)
+        assertFalse(delayed.liveSourceAllowsFirstWrite!!.invoke())
+        guide(5, 3, 2000)
+        light(6)
+        assertNull(auto.snapshot(6, true)?.hudSignal)
+        guide(2005, 3, 2000)
+        light(2006)
+        live = auto.snapshot(2006, true)
+        assertEquals("红灯30秒", live?.hudSignal?.text)
+        assertFalse(delayed.liveSourceAllowsFirstWrite.invoke())
+        val replacement = session.updates(2006, true, live)
+        assertEquals("右转 甲路", label(replacement.first()))
+        guide(2007, 2, 2000)
+        val turn = session.updates(2007, true, auto.snapshot(2007, true))
+        assertEquals(listOf(0x5202, 0x5201), turn.map { it.messageId })
+        assertEquals("左转 甲路", label(turn.first()))
+        assertFalse(delayed.canStart())
+        val left = checkNotNull(auto.snapshot(2008, true))
+        assertTrue(session.updates(2008, true, left.copy(distanceMeters = 70)).isEmpty())
+        val phone = left.copy(sourceName = "高德地图", routeGeneration = 9876, autoManeuverSequence = null)
+        assertEquals(listOf(0x5202, 0x5201), session.updates(2009, true, phone).map { it.messageId })
+    }
+
     @Test fun writtenGreenIsReplacedByRedEvenInsideTheCountdownThrottle() {
         val session = RouteGuidanceSession {}
         session.handle(start(42))
@@ -339,6 +382,35 @@ class RouteGuidanceSessionTest {
         assertArrayEquals(byteArrayOf(0, 42), fields(restored)[0])
         assertArrayEquals(byteArrayOf(1), fields(restored)[1])
         assertArrayEquals(byteArrayOf(0, 0, 0x0d, 0xac.toByte()), fields(restored)[0x07])
+    }
+
+    @Test fun id85TurnAndLanesStayLiveWithoutAnAppStateClaim() {
+        val session = RouteGuidanceSession {}
+        session.declareReceiveSupport(true, laneGuidanceSupported = true)
+        session.handle(start(42))
+        val token = (1L shl 62) or 1L
+        var grant: Long? = null
+        val live = cue.copy(lanes = listOf(NavigationLane(3, true, 3)), routeGeneration = 10)
+        fun packets(now: Long, current: NavigationCue? = live) = session.queuedUpdates(now, true, current,
+            receiverConfirmed = { false }, laneGrant = { grant })
+        val initial = packets(0)
+        assertEquals(listOf(0x5202, 0x5201), initial.map { it.frame.messageId })
+        initial.forEach { it.commitStart?.invoke() }
+        grant = token
+        val table = packets(100).single()
+        assertEquals(0x5204, table.frame.messageId)
+        assertEquals(HudLaneAuthority(10, token), table.hudLaneAuthority)
+        table.commitStart?.invoke()
+        table.onWritten!!.invoke()
+        val turn = packets(110)
+        assertEquals(listOf(0x5202, 0x5201), turn.map { it.frame.messageId })
+        assertTrue(turn.all { it.hudReplay == null && it.hudLaneAuthority == HudLaneAuthority(10, token) && it.canStart() })
+        assertNotNull(fields(turn.last().frame)[0x10])
+        turn.forEach { it.commitStart?.invoke() }
+        grant = null
+        val clear = packets(2000, null).single()
+        assertEquals(0x5201, clear.frame.messageId)
+        assertArrayEquals(byteArrayOf(0), fields(clear.frame)[1])
     }
 
     @Test fun referencesWaitForTheWholeLaneTableFromTheCurrentNavigationGrant() {
@@ -787,7 +859,11 @@ class RouteGuidanceSessionTest {
         val s = RouteGuidanceSession {}
         assertTrue(s.updates(0, true, cue).isEmpty())
         s.handle(start(42))
-        assertTrue(s.updates(1, false, cue).isEmpty())
+        // A fresh subscription answers the receiver watchdog with an idle state=0 status
+        // even while the guidance scope is disabled.
+        val idle = s.updates(1, false, cue).single()
+        assertEquals(0x5201, idle.messageId)
+        assertArrayEquals(byteArrayOf(0), fields(idle)[1])
         assertTrue(s.updates(2000,false,cue).isEmpty())
     }
     @Test fun realComponentAndManeuverBeforeReference() {
@@ -948,7 +1024,11 @@ class RouteGuidanceSessionTest {
 
     @Test fun subscriptionWithoutSourceWaitsWithoutInventingInitialGuidance() {
         val s = RouteGuidanceSession {}; s.handle(start(42))
-        assertTrue(s.updates(0, true, null).isEmpty())
+        // The subscription itself gets one idle 0x5201 so receivers with a post-subscribe
+        // watchdog (ccNC 650ms) see a component response before any source exists.
+        val idle = s.updates(0, true, null).single()
+        assertEquals(0x5201, idle.messageId)
+        assertArrayEquals(byteArrayOf(0), fields(idle)[1])
         assertTrue(s.updates(1000, false, null).isEmpty())
         assertTrue(s.updates(2000, false, cue).isEmpty())
         val active = s.updates(2001, true, cue)
@@ -962,14 +1042,36 @@ class RouteGuidanceSessionTest {
     @Test fun newComponentDoesNotInheritAnotherComponentsPendingClearOrClearedState() {
         val s = RouteGuidanceSession {}; s.handle(start(42)); s.updates(0, true, cue)
         s.handle(start(43))
+        // The clear for 42 and the fresh-subscription idle status for 43 travel together.
         val clear = s.updates(1000, true, null)
-        assertEquals(1, clear.size)
-        assertArrayEquals(byteArrayOf(0,42), fields(clear.single())[0])
+        assertEquals(2, clear.size)
+        assertArrayEquals(byteArrayOf(0,42), fields(clear[0])[0])
+        assertArrayEquals(byteArrayOf(0,43), fields(clear[1])[0])
+        assertTrue(clear.all { fields(it)[1]!!.contentEquals(byteArrayOf(0)) })
         s.handle(start(44))
-        assertTrue(s.updates(2000, true, null).isEmpty())
+        val fresh44 = s.updates(2000, true, null).single()
+        assertArrayEquals(byteArrayOf(0,44), fields(fresh44)[0])
         s.handle(Iap2Csm.Frame(0x5203,Iap2Csm.u16(0,42)))
         s.handle(start(42))
-        assertTrue(s.updates(3000, true, null).isEmpty())
+        val resubscribed = s.updates(3000, true, null).single()
+        assertArrayEquals(byteArrayOf(0,42), fields(resubscribed)[0])
         assertEquals(6, s.updates(4000, true, cue).size)
+    }
+
+    @Test fun maneuverUpdateIncludesDrivingSideJunctionTypeAndSignedExitAngle() {
+        val s = RouteGuidanceSession(includeJunctionGeometry = true) {}
+        s.handle(start(42))
+        val left = s.updates(0, true, cue.copy(instruction = "左转", maneuver = 1)).first { it.messageId == 0x5202 }
+        val leftFields = fields(left)
+        assertArrayEquals(byteArrayOf(0), leftFields[8]) // DrivingSide = right-hand
+        assertArrayEquals(byteArrayOf(0), leftFields[9]) // JunctionType = single intersection
+        assertArrayEquals(byteArrayOf(0xff.toByte(), 0xa6.toByte()), leftFields[11]) // -90 deg
+        val right = s.updates(1000, true, cue.copy(instruction = "右转", maneuver = 2)).first { it.messageId == 0x5202 }
+        assertArrayEquals(byteArrayOf(0, 90), fields(right)[11]) // +90 deg
+        val uturn = s.updates(2000, true, cue.copy(instruction = "掉头", maneuver = 4)).first { it.messageId == 0x5202 }
+        assertArrayEquals(byteArrayOf(0xff.toByte(), 0x4c.toByte()), fields(uturn)[11]) // -180 deg
+        val roundabout = s.updates(3000, true, cue.copy(instruction = "进入环岛", maneuver = 6)).first { it.messageId == 0x5202 }
+        assertArrayEquals(byteArrayOf(1), fields(roundabout)[9]) // JunctionType = roundabout
+        assertNull(fields(roundabout)[11])
     }
 }

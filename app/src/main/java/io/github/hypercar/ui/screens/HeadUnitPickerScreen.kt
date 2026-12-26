@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -75,10 +76,11 @@ internal fun HeadUnitPickerScreen(
     val language = remember(context, configuration) { context.profileLanguage() }
     val searchLanguages = remember(language) { listOf(language, context.englishProfileLanguage()) }
     val scope = rememberCoroutineScope()
-    val catalog = remember(SettingsRevision.value) { HeadUnitProfiles.catalog() }
-    val selectedId = SettingsStore.headUnitProfileId
-    val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }
-    val current = catalog.select(selectedId)
+    val revision = SettingsRevision.value
+    val catalog = remember(revision) { HeadUnitProfiles.catalog() }
+    val selectedId = remember(revision) { SettingsStore.headUnitProfileId }
+    val target = remember(revision) { SettingsStore.projectionTarget }
+    val current = remember(catalog, selectedId) { catalog.select(selectedId) }
     val groups = remember(catalog) { HeadUnitPicker.groups(catalog.profiles) }
     var groupId by rememberSaveable { mutableStateOf<String?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -202,10 +204,12 @@ internal fun HeadUnitPickerScreen(
                         }
                     }
                     items(candidates, key = { it.id }) { profile ->
-                        val text = profile.displayText(language)
-                        val extra = (listOf(text.platformName) + text.vehicleModels)
-                            .filterNot { it.isBlank() || text.model.contains(it, ignoreCase = true) }.distinct()
-                        val detail = (listOf(text.model).filter { it.isNotBlank() } + extra).joinToString(" · ")
+                        val (text, detail) = remember(profile.id, language) {
+                            val t = profile.displayText(language)
+                            val extra = (listOf(t.platformName) + t.vehicleModels)
+                                .filterNot { it.isBlank() || t.model.contains(it, ignoreCase = true) }.distinct()
+                            t to (listOf(t.model).filter { it.isNotBlank() } + extra).joinToString(" · ")
+                        }
                         PickerRow(text.label, detail, profile.badgeKey, text.label,
                             selected = target == ProjectionTarget.CarPlay && profile.id == selectedId,
                             enabled = !connected, notes = text.notes) { choose(profile) }
@@ -231,10 +235,12 @@ internal fun HeadUnitPickerScreen(
                                 groupId = entry.id
                             }
                         } else {
-                            val detail = entry.profiles.take(3).joinToString(" · ") {
-                                val text = it.displayText(language)
-                                if (entry.id == HeadUnitCategory.RECEIVER.key) text.label
-                                else text.platformName.ifBlank { text.model }
+                            val detail = remember(entry.id, language) {
+                                entry.profiles.take(3).joinToString(" · ") {
+                                    val text = it.displayText(language)
+                                    if (entry.id == HeadUnitCategory.RECEIVER.key) text.label
+                                    else text.platformName.ifBlank { text.model }
+                                }
                             }
                             PickerRow(entry.displayLabel(language), detail, badge.badgeKey, badge.displayText(language).label,
                                 selected = target == ProjectionTarget.CarPlay &&
@@ -322,7 +328,7 @@ private fun PickerRow(title: String, detail: String, badgeId: String, badgeLabel
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             CarBrandBadge(badgeId, badgeLabel, size = 40.dp)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(title, style = MaterialTheme.typography.titleSmall, color = if (selected) ElectricCyan else TextPrimary)
                 if (detail.isNotBlank()) Text(detail, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
                 if (notes.isNotBlank()) Text(notes, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
@@ -336,11 +342,12 @@ private fun PickerRow(title: String, detail: String, badgeId: String, badgeLabel
 @Composable
 private fun TargetChoice(label: String, selected: Boolean, onClick: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().selectable(selected, role = Role.RadioButton, onClick = onClick).padding(vertical = 6.dp),
+        Modifier.fillMaxWidth().selectable(selected, role = Role.RadioButton, onClick = onClick)
+            .heightIn(min = 48.dp).padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         RadioButton(selected, onClick = null)
-        Text(label)
+        Text(label, style = MaterialTheme.typography.bodyLarge)
     }
 }

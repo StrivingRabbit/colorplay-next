@@ -11,16 +11,34 @@ const INPUT_SAMPLES: usize = 960 * 2; // 20 ms of the existing 48 kHz stereo spe
 pub(super) struct Binding {
     probe: std::sync::Arc<super::ProbeControl>,
     prefer_independent: bool,
-    fallback: std::sync::atomic::AtomicU64,
+    independent_reply: bool,
+    fallback: tokio::sync::watch::Sender<u64>,
 }
 
 impl Binding {
-    pub(super) fn new(probe: std::sync::Arc<super::ProbeControl>, prefer_independent: bool) -> Self {
-        Self { probe, prefer_independent, fallback: Default::default() }
+    pub(super) fn new(probe: std::sync::Arc<super::ProbeControl>, prefer_independent: bool, independent_reply: bool) -> Self {
+        Self { probe, prefer_independent, independent_reply, fallback: Default::default() }
     }
 
     pub(super) fn use_shared(&self, generation: u64) {
-        self.fallback.store(generation, Ordering::Release);
+        self.fallback.send_replace(generation);
+    }
+
+    pub(super) fn uses_shared(&self, generation: u64) -> bool {
+        generation != 0 && *self.fallback.borrow() == generation
+    }
+
+    pub(super) async fn wait_for_shared(&self, generation: u64) {
+        let mut rx = self.fallback.subscribe();
+        let _ = rx.wait_for(|&id| id == generation).await;
+    }
+
+    pub(super) fn while_current<T>(&self, id: u64, split: bool, write: impl FnOnce() -> T) -> Option<T> {
+        let current = self.probe.generation_guard();
+        if *current != id && *current != id.wrapping_add(1) { return None; }
+        let shared = self.fallback.borrow();
+        if split && id != 0 && *shared == id { return None; }
+        Some(write())
     }
 
     pub(super) fn superseded(&self, id: u64) -> bool {
@@ -31,11 +49,18 @@ impl Binding {
     pub(super) fn bind(&self, lane: &mut super::Pending, source: Option<u64>) {
         let current = self.probe.generation();
         let observed = source.unwrap_or(current);
-        if observed == 0 { return; }
+        if observed == 0 {
+            // An unsolicited reply before the first START also expires on wake.
+            if self.independent_reply { lane.recognition = Some(0); }
+            return;
+        }
         // A response can start after MIC_RECORD_END. Play it normally, but
         // it still belongs to the preceding turn when another START arrives.
         let id = if observed & 1 == 0 { observed - 1 } else { observed };
-        if self.prefer_independent && self.fallback.load(Ordering::Acquire) != id { return; }
+        if self.prefer_independent && !self.uses_shared(id) {
+            if self.independent_reply { lane.recognition = Some(id); }
+            return;
+        }
         lane.recognition = Some(id);
         lane.duplex = observed == id && current == id;
     }
@@ -90,6 +115,11 @@ impl<'a> Sender<'a> {
 
     pub(crate) fn new(grant: Grant<'a>, peer: SocketAddr, control_port: Option<u16>,
         key: [u8; 32], format: InputFormat) -> io::Result<Self> {
+        // An ELD decoder does not imply a same-stream ELD encoder. Leave the
+        // queued reply for release() rather than labeling PCM as AAC-ELD.
+        if format.is_eld() {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "AAC-ELD recognition input only"));
+        }
         let rate = format.rate();
         let frames = rate / 50;
         let opus = matches!(format, InputFormat::Opus16 | InputFormat::Opus24)
@@ -194,7 +224,7 @@ mod tests {
     fn setup(input: &Input) -> std::sync::Arc<super::super::ProbeControl> {
         let probe = std::sync::Arc::new(super::super::ProbeControl::for_carwith());
         probe.arm_test();
-        assert!(input.speech_capture.set(Binding::new(probe.clone(), false)).is_ok());
+        assert!(input.speech_capture.set(Binding::new(probe.clone(), false, false)).is_ok());
         probe
     }
 
@@ -276,7 +306,7 @@ mod tests {
         let input = Input::default();
         let probe = std::sync::Arc::new(super::super::ProbeControl::for_carwith());
         probe.arm_test();
-        assert!(input.speech_capture.set(Binding::new(probe.clone(), true)).is_ok());
+        assert!(input.speech_capture.set(Binding::new(probe.clone(), true, false)).is_ok());
         probe.request(true);
         let push = || {
             input.init(Kind::Speech, 48000, 2);

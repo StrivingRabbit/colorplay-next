@@ -11,6 +11,8 @@ import io.github.hypercar.settings.SettingsStore
 internal object CarLifeSourcePolicy {
     fun isSystem(source: String) = source == "system_carlife" || io.github.hypercar.carplus.CarPlusSource.matches(source)
     fun isGateway(source: String) = source == "carwith" || isSystem(source)
+    fun nativeTrackKey(source: String, usage: Int) =
+        (usage == 0xB5 || usage == 0xB6) && isGateway(source)
     fun receiverTheme(source: String, provider: CarWithSourceProvider?) =
         source == "system_carlife" || source == "carwith" && provider == CarWithSourceProvider.Xiaomi
     fun allowsInstrumentMap(source: String, provider: CarWithSourceProvider?) =
@@ -25,13 +27,27 @@ internal object CarLifeSourcePolicy {
         else -> null
     }
 
+    // Motorcycle shares BMW's protocol ID but not its HUD behaviour.
+    fun roundedHudTrip(source: String, profile: HeadUnitProfile) =
+        source == "system_carlife" && profile.id == HeadUnitProfiles.BMW_ID85.id
+
     fun allowsLinkTrip(source: String) = isGateway(source)
     fun canPrepareBmwInbound(source: String, profile: HeadUnitProfile, peer: String?): Boolean =
         if (isGateway(source)) profile.id == HeadUnitProfiles.BMW_ID85.id && mac(peer) != null
         else profile.protocolProfileId.startsWith("bmw_")
 
-    fun allowsCallAudio(source: String, systemCallAudio: Boolean, shizukuReady: Boolean) =
-        source == "carwith" || source == "system_carlife" && systemCallAudio && shizukuReady
+    fun allowsCallAudio(source: String, systemCallAudio: Boolean, shizukuReady: Boolean,
+                        provider: CarWithSourceProvider? = null, carPlusCalls: Boolean = true,
+                        xiaomiCalls: Boolean = true) =
+        source == "carwith" && when (provider) {
+            CarWithSourceProvider.Xiaomi -> xiaomiCalls
+            CarWithSourceProvider.Oppo -> carPlusCalls
+            null -> true
+        } ||
+            source == "system_carlife" && systemCallAudio && shizukuReady
+
+    fun carPlusCallKey(profileId: String) = "carplus_call_audio_$profileId"
+    fun xiaomiCallKey(profileId: String) = "xiaomi_call_audio_$profileId"
 
     fun allowsSelfCallAudio(source: String, enabled: Boolean, shizukuReady: Boolean) =
         enabled && shizukuReady && source == "car_ui"

@@ -23,6 +23,7 @@ mod audio_metrics;
 mod realtime_flush;
 mod audio_pacing;
 mod media_log;
+mod async_logger;
 mod audio_resample;
 mod aac;
 mod opus;
@@ -34,6 +35,7 @@ mod mic_probe;
 mod call_aac_eld;
 mod navigation_eld;
 mod call_audio;
+mod call_mute;
 mod audio_resource;
 mod bplist;
 mod consumer_hid;
@@ -105,12 +107,12 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCallAud
 
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeOfferCallAudio(
-    _env: JNIEnv, _class: JClass, token: jlong, attempt: jlong, rate: jint, fd: jint,
+    _env: JNIEnv, _class: JClass, token: jlong, attempt: jlong, rate: jint, fd: jint, mute_compat: jboolean,
 ) -> jboolean {
     if fd < 0 { return JNI_FALSE; }
     // The Java side detaches this FD even for offers from a retired engine.
     let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
-    if call_audio::offer(token, attempt, rate as u32, socket) { JNI_TRUE } else { JNI_FALSE }
+    if call_audio::offer_with_policy(token, attempt, rate as u32, socket, mute_compat == JNI_TRUE) { JNI_TRUE } else { JNI_FALSE }
 }
 
 #[cfg(target_os = "android")]
@@ -328,6 +330,56 @@ pub(crate) fn emit_media_key(usage: u32) {
     });
 }
 
+fn prepare_carwith_dialer() -> Option<GlobalRef> {
+    let mut guard = None;
+    call_listener("prepareCarWithDialer", |env, obj| env.with_local_frame(2, |env| {
+        let check = env.call_method(obj, "prepareCarWithDialer", "()Ljava/util/function/BooleanSupplier;", &[])?.l()?;
+        if !check.is_null() { guard = Some(env.new_global_ref(check)?); }
+        Ok(())
+    }));
+    guard
+}
+
+fn input_still_idle(guard: &GlobalRef) -> bool {
+    with_env(|env| env.call_method(guard.as_obj(), "getAsBoolean", "()Z", &[])?.z()).unwrap_or(false)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeMhi2qZoomCurrent(
+    _env: JNIEnv, _class: JClass, token: jlong,
+) -> jboolean {
+    if cluster_screen::zoom_current(token as u64) { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeFinishSamsungTrack(
+    env: JNIEnv, _class: JClass, attempt: jlong, ticket: jlong, idle: JObject,
+) -> jboolean {
+    let native = if idle.is_null() { None } else {
+        let Ok(guard) = env.new_global_ref(idle) else { return JNI_FALSE; };
+        Some(std::sync::Arc::new(move || input_still_idle(&guard)) as std::sync::Arc<dyn Fn() -> bool + Send + Sync>)
+    };
+    let mut accepted = false;
+    carwith_source::with_hub(attempt as u64, |hub| {
+        accepted = hub.finish_samsung_track(ticket as u64, native);
+    });
+    if accepted { JNI_TRUE } else { JNI_FALSE }
+}
+
+fn prepare_samsung_track(usage: u32, received: std::time::Instant) -> Option<(u64, GlobalRef)> {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut prepared = None;
+    let at = timing::monotonic_nanos().saturating_sub(received.elapsed().as_nanos() as u64);
+    call_listener("prepareSamsungTrack", |env, obj| env.with_local_frame(2, |env| {
+        let action = env.call_method(obj, "prepareSamsungTrack", "(IJJ)Ljava/lang/Runnable;",
+            &[(usage as jint).into(), (at as jlong).into(), (id as jlong).into()])?.l()?;
+        if !action.is_null() { prepared = Some(env.new_global_ref(action)?); }
+        Ok(())
+    }));
+    prepared.map(|action| (id, action))
+}
+
 fn prepare_media_key(usage: u32) -> Option<GlobalRef> {
     let mut prepared = None;
     call_listener("prepareMediaKeyInput", |env, obj| env.with_local_frame(2, |env| {
@@ -385,10 +437,20 @@ pub(crate) fn emit_local_keyframe() {
     });
 }
 
-pub(crate) fn emit_carlife_media(json: &str) {
-    call_listener("onCarLifeMedia", |env, obj| {
+pub(crate) fn emit_carlife_media(json: &str, art: Option<&[u8]>) {
+    call_listener("onCarLifeMedia", |env, obj| env.with_local_frame(3, |env| {
         let data = env.new_string(json)?;
-        env.call_method(obj, "onCarLifeMedia", "(Ljava/lang/String;)V", &[(&data).into()]).map(|_| ())
+        let cover = match art {
+            Some(bytes) => JObject::from(env.byte_array_from_slice(bytes)?),
+            None => JObject::null(),
+        };
+        env.call_method(obj, "onCarLifeMedia", "(Ljava/lang/String;[B)V", &[(&data).into(), (&cover).into()]).map(|_| ())
+    }));
+}
+
+pub(crate) fn emit_carlife_status(status: u8) {
+    call_listener("onCarLifeStatus", |env, obj| {
+        env.call_method(obj, "onCarLifeStatus", "(I)V", &[jni::objects::JValue::Int(status.into())]).map(|_| ())
     });
 }
 
@@ -721,7 +783,7 @@ fn call_listener(method: &str, f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::err
         return;
     }
     // Engine state without an owner must never terminate whichever session happens to be current.
-    if matches!(method, "onState" | "onReceiverAudioTake" | "onM2ProAudio" | "onCarLifeMedia") { return; }
+    if matches!(method, "onState" | "onReceiverAudioTake" | "onM2ProAudio" | "onCarLifeMedia" | "onCarLifeStatus") { return; }
     let guard = LISTENER.read();
     let Some(global) = guard.as_ref() else { return };
     let _ = with_env(|env| f(env, global.as_obj()));
@@ -883,18 +945,16 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeInitLog
 ) {
     *JAVA_VM.write() = Some(env.get_java_vm().expect("JavaVM 获取失败"));
     *TRANSCODER_BRIDGE.write()=env.new_global_ref(bridge).ok();
-    android_logger::init_once(
-        android_logger::Config::default()
-            .with_max_level(log::LevelFilter::Info)
-            .with_tag("HyperCar-Core"),
-    );
+    // logcat 写会阻塞，统一交给 async_logger 的工作线程；实时回路只入队。
+    async_logger::init();
     media_log::init();
     // 崩溃取证：默认 panic hook 写 stderr，Android 应用进程的 stderr 基本看不到。
     // 换成打到 logcat（tag HyperCar-Core）后，App 侧用 Shizuku 跑 `logcat -s HyperCar-Core`
     // 就能把「哪一行 panic 的」抓进导出日志（现场 2026-10-23 20:30 崩得无声无息）。
-    // 这里只用 `log`（liblog），不碰 JNI——panic 钩子里调 JNI 有死锁风险。
+    // 这里只用 liblog，不碰 JNI——panic 钩子里调 JNI 有死锁风险。
+    // 进程马上要没了，不能等队列：直接同步写一行。
     std::panic::set_hook(Box::new(|info| {
-        log::error!("PANIC: {info}");
+        async_logger::write_now(log::Level::Error, &format!("PANIC: {info}"));
     }));
     log::info!("HyperCar Rust 核心层已初始化（协商下沉版）");
 }
@@ -1564,6 +1624,18 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendVoi
 ) -> jboolean {
     if ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested() &&
         h.voice_input.send(token as u64, action, wifi_iap2 != JNI_FALSE)) {
+        JNI_TRUE
+    } else { JNI_FALSE }
+}
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendTrackKey(
+    _env: JNIEnv, _class: JClass, token: jlong, usage: jint, wifi_iap2: jboolean, received_nanos: jlong,
+) -> jboolean {
+    let now = std::time::Instant::now();
+    let Some(at) = media_key::skip::receipt(received_nanos as u64, timing::monotonic_nanos(), now)
+        else { return JNI_FALSE; };
+    if ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested() &&
+        h.voice_input.send_skip(token as u64, usage as u32, wifi_iap2 != JNI_FALSE, at)) {
         JNI_TRUE
     } else { JNI_FALSE }
 }

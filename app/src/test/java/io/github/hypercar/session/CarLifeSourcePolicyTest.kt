@@ -7,6 +7,61 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
+    @Test fun roundedHudTripRequiresActualId85AndSystemCarLife() {
+        assertTrue(CarLifeSourcePolicy.roundedHudTrip("system_carlife", HeadUnitProfiles.BMW_ID85))
+        for (profile in listOf(HeadUnitProfiles.MOTORCYCLE, HeadUnitProfiles.BMW_ID6, HeadUnitProfiles.BMW_ID9))
+            assertFalse(CarLifeSourcePolicy.roundedHudTrip("system_carlife", profile))
+        for (source in listOf("carwith", "car_ui"))
+            assertFalse(CarLifeSourcePolicy.roundedHudTrip(source, HeadUnitProfiles.BMW_ID85))
+    }
+
+
+    @Test fun xiaomiCallsDefaultOnAndAreScopedToProviderAndProfile() {
+        val xiaomi = CarWithSourceProvider.Xiaomi
+        val oppo = CarWithSourceProvider.Oppo
+        assertTrue(CarLifeSourcePolicy.allowsCallAudio("carwith", false, true, xiaomi))
+        val prefs = mapOf(CarLifeSourcePolicy.xiaomiCallKey("generic") to false)
+        fun calls(profile: String, provider: CarWithSourceProvider?, source: String = "carwith") =
+            CarLifeSourcePolicy.allowsCallAudio(source, true, true, provider,
+                prefs[CarLifeSourcePolicy.carPlusCallKey(profile)] ?: true,
+                prefs[CarLifeSourcePolicy.xiaomiCallKey(profile)] ?: true)
+        assertFalse(calls("generic", xiaomi))
+        assertTrue(calls("bmw_id85", xiaomi))
+        assertTrue(calls("generic", oppo))
+        assertTrue(calls("generic", null))
+        assertTrue(calls("generic", xiaomi, "system_carlife"))
+        assertFalse(calls("generic", xiaomi, "car_ui"))
+        assertTrue(CarLifeSourcePolicy.allowsCallAudio("carwith", false, true, xiaomi, carPlusCalls = false))
+    }
+
+    @Test fun onlyGatewayTrackSkipsBypassThePhonePlayer() {
+        for (source in listOf("carwith", "system_carlife", "car_ui", "other")) {
+            for (usage in listOf(0xb5, 0xb6, 0xcd, 0xb0, 0xb1, 0xb3, 0xb4, 0xcf, 0xb0020, 0x100b5)) {
+                assertEquals("$source/$usage", source in listOf("carwith", "system_carlife") &&
+                    usage in listOf(0xb5, 0xb6), CarLifeSourcePolicy.nativeTrackKey(source, usage))
+            }
+        }
+    }
+
+    @Test fun carPlusCallSwitchDoesNotChangeOtherSourcesOrMicrophonePolicy() {
+        fun enabled(source: String, provider: CarWithSourceProvider?, system: Boolean = false) =
+            CarLifeSourcePolicy.allowsCallAudio(source, system, true, provider, carPlusCalls = false)
+        assertFalse(enabled("carwith", CarWithSourceProvider.Oppo, true))
+        assertTrue(CarLifeSourcePolicy.allowsCallAudio("carwith", false, true, CarWithSourceProvider.Oppo))
+        assertTrue(enabled("carwith", CarWithSourceProvider.Xiaomi))
+        assertTrue(enabled("system_carlife", CarWithSourceProvider.Oppo, true))
+        assertFalse(enabled("system_carlife", CarWithSourceProvider.Oppo))
+        assertFalse(enabled("car_ui", null, true))
+    }
+
+    @Test fun carPlusDisabledForOneProfileDoesNotDisableAnotherProfile() {
+        val prefs = mapOf(CarLifeSourcePolicy.carPlusCallKey("bmw_id85") to false)
+        fun enabled(profile: String) = CarLifeSourcePolicy.allowsCallAudio("carwith", false, true,
+            CarWithSourceProvider.Oppo, prefs[CarLifeSourcePolicy.carPlusCallKey(profile)] ?: true)
+        assertFalse(enabled("bmw_id85"))
+        assertTrue(enabled("bmw_id9"))
+    }
+
     @Test fun receiverThemeOnlyTargetsXiaomiAndTheSystemCarLifeEngine() {
         assertTrue(CarLifeSourcePolicy.receiverTheme("carwith", CarWithSourceProvider.Xiaomi))
         assertTrue(CarLifeSourcePolicy.receiverTheme("system_carlife", null))

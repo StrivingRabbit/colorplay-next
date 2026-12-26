@@ -96,6 +96,7 @@ object SpikeShell {
         ConnectedBinding(ticket, bound, broker)
     }
 
+    internal fun shortVideoService(): ISpikeShell? = currentBinding()?.service
     internal val userServiceBinder: IBinder? get() = currentBinding()?.service?.asBinder()
 
     fun isConnected(): Boolean = userServiceBinder != null
@@ -186,7 +187,7 @@ object SpikeShell {
     fun openCallAudio(owner: IBinder, token: Long, offer: Long, callId: String, rate: Int,
                       route: ICallAudioRoute): android.os.ParcelFileDescriptor? =
         requestOutputJournal()?.openCallAudio(owner, token, offer, callId, rate, route)
-    fun closeCallAudio(token: Long) { service?.closeCallAudio(token) }
+    fun closeCallAudio(token: Long, offer: Long) { service?.closeCallAudio(token, offer) }
     fun revokeCallAudio(token: Long, offer: Long) { service?.revokeCallAudio(token, offer) }
     fun audioCaptureStatus(): String = service?.audioCaptureStatus() ?: "shell disconnected"
     fun startBluetoothDiscoverable(owner: IBinder, token: String, seconds: Int): String =
@@ -429,7 +430,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, if (isolated) "spike_map" else "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 40)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 43)
         }
         SpikeReport.add("SHELL", "bindUserService lane=${if (isolated) "map" else "shared"}")
         // The SDK caches callbacks by component and unbind(false) clears the whole set. Use the
@@ -535,6 +536,14 @@ object SpikeShell {
         }, onWaiting = { SpikeReport.add("CALL-AUDIO", "output recovery journal waiting for shell acknowledgement") })
     }
 
+    /** Never send the second half of a reattach to a replacement UserService. */
+    internal fun updateProjectionSurface(expected: IBinder, id: Int, surface: Surface?): String {
+        val bound = currentBinding()?.service?.takeIf { id > 0 && it.asBinder() === expected }
+            ?: return "ERR display owner changed"
+        return runCatching { bound.updateDisplaySurface(id, surface, 0, 0, 0) }
+            .getOrElse { "ERR ${it.javaClass.simpleName}" }
+    }
+
     internal fun refreshProjectionSurface(expected: IBinder, id: Int, surface: Surface, current: () -> Boolean): Boolean {
         val shell = currentBinding()?.service?.takeIf { id > 0 && it.asBinder() === expected && surface.isValid }
             ?: return false
@@ -542,10 +551,21 @@ object SpikeShell {
         return runCatching { current() && shell.updateDisplaySurface(id, surface, 0, 0, 0).startsWith("OK") }.getOrDefault(false)
     }
 
-    internal fun restoreProjectionDisplayPower(expected: IBinder, id: Int): String {
+    private fun projectionAdmission(current: () -> Boolean) = object : IMapCardTouchAdmission.Stub() {
+        override fun isCurrent() = current()
+    }
+
+    internal fun detachMapSurface(expected: IBinder, id: Int, current: () -> Boolean): String {
         val shell = currentBinding()?.service?.takeIf { id > 0 && it.asBinder() === expected }
             ?: return "stale"
-        return runCatching { shell.restoreProjectionDisplayPower(displayOwner, id) }
+        return runCatching { shell.detachMapSurface(displayOwner, id, projectionAdmission(current)) }
+            .getOrElse { "ERR ${it.javaClass.simpleName}" }
+    }
+
+    internal fun restoreProjectionDisplayPower(expected: IBinder, id: Int, current: () -> Boolean): String {
+        val shell = currentBinding()?.service?.takeIf { id > 0 && it.asBinder() === expected }
+            ?: return "stale"
+        return runCatching { shell.restoreCurrentProjectionPower(displayOwner, id, projectionAdmission(current)) }
             .getOrElse { "failed=${it.javaClass.simpleName}" }
     }
 

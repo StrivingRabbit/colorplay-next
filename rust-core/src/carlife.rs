@@ -14,6 +14,8 @@ pub(crate) mod vehicle_gps;
 pub(crate) mod theme;
 mod log_sampling;
 mod video;
+mod recovery;
+use recovery::{ListenerWait, SyncRetry};
 pub(crate) mod microphone;
 pub(super) mod channel_diagnostics;
 use channel_diagnostics::{ChannelEnd, RoundChannels};
@@ -267,6 +269,13 @@ impl CarWithSourcePolicy {
         Self { resolve: Arc::new(resolve), last: Arc::new(Mutex::new(None)), selected: watch::Sender::new(None) }
     }
 
+    fn begin_session(&self) {
+        // The source service survives CMD reconnects. Cache only within one
+        // handshake, including when the last capability query returned None.
+        *self.last.lock() = None;
+        self.publish(None);
+    }
+
     fn select(&self, size: (u32, u32), fps: u32) -> Option<CarWithSourceBudget> {
         let mut last = self.last.lock();
         if let Some((input, result)) = *last {
@@ -307,6 +316,8 @@ pub(crate) struct SystemCanvasHint {
 
 /// Authenticated seven-channel CarWith gateway with video/audio events and touch input.
 struct QueuedControl {
+    dialer_guard: Option<(session::DialerTicket, jni::objects::GlobalRef)>,
+    track_owner: Option<(std::sync::Weak<crate::shutdown::EngineShutdown>, Option<session::IdleCheck>)>,
     bytes: Vec<u8>,
     expires: Option<std::time::Instant>,
     touch: Option<QueuedTouch>,
@@ -368,8 +379,11 @@ pub(crate) struct DialStop {
     initial_launch: AtomicBool,
     reused_initial_entry: AtomicBool,
     android_reopen_ack: bool,
+    system_first_frame_reset: bool,
     reopen: Mutex<SourceEntryReopen>,
     diagnostic_phase: Arc<DiagnosticPhase>,
+    #[cfg(test)]
+    retry_probe: Option<mpsc::UnboundedSender<Duration>>,
 }
 impl DialStop {
     pub(crate) fn after_receiver_display() -> Self {
@@ -378,6 +392,11 @@ impl DialStop {
 
     pub(crate) fn with_android_reopen_ack(self) -> Self {
         Self { android_reopen_ack: true, ..self }
+    }
+
+    // Independent of HONOR entry hints, listener polling and protocol selection.
+    pub(crate) fn with_first_frame_policy(self, system: bool, profile: &str) -> Self {
+        Self { system_first_frame_reset: system && profile == "bmw_id9", ..self }
     }
 
     pub(crate) fn with_source_attempt(self, source_attempt: u64) -> Self {
@@ -467,8 +486,8 @@ impl DialStop {
         if entry.request.as_ref().is_some_and(|r| r.reason == SourceReopen::ListenerManager) {
             entry.request = None;
         }
-        // Protocol backoff may span the entire deadline before the eighth
-        // refusal. The optional UI hint must not gate a confirmed reconnect.
+        // Protocol backoff may span both deadlines. The optional UI hint
+        // must not gate a confirmed reconnect.
         !entry.manager_submitted &&
             since.is_some_and(|first| now.saturating_duration_since(first) >= Duration::from_secs(8))
     }
@@ -585,7 +604,9 @@ impl DeferredSourceReopen {
 #[derive(Default)]
 pub(crate) struct DiagnosticPhase {
     streaming: AtomicBool,
-    source_attempt: u64,
+    pub(crate) source_attempt: u64,
+    // A prepared source can outlive the engine that first attached to it.
+    pub(crate) startup: Mutex<std::sync::Weak<crate::rtsp::CarWithStartup>>,
 }
 impl DiagnosticPhase {
     pub(crate) fn set_streaming(&self, active: bool) {
@@ -665,9 +686,20 @@ impl ResetReason {
         }
     }
 
-    async fn send(self, wr: &mut tokio::net::tcp::OwnedWriteHalf) -> std::io::Result<bool> {
+    fn try_session_prefix(&self, session: &session::Shared, write: &mut dyn FnMut() -> std::io::Result<usize>) -> Option<std::io::Result<usize>> {
+        if !matches!(self, Self::MissingFirstFrame(_)) { return self.try_prefix(write); }
+        // VIDEO publishes round sync and encoder sync under this lock. Never slip a
+        // RESET between the two updates, including after a socket WouldBlock.
+        let Some(state) = session.try_lock() else {
+            return Some(Err(std::io::ErrorKind::ResourceBusy.into()));
+        };
+        if !state.started { return None; }
+        self.try_prefix(write)
+    }
+
+    async fn send(self, wr: &mut tokio::net::tcp::OwnedWriteHalf, session: &session::Shared) -> std::io::Result<bool> {
         let frame = build_cmd_frame(0x1800b, &[]);
-        let Some(sent) = crate::rtsp::checked_prefix(wr, &frame, &|write| self.try_prefix(write)).await? else {
+        let Some(sent) = crate::rtsp::checked_prefix(wr, &frame, &|write| self.try_session_prefix(session, write)).await? else {
             return Ok(false);
         };
         // Once the CMD record has started, finish it even if the grant changes.
@@ -687,6 +719,12 @@ impl ResetRequests {
         if !permit.valid() || matches!(*pending, Some(ResetReason::Source)) { return; }
         *pending = Some(ResetReason::Screen(permit));
         self.wake.notify_one();
+    }
+
+    fn retire_encoder(&self) {
+        // A screen grant has its own lifetime across VIDEO reconfiguration.
+        let mut pending = self.pending.lock();
+        if matches!(*pending, Some(ResetReason::Source)) { *pending = None; }
     }
 
     fn retire_screen(&self) {
@@ -709,10 +747,11 @@ impl ResetRequests {
 pub struct CarLifeHub {
     stop: Arc<DialStop>,
     input_queue: Arc<Mutex<Vec<QueuedControl>>>,
-    system_voice: Option<Arc<session::SystemVoiceTarget>>,
+    key_target: Arc<session::HardKeyTarget>,
+    system_source: bool,
     /// 当前编码分辨率共享单元（与 AirPlay 协商/触摸换算共用）。
     encoder_size: Arc<Mutex<(u32, u32)>>,
-    keyframe_request: Arc<ResetRequests>,
+    keyframe_request: Arc<Mutex<std::sync::Weak<ResetRequests>>>,
 }
 
 impl CarLifeHub {
@@ -742,10 +781,11 @@ impl CarLifeHub {
         cfg: CarLifeConfig, md_host: String, ports: [u16; 7], stop: Arc<DialStop>, requested: Option<DisplayRequest>,
         reopen_source: impl Fn(bool) + Send + 'static,
     ) -> Result<(Self, mpsc::UnboundedReceiver<CarLifeEvent>), String> {
-        let system_voice = (cfg.dialect != CarLifeDialect::CarWithEncrypted41).then(|| Arc::new(session::SystemVoiceTarget::default()));
-        let voice_target = system_voice.clone();
-        let keyframe_request = Arc::new(ResetRequests::default());
-        let reset_request = keyframe_request.clone();
+        let system_source = cfg.dialect != CarLifeDialect::CarWithEncrypted41;
+        let key_target = Arc::new(session::HardKeyTarget::default());
+        let round_keys = key_target.clone();
+        let keyframe_request = Arc::new(Mutex::new(std::sync::Weak::new()));
+        let active_resets = keyframe_request.clone();
         let (events, event_rx) = mpsc::unbounded_channel();
         // The INIT hint does not define touch bounds. Wait for VIDEO_INIT_DONE.
         let encoder_size = Arc::new(Mutex::new((0, 0)));
@@ -779,7 +819,13 @@ impl CarLifeHub {
             let configured_microphone=config.microphone.clone();
             let mut config=config;
             let mut throttle=DialLogThrottle::new();
-            let mut startup_refusals = 0;
+            let cold_start = tokio::time::Instant::now();
+            let carwith_start = !system_source && stop.wait_for_display;
+            if carwith_start {
+                emit_log(&format!("CARWITH-START: stage=cmd_dial attempt={} mono_ms={}",
+                    stop.diagnostic_phase.source_attempt, crate::timing::elapsed_realtime_millis()));
+            }
+            let mut startup_refusals = ListenerWait::default();
             let mut fallback_refusals = 0u8;
             let mut startup_reopen_requested = false;
             let mut first_round_pending = true;
@@ -791,10 +837,21 @@ impl CarLifeHub {
             let mut native_canvas_fallback = false;
             let mut deferred_reopen = DeferredSourceReopen::default();
             let mut round_number = 0u64;
+            let mut dial_cycles = 0u64;
+            let mut dial_since = cold_start;
             loop {
                 config.dialect=selection.current();
                 config.microphone=round_microphone(config.dialect, configured_microphone.as_ref());
                 // Own all seven sockets together. A failed/closed CMD invalidates the whole round.
+                if dial_cycles == 0 {
+                    dial_since = tokio::time::Instant::now();
+                    if carwith_start {
+                        if let Some(trace) = stop.diagnostic_phase.startup.lock().upgrade() {
+                            trace.dial(round_number + 1, dial_since);
+                        }
+                    }
+                }
+                dial_cycles += 1;
                 let mut sockets=Vec::new();
                 let mut listener_refused = false;
                 for (index, port) in ports.into_iter().enumerate() {
@@ -832,11 +889,9 @@ impl CarLifeHub {
                             if !stop.startup_reopen_spent() && !stop.reopen_pending() && !deferred_reopen.waiting() &&
                                 stop.can_reopen_source() && may_recover &&
                                 listener_refused && (sockets.is_empty() || sockets.len() == 1) {
-                                startup_refusals += 1;
-                                if startup_refusals == 8 {
-                                    startup_refusals = 0;
+                                if startup_refusals.hint_due(port, tokio::time::Instant::now()) {
                                     if automatic {
-                                        emit_log("CARLIFE-HS: system CMD refused 8 times; request connection hint, keep dialing the system listener");
+                                        emit_log("CARLIFE-HS: system CMD refused for at least 7s; request connection hint, keep dialing the system listener");
                                     }
                                     // The Android attempt gate submits at most one startup retry.
                                     // Keep checking until the AirPlay listener is available.
@@ -848,16 +903,20 @@ impl CarLifeHub {
                                     }
                                 }
                             } else {
-                                startup_refusals = 0;
+                                startup_refusals = ListenerWait::default();
                             }
                             if throttle.ready() {
-                                emit_log(&format!("CARWITH-HS: waiting for all seven channels; port={port} error={error}"));
+                                let stage = if index == 0 { "waiting_cmd" } else { "waiting_channels" };
+                                emit_log(&format!("CARWITH-HS: waiting for all seven channels; port={port} error={error} stage={stage} attempt={} round={} connected={index} cycles={dial_cycles} elapsed_ms={}",
+                                    stop.diagnostic_phase.source_attempt, round_number + 1, dial_since.elapsed().as_millis()));
                             }
                             break;
                         }
                     }
                 }
                 if sockets.len()!=if automatic || config.dialect.is_system_plain() { 1 } else { ports.len() } {
+                    let fast_cmd = ListenerWait::fast_carwith_cmd(config.dialect, carwith_start,
+                        round_number, cold_start.elapsed(), sockets.len(), listener_refused);
                     drop(sockets);
                     if listener_refused && deferred_reopen.waiting_for_native_fallback() {
                         fallback_refusals = fallback_refusals.saturating_add(1);
@@ -874,21 +933,33 @@ impl CarLifeHub {
                         continue;
                     }
                     let delay = if automatic && listener_refused {
-                        let since = refused_since.get_or_insert_with(tokio::time::Instant::now);
+                        refused_since.get_or_insert_with(tokio::time::Instant::now);
                         // Poll the local listener more promptly during cold start only.
                         // Never shorten the protocol selector's explicit backoff.
-                        if honor_recovery && since.elapsed() < Duration::from_secs(30) {
-                            selection.listener_retry_delay(Duration::from_millis(500))
-                        } else { selection.reconnect_delay() }
+                        selection.listener_retry_delay(ListenerWait::interval(round_number, cold_start.elapsed()))
+                    } else if let Some(interval) = fast_cmd {
+                        let retry = selection.listener_retry_delay(interval);
+                        #[cfg(test)]
+                        if let Some(probe) = &stop.retry_probe { let _ = probe.send(retry); }
+                        if dial_cycles == 1 {
+                            emit_log(&format!("CARWITH-START: stage=cmd_refused attempt={} retry_ms={} window_ms=2000",
+                                stop.diagnostic_phase.source_attempt, retry.as_millis()));
+                        }
+                        retry
                     } else { selection.reconnect_delay() };
                     tokio::select! { biased; _=stop.cancelled()=>return, _=tokio::time::sleep(delay)=>{} }
                     continue;
                 }
                 if stop.is_retired() { return; }
+                if carwith_start {
+                    if let Some(trace) = stop.diagnostic_phase.startup.lock().upgrade() {
+                        trace.channels_ready(round_number + 1, tokio::time::Instant::now());
+                    }
+                }
                 if let Some(since) = refused_since.take() {
                     emit_log(&format!("CARLIFE-HS: system CMD connected after {}ms waiting for listener; waiting for START and configured video", since.elapsed().as_millis()));
                 }
-                startup_refusals = 0;
+                startup_refusals = ListenerWait::default();
                 fallback_refusals = 0;
                 // A CarWith listener can accept every socket and close before the Android entry finishes launching.
                 if !encrypted_source { first_round_pending = false; }
@@ -900,8 +971,23 @@ impl CarLifeHub {
                 emit_log(&format!("CARLIFE-PROTOCOL: mode={:?} automatic={automatic}; package version is not protocol version",config.dialect));
                 queue.lock().clear();
                 let _ = events_task.send(CarLifeEvent::SourceReset { cache_cleared: None });
+                if let Some(policy) = &config.source_budget { policy.begin_session(); }
                 let mut round = session::Session::new(config.dialect);
-                round.honor_first_frame = honor_recovery;
+                round_number += 1;
+                if encrypted_source && !automatic {
+                    emit_log(&format!("CARWITH-START: stage=channels_ready attempt={} round={round_number} cycles={dial_cycles} elapsed_ms={}",
+                        stop.diagnostic_phase.source_attempt, dial_since.elapsed().as_millis()));
+                }
+                dial_cycles = 0;
+                round.diagnostic_round = round_number;
+                round.diagnostic_attempt = stop.diagnostic_phase.source_attempt;
+                round.carwith_native_recovery = recover_startup;
+                round.sync_delay = if (automatic && (honor_recovery || stop.system_first_frame_reset)) ||
+                    startup_recovery_pending {
+                    Some(Duration::from_secs(2))
+                } else if automatic || encrypted_source {
+                    Some(Duration::from_secs(5))
+                } else { None };
                 if honor_recovery {
                     round.voice_trace = Some(Arc::new(channel_diagnostics::VoiceMark::new(stop.diagnostic_phase.source_attempt)));
                 }
@@ -919,15 +1005,12 @@ impl CarLifeHub {
                 let protocol_progress = round.protocol_progress.clone();
                 let video_start_written = round.video_start_written.clone();
                 let state = session::Shared::new(Mutex::new(round));
-                if let Some(target) = &voice_target { target.bind(&state); }
-                // Keep a probe RESET permit local to these seven sockets if this round terminates.
-                #[cfg(test)]
-                let reset_request = if std::env::var_os("HC_PROBE_VIDEO_RECOVERY").is_some() {
-                    Arc::default()
-                } else { reset_request.clone() };
+                round_keys.bind(&state);
+                // Never carry a pending Notify (including a cooldown request) into another CMD.
+                let reset_request = Arc::new(ResetRequests::default());
+                *active_resets.lock() = Arc::downgrade(&reset_request);
                 let mut sockets=sockets.into_iter();
                 let cmd=sockets.next().unwrap();
-                round_number += 1;
                 let mut channels = RoundChannels::default();
                 channels.number = round_number;
                 let mut children=tokio::task::JoinSet::new();
@@ -981,9 +1064,10 @@ impl CarLifeHub {
                 // Freeze the observation before aborting siblings. Their shutdown is not the trigger.
                 let first_exit = channels.first(cause);
                 let lane_detail = channels.first_lane_detail();
+                *active_resets.lock() = std::sync::Weak::new();
                 reset_request.retire_screen();
                 *size.lock() = (0, 0);
-                if let Some(target) = &voice_target { target.clear(); }
+                round_keys.clear();
                 children.abort_all(); while children.join_next().await.is_some() {}
                 stop.retire_reopen_video();
                 queue.lock().clear();
@@ -996,6 +1080,11 @@ impl CarLifeHub {
                 }
                 let mut evidence = protocol_progress.evidence();
                 evidence.video_sync = video_sync_received.as_ref().is_some_and(|sync| *sync.borrow() == VideoSync::Ready);
+                if automatic && (evidence.started || cause == RoundEnd::VideoStartup) {
+                    source_trace(&stop, "source_round_end", &format!(
+                        "round={round_number} mode={:?} started={} sync={} exit={first_exit}",
+                        config.dialect, evidence.started, evidence.video_sync));
+                }
                 if evidence.video_sync {
                     startup_recovery_pending = false;
                     honor_waiting = false;
@@ -1064,15 +1153,15 @@ impl CarLifeHub {
                 tokio::select! { biased; _=stop.cancelled()=>return, _=tokio::time::sleep(selection.reconnect_delay())=>{} }
             }
         }));
-        Ok((Self {stop:hub_stop,input_queue,system_voice,encoder_size,keyframe_request},event_rx))
+        Ok((Self {stop:hub_stop,input_queue,key_target,system_source,encoder_size,keyframe_request},event_rx))
     }
 
     pub fn request_keyframe(&self) {
-        self.keyframe_request.notify_one();
+        if let Some(request) = self.keyframe_request.lock().upgrade() { request.notify_one(); }
     }
 
     pub(crate) fn request_screen_keyframe(&self, permit: crate::screen::keyframe::ScreenReset) {
-        self.keyframe_request.screen(permit);
+        if let Some(request) = self.keyframe_request.lock().upgrade() { request.screen(permit); }
     }
 
     /// Single-point input used by the source transport probes.
@@ -1087,6 +1176,7 @@ impl CarLifeHub {
             return;
         }
         let _ = self.enqueue_control(QueuedControl {
+            dialer_guard: None, track_owner: None,
             bytes: Vec::new(), expires: None, touch: Some(QueuedTouch::Report(report.clone(), size)),
         });
     }
@@ -1094,13 +1184,14 @@ impl CarLifeHub {
     /// A media subscriber can disappear while a finger is down; the source survives it.
     pub fn release_touch(&self) {
         let expires = Some(std::time::Instant::now() + Duration::from_secs(1));
-        let _ = self.enqueue_control(QueuedControl { bytes: Vec::new(), expires, touch: Some(QueuedTouch::Release) });
+        let _ = self.enqueue_control(QueuedControl { dialer_guard: None, track_owner: None, bytes: Vec::new(), expires, touch: Some(QueuedTouch::Release) });
     }
 
     fn queue_hard_key(&self, code: u64, lifetime: Duration) -> bool {
         let mut body = Vec::new();
         proto::varint(&mut body, 1, code);
         self.enqueue_control(QueuedControl {
+            dialer_guard: None, track_owner: None,
             bytes: build_cmd_frame(CTRL_CAR_HARD_KEY_CODE, &body),
             expires: Some(std::time::Instant::now() + lifetime),
             touch: None,
@@ -1114,18 +1205,42 @@ impl CarLifeHub {
         true
     }
 
+    pub(crate) fn track_key(&self, engine: &Arc<crate::shutdown::EngineShutdown>, code: u64, at: std::time::Instant, source: crate::media_key::skip::Source, ticket: Option<u64>) -> &'static str {
+        if self.stop.is_retired() { return "retired"; }
+        self.key_target.track_key(engine, code, at, source, ticket.filter(|_| self.system_source),
+            |expires| self.enqueue_track(engine, code, expires, None))
+    }
+
+    pub(crate) fn finish_samsung_track(&self, id: u64, native: Option<session::IdleCheck>) -> bool {
+        self.system_source && !self.stop.is_retired() && self.key_target.finish_track(id, native.clone(),
+            |engine, code, expires| self.enqueue_track(engine, code, expires, native))
+    }
+
+    fn enqueue_track(&self, engine: &Arc<crate::shutdown::EngineShutdown>, code: u64, expires: std::time::Instant, check: Option<session::IdleCheck>) -> bool {
+        self.enqueue_control(QueuedControl {
+            dialer_guard: None, track_owner: Some((Arc::downgrade(engine), check)),
+            bytes: build_cmd_frame(CTRL_CAR_HARD_KEY_CODE, &[8, code as u8]),
+            expires: Some(expires),
+            touch: None,
+        })
+    }
+
+    fn system_voice(&self) -> Option<&session::HardKeyTarget> {
+        self.system_source.then_some(&self.key_target)
+    }
+
     pub(crate) fn system_voice_route(&self) -> Option<VoiceRoute> {
         if self.stop.is_retired() { return None; }
-        self.system_voice.as_ref()?.route()
+        self.system_voice()?.route()
     }
 
     pub(crate) fn system_voice_route_at(&self, received_at: std::time::Instant) -> Option<VoiceRoute> {
         if self.stop.is_retired() { return None; }
-        self.system_voice.as_ref()?.route_at(received_at)
+        self.system_voice()?.route_at(received_at)
     }
 
     pub(crate) fn encrypted_voice_start(&self, epoch: u64) -> bool {
-        let queued = self.system_voice.as_ref().is_some_and(|target|
+        let queued = self.system_voice().is_some_and(|target|
             target.encrypted_start(epoch, || self.queue_hard_key(0x21, Duration::from_secs(2))));
         crate::emit_hid_log(&format!("VOICE-KEY: System encrypted CTRL epoch={epoch} key=0x21 queued={queued}"));
         queued
@@ -1133,12 +1248,12 @@ impl CarLifeHub {
 
     pub fn system_voice_epoch(&self) -> Option<u64> {
         if self.stop.is_retired() { return None; }
-        self.system_voice.as_ref().and_then(|target| target.epoch())
+        self.system_voice().and_then(|target| target.epoch())
     }
 
     pub fn system_voice_key_for_epoch(&self, epoch:u64, key:u64) -> bool {
         let queued = matches!(key, 0x21 | 0x22) && !self.stop.is_retired() &&
-            self.system_voice.as_ref().is_some_and(|target| target.queue_for_epoch(epoch,key));
+            self.system_voice().is_some_and(|target| target.queue_for_epoch(epoch,key));
         crate::emit_hid_log(&format!("VOICE-KEY: System CMD 0x68008 epoch={epoch} key=0x{key:x} queued={queued} (recognition unconfirmed)"));
         queued
     }
@@ -1146,7 +1261,7 @@ impl CarLifeHub {
     /// System's current CMD connection owns these short-lived VR_START/VR_STOP requests.
     pub fn system_voice_key(&self, key: u64) -> bool {
         let queued = matches!(key, 0x21 | 0x22) && !self.stop.is_retired() &&
-            self.system_voice.as_ref().is_some_and(|target| target.queue(key));
+            self.system_voice().is_some_and(|target| target.queue(key));
         crate::emit_hid_log(&format!("VOICE-KEY: System CMD 0x68008 key=0x{key:x} queued={queued} (recognition unconfirmed)"));
         queued
     }
@@ -1157,6 +1272,18 @@ impl CarLifeHub {
         crate::emit_hid_log(&format!("VOICE-KEY: CarWith key=0x21 queued={queued} (not recognition confirmation)"));
     }
 
+    pub(crate) fn open_idle_dialer(&self, engine: &Arc<crate::shutdown::EngineShutdown>,
+        guard: jni::objects::GlobalRef, received: std::time::Instant) {
+        if self.system_source || self.stop.is_retired() { return; }
+        let Some(ticket) = self.key_target.dialer_ticket(engine, received) else { return; };
+        let expires = ticket.expires();
+        self.key_target.encrypted_start(ticket.epoch, || self.enqueue_control(QueuedControl {
+            dialer_guard: Some((ticket, guard)), track_owner: None,
+            bytes: build_cmd_frame(CTRL_CAR_HARD_KEY_CODE, &[8, 2]),
+            expires: Some(expires), touch: None,
+        }));
+    }
+
     pub fn handle_phone_key(&self, key: u32) {
         let code = match key {
             crate::consumer_hid::PHONE_HOOK => 2,
@@ -1165,7 +1292,7 @@ impl CarLifeHub {
         };
         // Only the explicitly selected CarWith 4.1 source has no system voice target.
         // SystemAuto can probe that dialect too; it still must not gain phone control.
-        if self.system_voice.is_some() {
+        if self.system_source {
             crate::emit_hid_log(&format!("PHONE-KEY: usage=0x{key:x} dropped source=system-carlife"));
             return;
         }
@@ -1173,7 +1300,7 @@ impl CarLifeHub {
         crate::emit_hid_log(&format!("PHONE-KEY: usage=0x{key:x} CarWith key={code} queued={queued} (execution unconfirmed)"));
     }
 
-    pub(crate) fn is_system_source(&self) -> bool { self.system_voice.is_some() }
+    pub(crate) fn is_system_source(&self) -> bool { self.system_source }
 
     pub fn handle_console_key(&self, key: u32) -> bool {
         use crate::consumer_hid::*;
@@ -1294,7 +1421,7 @@ async fn supervise_system_lane(host:String, port:u16, lane:SystemLane, cfg:CarLi
                     if let Some(mic)=cfg.microphone.as_ref() { mic.request(false); }
                     let _=events.send(CarLifeEvent::VoiceAudioStop);
                 }
-                SystemLane::Media | SystemLane::Tts => { let _=events.send(CarLifeEvent::AudioStop{tts:matches!(lane,SystemLane::Tts)}); }
+                SystemLane::Media | SystemLane::Tts => { let _=events.send(CarLifeEvent::AudioStop{tts:matches!(lane,SystemLane::Tts), lane: None}); }
                 _=>{}
             }
             // Before authentication, a secondary socket can be reopened without
@@ -1567,6 +1694,14 @@ enum MediaKind {
     Tts,
 }
 
+fn source_trace(stop: &DialStop, kind: &str, detail: &str) {
+    let attempt = stop.diagnostic_phase.source_attempt;
+    if attempt != 0 && !stop.is_retired() {
+        crate::emit_media_trace(crate::timing::monotonic_nanos() / 1_000_000, kind,
+            &format!("source_attempt={attempt} {detail}"));
+    }
+}
+
 /// VIDEO/MEDIA/TTS 通道：12 字节头 + 裸数据（视频 H.264 AnnexB / 音频 PCM）。
 async fn handle_media_client(
     stream: TcpStream,
@@ -1603,6 +1738,12 @@ async fn handle_media_client(
     let mut parser = video::VideoParser::default();
     let mut parser_epoch = 0;
     let mut access_units = 0u64;
+    let video_round = if is_video {
+        encryption.as_ref().map(|s| s.lock().diagnostic_round).unwrap_or(0)
+    } else { 0 };
+    let mut trace_first_packet = video_round != 0;
+    let mut trace_first_sync = trace_first_packet;
+    let video_since = tokio::time::Instant::now();
     // **VIDEO 心跳**：官方 HU 实现（apollo-DuerOS `ConnectionEstablishHandler` 的
     // heartBeatTask）每秒往 VIDEO 通道发一条 `MSG_VIDEO_HEARTBEAT (0x20002)`；
     // 我们之前只读不发，CarLife 可能因此认为视频通道"没人要"，编码器空转不给帧。
@@ -1624,9 +1765,9 @@ async fn handle_media_client(
         channel_stats.begin_media(diagnostic_phase.source_attempt, lane, rate, channels,
             crate::timing::elapsed_realtime_millis());
     }
-    let media_lane_state = |active| {
+    let media_lane_state = |active, playback| {
         if let Some(lane) = media_lane {
-            let _ = events.send(CarLifeEvent::MediaTransportState { lane, active });
+            let _ = events.send(CarLifeEvent::MediaTransportState { lane, active, playback });
         }
     };
     let log_media_marker = |marker: std::fmt::Arguments<'_>| {
@@ -1672,7 +1813,7 @@ async fn handle_media_client(
         let voice_read = voice_trace.as_ref().map(|trace| (trace.latest(), crate::timing::elapsed_realtime_millis()));
         match read {
             Ok(0) => {
-                media_lane_state(false);
+                media_lane_state(false, 0);
                 if !is_video {emit_log(&channel_stats.report(label,"eof",buf.len()));}
                 let _ = events.send(CarLifeEvent::ClientLeft { video: is_video });
                 return ChannelEnd::new(label, "eof");
@@ -1698,7 +1839,7 @@ async fn handle_media_client(
                 buf.extend_from_slice(&chunk[..n])
             }
             Err(error) => {
-                media_lane_state(false);
+                media_lane_state(false, 0);
                 if !is_video {emit_log(&channel_stats.report(label,"ioError",buf.len()));}
                 return ChannelEnd::io(label, "read", error);
             }
@@ -1745,7 +1886,7 @@ async fn handle_media_client(
                         #[cfg(test)]
                         if is_video && video_probe.drop_first(service_type, &error, access_units) { continue; }
                         if !is_video {channel_stats.decrypt_fail+=1;emit_log(&channel_stats.report(label,"decryptFailed",buf.len()));}
-                        media_lane_state(false);
+                        media_lane_state(false, 0);
                         emit_log(&format!("CARWITH-HS: {label} decrypt failed: {error}"));
                         return ChannelEnd::new(label, "decryptFailed");
                     }
@@ -1761,6 +1902,14 @@ async fn handle_media_client(
                             continue;
                         }
                         if !payload.is_empty() {
+                            if trace_first_packet {
+                                trace_first_packet = false;
+                                if !stop.is_retired() {
+                                    emit_log(&format!("CARWITH-START: stage=video_packet attempt={} round={video_round} epoch={video_epoch} bytes={} channel_ms={}",
+                                        stop.diagnostic_phase.source_attempt, payload.len(), video_since.elapsed().as_millis()));
+                                }
+                                source_trace(&stop, "source_video_packet", &format!("round={video_round} epoch={video_epoch} bytes={}", payload.len()));
+                            }
                             if encryption.is_some() {
                                 if parser_epoch != video_epoch {
                                     parser = video::VideoParser::default();
@@ -1787,10 +1936,6 @@ async fn handle_media_client(
                                             NativeCanvas::Idle | NativeCanvas::Accepted => {}
                                         }
                                     }
-                                    if let Some(sync) = first_sync.take_if(|_| video::is_configured_sync(codec, &data)) {
-                                        if !sync.send_if_modified(|state| state.finish(VideoSync::Ready)) &&
-                                            *sync.borrow() == VideoSync::Expired { continue; }
-                                    }
                                     access_units += 1;
                                     if diagnostic_phase.inspect_video_unit(access_units) {
                                         let types: Vec<_> = crate::screen::annexb_nals(&data).iter().map(|n|
@@ -1799,15 +1944,42 @@ async fn handle_media_client(
                                             emit_log(&format!("CARWITH-VIDEO: AU#{access_units} codec={} bytes={} nals={types:?} sourceUnixSeconds={ts_ms}; AirPlay PTS=monotonic",codec.as_str(),data.len()));
                                         }
                                     }
-                                    let state = encryption.as_ref().unwrap().lock();
+                                    let mut state = encryption.as_ref().unwrap().lock();
                                     if !state.started || state.encoder_epoch != video_epoch { continue; }
                                     // Keep the original output clock. Check the ingress grant
                                     // after stamping the AU in case a return raced parsing.
                                     let pts_us = crate::timing::monotonic_nanos() / 1000;
                                     if picture_revision != Some(stop.screen_revision.load(Ordering::Acquire)) { continue; }
-                                    let _ = events.send(CarLifeEvent::VideoFrameTagged {
+                                    // Only disarm after checking both the encoder and the current screen.
+                                    let configured = (trace_first_sync || first_sync.is_some() || state.encoder_sync.is_some()) &&
+                                        video::is_configured_sync(codec, &data);
+                                    let first = configured && first_sync.is_some();
+                                    if first {
+                                        let sync = first_sync.as_ref().unwrap();
+                                        if !sync.send_if_modified(|state| state.finish(VideoSync::Ready)) &&
+                                            *sync.borrow() == VideoSync::Expired { continue; }
+                                        first_sync = None;
+                                    }
+                                    if configured {
+                                        if let Some(sync) = state.encoder_sync.take() {
+                                            sync.send_if_modified(|v| v.finish(VideoSync::Ready));
+                                        }
+                                    }
+                                    let sent = events.send(CarLifeEvent::VideoFrameTagged {
                                         pts_us, data, codec,
-                                    });
+                                    }).is_ok();
+                                    drop(state);
+                                    if trace_first_sync && configured {
+                                        trace_first_sync = false;
+                                        if !stop.is_retired() {
+                                            emit_log(&format!("CARWITH-START: stage=configured_sync attempt={} round={video_round} epoch={video_epoch} au={access_units} codec={} queued={sent} channel_ms={}",
+                                                stop.diagnostic_phase.source_attempt, codec.as_str(), video_since.elapsed().as_millis()));
+                                        }
+                                    }
+                                    if first {
+                                        source_trace(&stop, "source_video_sync", &format!(
+                                            "round={video_round} epoch={video_epoch} au={access_units} codec={} queued={sent}", codec.as_str()));
+                                    }
                                 }
                             } else {
                                 let _ = events.send(CarLifeEvent::VideoFrame {
@@ -1829,7 +2001,7 @@ async fn handle_media_client(
                         MEDIA_INIT | TTS_INIT => {
                             voice_media.boundary();
                             media_paused = false;
-                            media_lane_state(true);
+                            media_lane_state(true, 3); // initialized, wait for real PCM
                             let (r, c) = parse_audio_init(&payload);
                             if (8_000..=96_000).contains(&r) {
                                 rate = r;
@@ -1852,6 +2024,7 @@ async fn handle_media_client(
                                 emit_log(&channel_stats.report(label, "init", buf.len()));
                             }
                             if events.send(CarLifeEvent::AudioInit {
+                                lane: media_lane,
                                 tts,
                                 rate,
                                 channels,
@@ -1878,7 +2051,7 @@ async fn handle_media_client(
                             } else {
                                 emit_log(&channel_stats.report(label, "stop", buf.len()));
                             }
-                            if events.send(CarLifeEvent::AudioStop { tts }).is_err() {channel_stats.event_closed+=1;}
+                            if events.send(CarLifeEvent::AudioStop { tts, lane: media_lane }).is_err() {channel_stats.event_closed+=1;}
                         }
                         MEDIA_PAUSE | MEDIA_RESUME if !tts => {
                             voice_media.boundary();
@@ -1891,7 +2064,7 @@ async fn handle_media_client(
                             channel_stats.media_boundary(marker, rate, channels, crate::timing::elapsed_realtime_millis());
                             let event = if resumed { "RESUME" } else { "PAUSE" };
                             log_media_marker(format_args!("rx={event} service=0x{service_type:x} frame={}", channel_stats.frames));
-                            media_lane_state(resumed);
+                            media_lane_state(resumed, if resumed { 1 } else { 2 });
                         }
                         MEDIA_DATA | TTS_DATA => {
                             let before = channel_stats.nonzero_samples;
@@ -2058,10 +2231,24 @@ mod input_lease_tests {
         let input_queue=Arc::new(Mutex::new(Vec::new()));
         let pending=Pending(input_queue.clone());
         (Arc::new(CarLifeHub {
-            system_voice: None,
+            key_target: Default::default(), system_source: false,
             stop: Arc::new(DialStop::default()), input_queue, encoder_size: Arc::new(Mutex::new((1920, 720))),
             keyframe_request: Arc::default(),
         }), pending)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_source_reset_cannot_follow_a_cmd_reconnect() {
+        let (hub, _) = hub();
+        let old = Arc::new(ResetRequests::default());
+        *hub.keyframe_request.lock() = Arc::downgrade(&old);
+        hub.request_keyframe();
+        let current = Arc::new(ResetRequests::default());
+        *hub.keyframe_request.lock() = Arc::downgrade(&current);
+        assert!(tokio::time::timeout(Duration::from_secs(1), current.notified()).await.is_err());
+        hub.request_keyframe();
+        assert!(matches!(current.notified().await, ResetReason::Source));
+        assert!(matches!(old.notified().await, ResetReason::Source));
     }
 
     #[test]
@@ -2366,15 +2553,15 @@ mod media_tts_downlink_tests {
         rest.extend(build_media_frame(stop_service,3,&[]));
         for bytes in rest.chunks(17) {peer.write_all(bytes).await.unwrap();tokio::task::yield_now().await;}
         let lane = if tts { None } else {
-            let Some(CarLifeEvent::MediaTransportState { lane, active: true }) = rx.recv().await else { panic!("missing MEDIA lane") };
+            let Some(CarLifeEvent::MediaTransportState { lane, active: true, .. }) = rx.recv().await else { panic!("missing MEDIA lane") };
             Some(lane)
         };
         let event=tokio::time::timeout(Duration::from_secs(1),rx.recv()).await.unwrap();
-        assert!(matches!(event,Some(CarLifeEvent::AudioInit{tts:t,rate:r,channels:c}) if (t,r,c)==(tts,rate,channels)),"INIT must preserve stream and source format: {event:?}");
+        assert!(matches!(event,Some(CarLifeEvent::AudioInit{lane:_,tts:t,rate:r,channels:c}) if (t,r,c)==(tts,rate,channels)),"INIT must preserve stream and source format: {event:?}");
         for packet in 0..2 {
             if packet == 1 && !tts {
                 for expected_active in [false, true] {
-                    assert!(matches!(rx.recv().await, Some(CarLifeEvent::MediaTransportState { lane: id, active })
+                    assert!(matches!(rx.recv().await, Some(CarLifeEvent::MediaTransportState { lane: id, active, .. })
                         if Some(id) == lane && active == expected_active));
                 }
             }
@@ -2382,13 +2569,13 @@ mod media_tts_downlink_tests {
             assert!(matches!(event,Some(CarLifeEvent::AudioData{tts:t,rate:r,channels:c,data,media_lane,..}) if (t,r,c)==(tts,rate,channels) && data==pcm && media_lane.map(|arrival| arrival.lane)==lane),"PCM must stay byte-exact and on its own stream");
         }
         let event=tokio::time::timeout(Duration::from_secs(1),rx.recv()).await.unwrap();
-        assert!(matches!(event,Some(CarLifeEvent::AudioStop{tts:t}) if t==tts),"STOP cannot affect another stream: {event:?}");
+        assert!(matches!(event,Some(CarLifeEvent::AudioStop{tts:t,..}) if t==tts),"STOP cannot affect another stream: {event:?}");
         assert!(rx.try_recv().is_err(),"headers must not become extra audio events");
         peer.shutdown().await.unwrap();
         let end = tokio::time::timeout(Duration::from_secs(2),worker).await.unwrap().unwrap();
         assert_eq!(end.to_string(), if tts { "channel=TTS reason=eof" } else { "channel=MEDIA reason=eof" });
         if let Some(active) = lane {
-            assert!(matches!(rx.recv().await, Some(CarLifeEvent::MediaTransportState { lane, active: false }) if lane == active));
+            assert!(matches!(rx.recv().await, Some(CarLifeEvent::MediaTransportState { lane, active: false, .. }) if lane == active));
         }
         assert!(matches!(rx.recv().await, Some(CarLifeEvent::ClientLeft { video: false })));
     }

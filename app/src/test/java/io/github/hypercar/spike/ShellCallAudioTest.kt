@@ -1,5 +1,8 @@
 package io.github.hypercar.spike
 
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.media.AudioRecord
 import java.nio.ByteBuffer
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
@@ -14,10 +17,51 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ShellCallAudioTest {
+    @Test fun routeFailuresIdentifyStageWithoutLeakingPlatformMessages() {
+        val denied = java.lang.reflect.InvocationTargetException(SecurityException("private detail"))
+        assertEquals("query_pstn_interception_rate_16000_failed_permission_denied",
+            callRouteFailure("query_pstn_interception", 16000, denied))
+        assertEquals("create_downlink_rate_24000_failed_api_missing",
+            callRouteFailure("create downlink", 24000, NoSuchMethodException("private detail")))
+        assertEquals("create_uplink_rate_16000_failed_IllegalStateException",
+            callRouteFailure("create uplink", 16000, IllegalStateException("private detail")))
+    }
+
     private val approveMute = { true }
 
     private val firstCall = CallOutputRecoveryScope(4, 6_000, 31)
     private val nextCall = CallOutputRecoveryScope(5, 8_000, 32)
+
+    @Test fun downlinkNeverBatchesStartupOrWaitsForExtraPcm() {
+        for (rate in listOf(16_000, 24_000, 44_100, 48_000)) {
+            val frame = 2 * (if (rate >= 44_100) 352 else rate / 50)
+            val capacity = rate * 160 / 1000 * 2
+            fun capture(ready: Boolean, elapsed: Long, first: Int = frame, extra: Int? = null): Int {
+                var reads = 0
+                val count = readCallDownlink(ready, rate, frame, capacity, { if (reads == 0) 0L else elapsed }) { offset, size, mode ->
+                    if (reads++ == 0) {
+                        assertEquals(0, offset)
+                        assertEquals(frame, size)
+                        assertEquals(AudioRecord.READ_BLOCKING, mode)
+                        first
+                    } else {
+                        assertEquals(frame, offset)
+                        assertEquals(capacity - frame, size)
+                        assertEquals(AudioRecord.READ_NON_BLOCKING, mode)
+                        checkNotNull(extra)
+                    }
+                }
+                assertEquals(if (extra == null) 1 else 2, reads)
+                return count
+            }
+            assertEquals(frame, capture(false, 0))
+            assertEquals(frame, capture(true, frame * 250_000_000L / rate))
+            assertEquals(frame - 2, capture(true, 0, first = frame - 2))
+            assertEquals(frame, capture(true, 0, extra = 0))
+            assertEquals(capacity, capture(true, 0, extra = capacity - frame))
+            assertEquals(-6, capture(true, 0, extra = -6))
+        }
+    }
 
     @Test
     fun uplinkPrefillBeforePlayIsLimitedToTheReportedSamsungPlatform() {
@@ -906,6 +950,157 @@ class ShellCallAudioTest {
         assertTrue(writes.isEmpty())
     }
 
+    @Test fun delayedVolumeReadCannotReapplyAnExpiredAndRestoredMute() {
+        var now = 0L
+        var muted = false
+        var finishWhileReading = false
+        val writes = mutableListOf<Boolean>()
+        lateinit var output: LocalCallMute
+        output = LocalCallMute({ now }, { true }, {
+            if (finishWhileReading) {
+                finishWhileReading = false
+                now = 650
+                output.expire()
+                assertTrue(output.restore())
+            }
+            muted
+        }, { muted = it; writes += it })
+        output.confirm(650, approveMute)
+        now = 400
+        finishWhileReading = true
+        output.confirm(1050, approveMute)
+        assertEquals(listOf(true, false), writes)
+        assertFalse(muted)
+    }
+
+    @Test fun compatibilityReceiptBeforeOrAtExpirySurvivesAWorkerTickWithoutVolumeFlapping() {
+        for (arrival in listOf(300L, 349L, 350L)) {
+            var now = 0L
+            val writes = mutableListOf<Boolean>()
+            val output = LocalCallMute({ now }, { true }, { writes.lastOrNull() == true }, { writes += it })
+            val watchdog = CallOutputMuteWatchdog()
+            assertNull(watchdog.update(output))
+            output.receiveReceipt(Long.MIN_VALUE or 350L)
+            output.confirmPending(approveMute)
+            now = arrival
+            output.receiveReceipt(Long.MIN_VALUE or (arrival + 350))
+            now = 350
+            assertNull(watchdog.update(output))
+            now = 399
+            output.confirmPending(approveMute)
+            assertEquals(listOf(true), writes)
+            now = arrival + 350
+            assertEquals(output, watchdog.update(output))
+            assertTrue(output.restore())
+            output.receiveReceipt(Long.MIN_VALUE or (now + 350))
+            output.confirmPending(approveMute)
+            assertEquals(listOf(true, false), writes)
+        }
+    }
+
+    @Test fun compatibilityExpiryWinsAgainstLateOrUnverifiedReceipts() {
+        for (arrival in listOf(340L, 350L, 351L)) {
+            var now = 0L
+            var muted = false
+            val output = LocalCallMute({ now }, { true }, { muted }, { muted = it })
+            output.receiveReceipt(Long.MIN_VALUE or 350L)
+            output.confirmPending(approveMute)
+            assertTrue(muted)
+            now = arrival
+            if (arrival == 350L) output.expire()
+            output.receiveReceipt(Long.MIN_VALUE or (now + 350))
+            now = 440
+            output.receiveReceipt(Long.MIN_VALUE or 790L)
+            now = 450
+            output.expire()
+            assertTrue(output.needsRestore())
+            assertTrue(output.restore())
+            output.confirmPending(approveMute)
+            assertFalse(muted)
+        }
+    }
+
+    @Test fun compatibilityPendingRenewalCannotFollowRetiredOffer() {
+        var now = 0L
+        val writes = mutableListOf<Boolean>()
+        fun offer() = LocalCallMute({ now }, { true }, { writes.lastOrNull() == true }, { writes += it })
+        val old = offer()
+        val next = offer()
+        val watchdog = CallOutputMuteWatchdog()
+        assertNull(watchdog.update(old))
+        old.receiveReceipt(Long.MIN_VALUE or 350L)
+        old.confirmPending(approveMute)
+        now = 340
+        old.receiveReceipt(Long.MIN_VALUE or 690L)
+        assertEquals(old, watchdog.update(next))
+        assertTrue(old.restore())
+        next.receiveReceipt(Long.MIN_VALUE or 690L)
+        next.confirmPending(approveMute)
+        old.confirmPending(approveMute)
+        old.writeRestore()
+        assertEquals(listOf(true, false, true), writes)
+    }
+
+    @Test fun retiredDuringVolumeReadCannotExtendCompatibilityMuteIntoNextCall() {
+        var now = 0L
+        var current = true
+        var muted = false
+        val writes = mutableListOf<Boolean>()
+        val supervisor = CallOutputMuteWatchdog()
+        val old = LocalCallMute({ now }, { true }, {
+            if (now == 160L) current = false
+            muted
+        }, { muted = it; writes += it })
+        assertNull(supervisor.update(old))
+        old.confirm(350) { current }
+        now = 160
+        old.confirm(510) { current }
+        now = 350
+        assertEquals(old, supervisor.update(old))
+        assertTrue(old.restore())
+        val next = LocalCallMute({ now }, { true }, { muted }, { muted = it; writes += it })
+        assertNull(supervisor.update(next))
+        old.confirm(510, approveMute)
+        assertEquals(listOf(true, false), writes)
+        next.confirm(700, approveMute)
+        assertTrue(muted)
+        now = 701
+        assertEquals(next, supervisor.update(next))
+        assertTrue(next.restore())
+        next.confirm(700, approveMute)
+        assertEquals(listOf(true, false, true, false), writes)
+    }
+
+    @Test fun compatibilityRenewalsExpireOrRestoreAtHangupWithoutChangingAnExistingMute() {
+        for (hangup in listOf(false, true)) {
+            var now = 3_000L
+            var muted = false
+            val writes = mutableListOf<Boolean>()
+            val output = LocalCallMute({ now }, { true }, { muted }, { muted = it; writes += it })
+            val supervisor = CallOutputMuteWatchdog()
+            assertNull(supervisor.update(output))
+            repeat(6) {
+                output.confirm(now + 350, approveMute)
+                now += 160
+                assertNull(supervisor.update(output))
+            }
+            assertEquals(listOf(true), writes)
+            if (!hangup) {
+                now = 4_149
+                assertNull(supervisor.update(output))
+                now++
+            }
+            assertEquals(output, supervisor.update(if (hangup) null else output))
+            assertTrue(output.restore())
+            output.confirm(4_150, approveMute)
+            assertEquals(listOf(true, false), writes)
+            val alreadyMuted = LocalCallMute({ now }, { true }, { true }, { error("user mute changed") })
+            alreadyMuted.confirm(now + 650, approveMute)
+            alreadyMuted.requestRestore(retire = true)
+            assertFalse(alreadyMuted.needsRestore())
+        }
+    }
+
     @Test fun muteWatchdogExpiresWithoutPcmAndRetriesTheRetiredOwnersRestore() {
         var now = 0L
         var muted = false
@@ -1083,5 +1278,232 @@ class ShellCallAudioTest {
         } finally {
             binderThread.shutdownNow()
         }
+    }
+
+    @Test fun resolveHandsetCallDeviceFallsBackOnlyWhenNoExternalCallOutputIsActive() {
+        assertEquals(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, resolveHandsetCallDevice(
+            AudioManager.MODE_IN_CALL, AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+            speakerphoneOn = true, bluetoothScoOn = true, externalOutputPresent = true))
+        assertEquals(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, resolveHandsetCallDevice(
+            AudioManager.MODE_IN_CALL, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            speakerphoneOn = false, bluetoothScoOn = false, externalOutputPresent = false))
+        assertNull(resolveHandsetCallDevice(
+            AudioManager.MODE_IN_CALL, AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            speakerphoneOn = false, bluetoothScoOn = false, externalOutputPresent = false))
+        assertNull(resolveHandsetCallDevice(
+            AudioManager.MODE_NORMAL, null,
+            speakerphoneOn = false, bluetoothScoOn = false, externalOutputPresent = false))
+        assertEquals(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, resolveHandsetCallDevice(
+            AudioManager.MODE_IN_CALL, null,
+            speakerphoneOn = false, bluetoothScoOn = false, externalOutputPresent = false))
+        assertEquals(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, resolveHandsetCallDevice(
+            AudioManager.MODE_IN_CALL, null,
+            speakerphoneOn = true, bluetoothScoOn = false, externalOutputPresent = false))
+        assertNull(resolveHandsetCallDevice(
+            AudioManager.MODE_IN_CALL, null,
+            speakerphoneOn = false, bluetoothScoOn = true, externalOutputPresent = false))
+        assertNull(resolveHandsetCallDevice(
+            AudioManager.MODE_IN_CALL, null,
+            speakerphoneOn = true, bluetoothScoOn = false, externalOutputPresent = true))
+    }
+
+    @Test fun callOutputJournalRoundTripsVolumeReductionRecords() {
+        val disk = JournalDisk()
+        val journal = disk.open(bootCount = 6)
+        val owner = Any()
+        val reduction = CallVolumeReduction(device = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, original = 9, minimum = 1)
+        val scope = firstCall.copy(volume = reduction)
+        assertTrue(journal.dispatch(owner, scope))
+        assertEquals(CallOutputJournal.Record(CallOutputJournal.State.MUTE_UNCONFIRMED, scope), disk.open(6).current())
+        assertTrue(journal.persistFor(owner, CallOutputJournal.State.RESTORE, scope))
+        assertEquals(CallOutputJournal.Record(CallOutputJournal.State.RESTORE, scope), disk.open(6).current())
+        assertEquals(CallOutputJournal.State.CLEAR, disk.open(7).current().state)
+        assertTrue(journal.persistFor(owner, CallOutputJournal.State.CLEAR))
+        assertEquals(CallOutputJournal.State.CLEAR, disk.open(6).current().state)
+    }
+
+    @Test fun localOutputFallsBackToMinimumVolumeWhenPlatformRejectsStreamMuteAndRestores() {
+        var now = 0L
+        var device: Int? = AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+        var streamVolume = 7
+        val minimum = 1
+        val disk = JournalDisk()
+        val journal = disk.open(bootCount = 6)
+        val owner = Any()
+        val traces = mutableListOf<String>()
+        var muteAttempts = 0
+        val output = LocalCallMute(
+            elapsed = { now },
+            handsetRoute = { device != null },
+            isMuted = { false }, // Platform silently ignores ADJUST_MUTE on STREAM_VOICE_CALL.
+            setMuted = { if (it) muteAttempts++ },
+            trace = traces::add,
+            commitDispatch = { journal.commitArm(owner) },
+            cancelUndispatched = { journal.abortArm(owner) },
+            handsetDevice = { device },
+            readVolumeReduction = { dev ->
+                if (streamVolume > minimum) CallVolumeReduction(dev, streamVolume, minimum) else null
+            },
+            reduceVolume = { streamVolume = it.minimum },
+            isVolumeReduced = { streamVolume == it.minimum },
+            restoreVolume = { streamVolume = it.original },
+            persistVolume = { state, vol ->
+                when (state) {
+                    CallOutputJournal.State.MUTE_UNCONFIRMED -> journal.arm(owner, firstCall.copy(volume = vol))
+                    CallOutputJournal.State.RESTORE -> journal.persistFor(owner, state, firstCall.copy(volume = vol))
+                    CallOutputJournal.State.CLEAR -> journal.persistFor(owner, state)
+                }
+            },
+            renewVolumeScope = { vol -> journal.persistFor(owner, CallOutputJournal.State.RESTORE, firstCall.copy(volume = vol)) },
+        )
+
+        // First receipt discovers ADJUST_MUTE is ignored and clears the no-op journal record.
+        output.confirm(now + 650, approveMute)
+        assertEquals(1, muteAttempts)
+        assertEquals(7, streamVolume)
+        assertEquals(CallOutputJournal.State.CLEAR, disk.open(6).current().state)
+        assertTrue(traces.any { it.contains("mute_rejected_by_platform") })
+
+        // Next receipt engages journal-backed minimum-volume fallback without retrying ADJUST_MUTE.
+        now = 200
+        output.confirm(now + 650, approveMute)
+        assertEquals(1, muteAttempts)
+        assertEquals(1, streamVolume)
+        val recorded = disk.open(6).current()
+        assertEquals(CallOutputJournal.State.RESTORE, recorded.state)
+        assertEquals(CallVolumeReduction(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, 7, 1), recorded.scope?.volume)
+        assertTrue(traces.any { it.contains("volume_reduced device=1 from=7 to=1") })
+
+        // Switching earpiece -> speaker triggers immediate restore of earpiece volume.
+        device = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        now = 350
+        output.checkRoute()
+        assertTrue(output.needsRestore())
+        assertTrue(output.restore())
+        assertEquals(7, streamVolume)
+        assertEquals(CallOutputJournal.State.CLEAR, disk.open(6).current().state)
+        assertTrue(traces.any { it.contains("volume_restored device=1 to=7") })
+
+        // User raising volume manually supersedes the fallback and is never overwritten.
+        now = 500
+        output.confirm(now + 650, approveMute)
+        assertEquals(1, streamVolume)
+        streamVolume = 5
+        now = 700
+        output.confirm(now + 650, approveMute)
+        assertEquals(5, streamVolume)
+        assertEquals(CallOutputJournal.State.CLEAR, disk.open(6).current().state)
+        assertTrue(traces.any { it == "local_output mute_superseded" })
+    }
+
+    @Test fun localOutputLogsSpecificSkipReasonsWithoutSpamming() {
+        val traces = mutableListOf<String>()
+        val output = LocalCallMute(
+            elapsed = { 0L },
+            handsetRoute = { false },
+            isMuted = { false },
+            setMuted = {},
+            trace = traces::add,
+            handsetDevice = { null },
+            describeNonHandset = { "local_output skip_not_handset mode=2 comm_device=null" },
+        )
+        repeat(5) { output.confirm(650, approveMute) }
+        assertEquals(listOf("local_output skip_not_handset mode=2 comm_device=null"), traces)
+    }
+
+    @Test fun localOutputFallsBackToVolumeImmediatelyWhenAdjustMuteThrows() {
+        var now = 0L
+        var streamVolume = 6
+        val disk = JournalDisk()
+        val journal = disk.open(bootCount = 6)
+        val owner = Any()
+        val traces = mutableListOf<String>()
+        val output = LocalCallMute(
+            elapsed = { now },
+            handsetRoute = { true },
+            isMuted = { false },
+            setMuted = { if (it) throw SecurityException("STREAM_VOICE_CALL mute disallowed") },
+            trace = traces::add,
+            commitDispatch = { journal.commitArm(owner) },
+            cancelUndispatched = { journal.abortArm(owner) },
+            handsetDevice = { AudioDeviceInfo.TYPE_BUILTIN_EARPIECE },
+            readVolumeReduction = { dev -> CallVolumeReduction(dev, streamVolume, 1) },
+            reduceVolume = { streamVolume = it.minimum },
+            isVolumeReduced = { streamVolume == it.minimum },
+            restoreVolume = { streamVolume = it.original },
+            persistVolume = { state, vol ->
+                when (state) {
+                    CallOutputJournal.State.MUTE_UNCONFIRMED -> journal.arm(owner, firstCall.copy(volume = vol))
+                    CallOutputJournal.State.RESTORE -> journal.persistFor(owner, state, firstCall.copy(volume = vol))
+                    CallOutputJournal.State.CLEAR -> journal.persistFor(owner, state)
+                }
+            },
+            renewVolumeScope = { vol -> journal.persistFor(owner, CallOutputJournal.State.RESTORE, firstCall.copy(volume = vol)) },
+        )
+
+        output.confirm(650, approveMute)
+        assertEquals(6, streamVolume)
+        assertTrue(traces.any { it.contains("mute_rejected_by_platform fallback=volume") })
+
+        // Re-queued lease lets the next watchdog tick apply volume reduction without waiting for a new receipt.
+        now = 50
+        output.confirmPending(approveMute)
+        assertEquals(1, streamVolume)
+        assertEquals(CallOutputJournal.State.RESTORE, disk.open(6).current().state)
+        assertTrue(output.restore().also { output.requestRestore(retire = true) } || output.restore())
+        assertEquals(6, streamVolume)
+    }
+
+    @Test fun compatibilityMuteUpgradesToRtcpReceiptAndBlocksDowngrade() {
+        var now = 0L
+        val writes = mutableListOf<Boolean>()
+        val output = LocalCallMute({ now }, { true }, { writes.lastOrNull() == true }, { writes += it })
+        val watchdog = CallOutputMuteWatchdog()
+
+        // Start in compatibility mode before the first RTCP report arrives.
+        output.receiveReceipt(Long.MIN_VALUE or 350L)
+        output.confirmPending(approveMute)
+        assertEquals(listOf(true), writes)
+
+        // Verified RTCP receipt arrives before compat expiry and seamlessly extends the mute.
+        now = 250
+        output.receiveReceipt(900L)
+        output.confirmPending(approveMute)
+        now = 500
+        assertNull(watchdog.update(output))
+        assertEquals(listOf(true), writes)
+
+        // Once RTCP is confirmed, a stale compatibility receipt cannot extend or re-enable compat mode.
+        now = 900
+        assertEquals(output, watchdog.update(output))
+        assertTrue(output.restore())
+        assertEquals(listOf(true, false), writes)
+        output.receiveReceipt(Long.MIN_VALUE or (now + 350))
+        output.confirmPending(approveMute)
+        assertEquals(listOf(true, false), writes)
+    }
+
+    @Test fun compatibilityExpirySuppressesFutureCompatOnlyAndStillAllowsVerifiedRtcp() {
+        var now = 0L
+        var muted = false
+        val output = LocalCallMute({ now }, { true }, { muted }, { muted = it })
+
+        output.receiveReceipt(Long.MIN_VALUE or 350L)
+        output.confirmPending(approveMute)
+        assertTrue(muted)
+
+        // Compat lease expires -> unmuted and future compat receipts are suppressed.
+        now = 350
+        output.expire()
+        assertTrue(output.restore())
+        assertFalse(muted)
+        output.receiveReceipt(Long.MIN_VALUE or (now + 350))
+        output.confirmPending(approveMute)
+        assertFalse(muted)
+
+        // A later verified RTCP receipt still succeeds and mutes the handset.
+        output.receiveReceipt(now + 650)
+        output.confirmPending(approveMute)
+        assertTrue(muted)
     }
 }

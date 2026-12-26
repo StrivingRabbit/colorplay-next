@@ -61,6 +61,22 @@ class WifiIap2ProtocolTest {
         car.ready()
         assertFalse(second.third())
     }
+    @Test fun formattedDialIsSessionScopedAndLogsNoDestination() {
+        val car = Car(profileId = "bmw_id85")
+        car.ready()
+        fun dial(number: String) = car.message(0x415a, Iap2Csm.u8(0, 0) + Iap2Csm.string(1, number))
+        dial("+1 (555) 010-0012")
+        dial("555;010")
+        val command = car.callCommands.single()
+        assertEquals(Iap2CallCommand.Dial("+15550100012"), command.command)
+        assertTrue(command.current())
+        assertTrue(car.logs.any { "CALL-DIAL" in it && "result=parsed" in it })
+        assertTrue(car.logs.any { "invalid_fields_or_destination" in it })
+        assertFalse(car.logs.any { "555" in it && "CALL-DIAL" in it })
+        car.protocol.end()
+        assertFalse(command.current())
+    }
+
     @Test fun dtmfPreservesFirstIngressAcrossRawLinkAndControlMessageFragments() {
         for (splitControlMessage in listOf(false, true)) {
             val car = Car(profileId = "bmw_id85")
@@ -375,7 +391,9 @@ class WifiIap2ProtocolTest {
 
     @Test fun wifiSubscriptionsWorkWithoutRequestingHotspotCredentials() {
         val car = Car(window = 5)
-        car.ready(vehicleMessagesWithWifiRequest + vehicleComponent(3))
+        val receiveWithCallState = Iap2Csm.u16(6, 0xa101) +
+            Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0xa1.toByte(), 0, 0x57, 0x02, 0x41, 0x55))
+        car.ready(receiveWithCallState + vehicleComponent(3))
         assertFalse(car.authenticationOutput.any { it.messageId == 0x5702 })
         assertTrue(car.protocol.ready)
         assertTrue(car.message(0xaa03, Iap2Csm.param(0, ByteArray(64))).isEmpty())
@@ -393,6 +411,18 @@ class WifiIap2ProtocolTest {
         assertFalse(car.protocol.failed)
         car.ready(receivesWifiConfigurationRequest)
         assertFalse(car.authenticationOutput.any { it.messageId == 0x5702 })
+    }
+
+    @Test fun wifiCallStateReplyFollows0x1d01ReceiveDeclaration() {
+        val car = Car(window = 5)
+        car.ready(vehicleMessagesWithWifiRequest + vehicleComponent(3))
+        assertTrue(car.message(0x4154).isEmpty())
+        val withCall = Iap2Csm.u16(6, 0xa101) +
+            Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0xa1.toByte(), 0, 0x41, 0x55))
+        assertEquals(listOf(0x1d02), car.message(0x1d01, withCall + vehicleComponent(3)).map { it.messageId })
+        assertEquals(listOf(0x4155), car.message(0x4154).map { it.messageId })
+        car.ready()
+        assertEquals(listOf(0x4155), car.message(0x4154).map { it.messageId })
     }
 
     @Test fun wifiNeverRequestsHotspotCredentialsRegardlessOfTheDeclaration() {
@@ -759,7 +789,7 @@ class WifiIap2ProtocolTest {
             deviceUuidProfileId.ifEmpty { profileId } == "bmw_id85"
         val protocol = WifiIap2Protocol(deviceId, { logs += it }, { size -> ByteArray(size) { 7 } },
             verifyAccessory = verifyAccessory, navigationEnabled = { navigationAllowed }, navigationCue = { navigationCue }, deviceName = deviceName,
-            onMediaKey = { usage, current -> mediaKeys += usage; mediaKeyAuthorizations += current },
+            onMediaKey = { usage, _, current -> mediaKeys += usage; mediaKeyAuthorizations += current },
             onSeek = { position, track, current -> seekCommands += Triple(position, track, current) },
             nowPlayingProvider = { nowPlaying }, onVehicleStatus = vehicleUpdates::add, profileId = profileId,
             onVehicleLocation = { locationUpdates.add(it) }, onWheelSpeed = { wheelSpeedUpdates.add(it) },
@@ -897,10 +927,12 @@ class WifiIap2ProtocolTest {
         assertFalse(car.protocol.ready)
         assertEquals("IDENTIFICATION", car.protocol.diagnosticPhase)
 
-        val identified = car.message(0x1d01, vehicleMessages + vehicleComponent(3)).map { it.messageId }
+        val vehicleAndCallMessages = Iap2Csm.u16(6, 0xa101) +
+            Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0xa1.toByte(), 0, 0x41, 0x55))
+        val identified = car.message(0x1d01, vehicleAndCallMessages + vehicleComponent(3)).map { it.messageId }
         assertEquals(listOf(0x1d02, 0x4e0c, 0xa100, 0x4e0a, 0x4e09, 0x4e0b, 0x4155), identified)
         assertTrue(car.protocol.ready)
-        assertEquals(listOf(0x1d02), car.message(0x1d01, vehicleMessages + vehicleComponent(3)).map { it.messageId })
+        assertEquals(listOf(0x1d02), car.message(0x1d01, vehicleAndCallMessages + vehicleComponent(3)).map { it.messageId })
         assertTrue(car.protocol.ready)
 
         assertEquals(listOf(0x1d00), car.start().map { it.messageId })
@@ -1228,13 +1260,28 @@ class WifiIap2ProtocolTest {
         assertFalse(car.protocol.tryQueueStartupDetect { attempts++; false })
         assertEquals(1, attempts)
         assertTrue(car.protocol.tryQueueStartupDetect { true })
-        assertTrue(car.protocol.feed(Iap2LinkEngine.MARKER, car.time++).isEmpty())
+        assertArrayEquals(Iap2LinkEngine.MARKER, car.protocol.feed(Iap2LinkEngine.MARKER, car.time++))
         car.protocol.screenSetupAccepted()
         assertFalse(car.protocol.tryQueueStartupDetect { true })
         val reinvited = Car(profileId = "audi_mib3")
         assertFalse(reinvited.protocol.tryQueueStartupDetect { true })
         reinvited.protocol.screenSetupAccepted()
         assertTrue(reinvited.protocol.tryQueueStartupDetect { true })
+    }
+
+    @Test fun audiDetectSplitAcrossSetupReplacesTheStartupProbeAndDoesNotRestartSyn() {
+        val car = Car(profileId = "audi_mib3")
+        val marker = Iap2LinkEngine.MARKER
+        assertTrue(car.protocol.feed(marker.copyOf(3), car.time++).isEmpty())
+        car.protocol.screenSetupAccepted()
+        assertFalse(car.protocol.tryQueueStartupDetect { true })
+        assertArrayEquals(marker, car.protocol.feed(marker.copyOfRange(3, marker.size), car.time++))
+        assertFalse(car.protocol.tryQueueStartupDetect { true })
+        val sync = Iap2LinkEngine.SynchronizationPayload(5, 2048, 3000, 30, 700, 3,
+            listOf(Iap2LinkEngine.SessionDescriptor(car.controlSession, 0, 2)))
+        val response = car.feed(packet(0x80, car.sequence, 0, body = sync.encode())).single()
+        assertTrue(car.protocol.feed(marker, car.time++).isEmpty())
+        assertEquals(listOf(0x1d00), messages(car.feed(packet(0x40, car.sequence, response.seq))).map { it.messageId })
     }
 
     @Test fun audiMib3KeepsAnEarlySynSplitAcrossScreenSetupWithoutSendingDetect() {
@@ -1376,7 +1423,10 @@ class WifiIap2ProtocolTest {
         }
         assertTrue(car.wheelSpeedUpdates.isEmpty())
         car.message(0xfffb, speed)
-        assertEquals(1.250, checkNotNull(car.wheelSpeedUpdates.single()).metersPerSecond, 0.0)
+        val latest = checkNotNull(car.wheelSpeedUpdates.single())
+        assertEquals(1.250, latest.metersPerSecond, 0.0)
+        assertEquals('R', latest.gear)
+        assertEquals(1_250L, latest.sampleTimeMillis)
         assertTrue(car.locationUpdates.isEmpty())
         assertTrue(car.logs.any { "fixValid=false wheelSpeedValid=true wheelSpeedMps=1.25" in it })
         assertFalse(car.logs.any { "PASCD," in it })
@@ -1399,11 +1449,17 @@ class WifiIap2ProtocolTest {
         car.ready(locationMessages + locationComponent(17, 18, 20))
         car.message(0xfffb, fix + speed)
         assertNotNull(car.locationUpdates.last())
-        assertEquals(0.0, checkNotNull(car.wheelSpeedUpdates.last()).metersPerSecond, 0.0)
+        val parked = checkNotNull(car.wheelSpeedUpdates.last())
+        assertEquals(0.0, parked.metersPerSecond, 0.0)
+        assertEquals('P', parked.gear)
+        assertEquals(17_877_252L, parked.sampleTimeMillis)
+        assertNotNull(parked.subscription)
+        assertSame(parked.subscription, car.locationUpdates.last()?.subscription)
         car.message(0xfffb, Iap2Csm.string(0, "\$GPRMC,225834.00,V,,,,,,,060813,,,N*7B"))
         assertNull(car.locationUpdates.last())
         assertNotNull(car.wheelSpeedUpdates.last())
         car.message(0xfffb, fix)
+        assertSame(parked.subscription, car.locationUpdates.last()?.subscription)
         car.time += 5_001
         car.protocol.advance(car.time)
         assertNull(car.wheelSpeedUpdates.last())
@@ -1413,13 +1469,29 @@ class WifiIap2ProtocolTest {
         car.ready(locationMessages + locationComponent(17))
         assertNull(car.wheelSpeedUpdates.last())
         assertNull(car.locationUpdates.last())
+        car.message(0xfffb, fix)
+        assertNotSame(parked.subscription, checkNotNull(car.locationUpdates.last()).subscription)
+    }
+
+    private fun sentence(payload: String): ByteArray {
+        val checksum = payload.fold(0) { sum, char -> sum xor char.code }
+        return Iap2Csm.string(0, "\$$payload*" + checksum.toString(16).padStart(2, '0'))
+    }
+
+    @Test fun lateReverseCannotReplaceAPendingStopBeforeCollection() {
+        val car = Car()
+        car.ready(locationMessages + locationComponent(20))
+        val reverse = sentence("PASCD,1.000,C,R,0,1,0.10,1.250")
+        val stop = sentence("PASCD,1.000,C,P,0,1,0.26,0.000")
+        car.message(0xfffb, reverse + stop + reverse)
+        val parked = checkNotNull(car.wheelSpeedUpdates.last())
+        assertEquals('P', parked.gear)
+        assertEquals(1260L, parked.sampleTimeMillis)
+        car.message(0xfffb, reverse)
+        assertSame(parked, car.wheelSpeedUpdates.last())
     }
 
     @Test fun locationMergesEquivalentUtcPrecisionInEitherOrder() {
-        fun sentence(payload: String): ByteArray {
-            val checksum = payload.fold(0) { sum, char -> sum xor char.code }
-            return Iap2Csm.string(0, "\$$payload*" + checksum.toString(16).padStart(2, '0'))
-        }
         for (ggaFirst in listOf(true, false)) {
             val car = Car()
             car.ready(locationMessages + locationComponent(17, 18))
@@ -2144,7 +2216,7 @@ class WifiIap2ProtocolTest {
 
     @Test fun largeHudBatchObservesCapacityAndOnlyFinishesTheStartedCsmAfterStop() {
         val car = Car(packetLength = 32, profileId = "bmw_id85")
-        val receive = Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2, 0x52, 4))
+        val receive = Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2, 0x52, 4, 0x41, 0x55))
         car.ready(receive)
         car.nativeCapacity = 5
         car.navigationAllowed = true
@@ -2233,7 +2305,7 @@ class WifiIap2ProtocolTest {
 
     @Test fun localRouteStopFinishesTheStartedHudMessageWithoutAnOldArrowReference() {
         val car = Car(packetLength = 32, profileId = "bmw_id85", managedWrites = true)
-        val receive = Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2, 0x52, 4))
+        val receive = Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2, 0x52, 4, 0x41, 0x55))
         car.ready(receive)
         car.navigationAllowed = true
         car.navigationCue = io.github.hypercar.navigation.NavigationCue("左转", 1, 100, remainingDistanceMeters = 3500, estimatedArrivalEpochSeconds = 2_000_000,
@@ -2245,14 +2317,20 @@ class WifiIap2ProtocolTest {
         car.protocol.socketWriteFinished(ticket, car.time)
         car.navigationAllowed = false
         val output = mutableListOf(started)
+        var idleStatusStarted = false
         repeat(45) {
             output += car.feed(packet(0x40, car.sequence, car.ack))
             for (write in car.protocol.takeSocketWrites()) {
-                assertFalse(write.cancellable)
+                // Started 0x5204 continuations are never cancellable; the only cancellable
+                // write in this window is the fresh-subscription idle 0x5201 start.
+                if (write.cancellable) idleStatusStarted = true
                 car.protocol.socketWriteFinished(write.ticket, car.time)
             }
         }
-        assertEquals(listOf(0x5204), messages(output).map { it.messageId })
+        assertTrue(idleStatusStarted)
+        val emitted = messages(output)
+        assertEquals(listOf(0x5204, 0x5201), emitted.map { it.messageId })
+        assertArrayEquals(byteArrayOf(0), Iap2Csm.parseParams(emitted.last().body).single { it.id == 1 }.value)
         assertTrue(car.cancelledWrites.isEmpty())
     }
 
@@ -2655,7 +2733,7 @@ class WifiIap2ProtocolTest {
 
     @Test fun aStartedCsmAndControlResponseDrainWhileNewBulkStartsArePaused() {
         val car = Car(packetLength = 32, profileId = "bmw_id85", managedWrites = true)
-        val receive = Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2, 0x52, 4))
+        val receive = Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2, 0x52, 4, 0x41, 0x55))
         car.ready(receive)
         car.navigationAllowed = true
         car.navigationCue = io.github.hypercar.navigation.NavigationCue("左转", 1, 100, remainingDistanceMeters = 3500, estimatedArrivalEpochSeconds = 2_000_000,
@@ -3073,6 +3151,8 @@ class WifiIap2ProtocolTest {
             val echo = car.feed(packet(0x80, car.sequence, 0, body = offer.encode())).single()
             assertEquals(if (accepted) sessions else listOf(control, file),
                 Iap2LinkEngine.SynchronizationPayload.decode(echo.body)?.sessions)
+            val replyLog = car.logs.single { it.startsWith("LINK ID9 SYN|ACK reply_sessions=") }
+            assertEquals(accepted, "234/2/1" in replyLog)
             val data = packet(0x40, car.sequence + 1, echo.seq, ea.id, Iap2Csm.encode(0x1d01))
             val first = messages(car.feed(data))
             if (accepted) {

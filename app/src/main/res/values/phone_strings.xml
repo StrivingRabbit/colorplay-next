@@ -181,11 +181,18 @@
     <string name="phone_export">"Export"</string>
     <string name="phone_clear_log">"Clear"</string>
     <string name="phone_feedback">"Feedback"</string>
-    <string name="phone_feedback_opened">"The full log is on your clipboard. Sign in to GitHub, paste it at the end of the issue, and select Submit. You can also attach the exported .txt file."</string>
-    <string name="phone_feedback_no_browser">"The full log is on your clipboard. No app could open the link. Go to github.com/%1$s/issues, open a new issue, and paste the log."</string>
+    <string name="phone_feedback_opened">"Attach the latest TXT log from Downloads/HyperCar. If uploads fail, paste the copied excerpt."</string>
+    <string name="phone_feedback_no_browser">"Visit github.com/%1$s/issues and attach the latest TXT log or paste the copied excerpt."</string>
     <string name="phone_exported_to">"Exported to "</string>
     <string name="phone_no_logs_yet">"No logs yet"</string>
     <string name="phone_empty_log_hint">"Connect to a head unit to see the connection log here."</string>
+    <string name="phone_log_search_placeholder">"Search logs (e.g. AUDIO, IAP2, ERROR)"</string>
+    <string name="phone_log_filter_all">"All"</string>
+    <string name="phone_log_filter_error">"Errors"</string>
+    <string name="phone_log_filter_warn">"Warnings"</string>
+    <string name="phone_log_no_matches">"No matching log entries"</string>
+    <string name="phone_log_line_copied">"Log line copied"</string>
+    <string name="phone_log_scroll_top">"Jump to latest"</string>
     <string name="phone_current_projection_target">"Current projection target"</string>
     <string name="phone_disconnect_to_change_target">"End the current session to switch projection targets."</string>
     <string name="phone_use">"Use %1$s"</string>
@@ -268,7 +275,7 @@
     <string name="phone_choose_a_setting">"Choose a setting"</string>
     <string name="phone_car_settings_summary">"Head unit profile, target device, and automatic connection"</string>
     <string name="phone_display_settings_summary">"Projection source, audio format, and display settings"</string>
-    <string name="phone_selected_apps_count">"HyperCar interface only · Selected apps: %1$s"</string>
+    <string name="phone_selected_apps_count">"%1$s selected · Open from More apps on the head unit"</string>
     <string name="phone_appearance_settings_summary">"Follow system or choose Liquid Glass Light or Dark"</string>
     <string name="phone_permission_settings_summary">"System permissions, background operation, and Shizuku access"</string>
     <string name="phone_advanced_settings_summary">"Startup updates, manual Bluetooth address and pairing reset"</string>
@@ -397,6 +404,15 @@
     <string name="phone_open_baidu_carlife">"Open Baidu CarLife+ (standalone)"</string>
     <string name="phone_carlife_wireless_instructions">"Open wireless CarLife+ in the phone’s vehicle connectivity app, start connecting, and leave the page open. HyperCar will connect automatically."</string>
     <string name="phone_carwith_scaling_hint">"%1$s scales to fit the head unit screen, stretching as needed. The source supports up to 2560×2560 without manual configuration."</string>
+    <string name="phone_short_video_keys">Short video controls</string>
+    <string name="phone_short_video_keys_hint">Use previous and next for short videos only when a supported app is in the foreground on the projected display. Requires Shizuku to be running and authorized. Use only while parked.</string>
+    <string name="phone_projection_force_fill">Force full screen</string>
+    <string name="phone_projection_force_fill_hint">Leave off if the screen already fills automatically. Use only for unwanted borders. May stretch the image and increase power use. Applies to Car+, CarWith and CarLife+ on the next connection.</string>
+    <string name="phone_projection_fill_insufficient">Based on the last display settings, the phone may lack hardware decoding or encoding support. Forcing full screen may cause stuttering or put audio and video out of sync. We recommend leaving it off.</string>
+    <string name="phone_projection_fill_limited">The phone may struggle to transcode at the display resolution. Forcing full screen may cause stuttering or put audio and video out of sync. We recommend leaving it off.</string>
+    <string name="phone_projection_fill_unknown">We cannot confirm that the phone can transcode smoothly at the display resolution. Forcing full screen may cause stuttering or put audio and video out of sync. Continue?</string>
+    <string name="phone_projection_fill_warning">Leave off if the screen already fills automatically. If transcoding is needed, the extra processing may cause stuttering or put audio and video out of sync. Continue?</string>
+    <string name="phone_projection_fill_confirm">Enable anyway</string>
     <string name="phone_hypercar_authorization_needed">"Authorize Shizuku under Permissions and background to use the HyperCar interface."</string>
     <string name="phone_hypercar_display_hint">"The HyperCar interface uses the display settings below."</string>
     <string name="phone_carwith_unavailable">"Enable CarWith or Car+ on this phone to use this projection source."</string>
@@ -434,6 +450,9 @@
     <string name="phone_calls_require_shizuku">"Start Shizuku and authorize HyperCar to use the head unit for calls."</string>
     <string name="phone_hypercar_calls_hint">"Use the head unit speakers and microphone. Requires compatible devices and Shizuku authorization. The HyperCar UI offers experimental WeChat calls on Android 17 and later. Applies at the next connection."</string>
     <string name="phone_carlife_calls_experimental">"CarLife+ calls (experimental)"</string>
+    <string name="phone_carplus_calls">"Car+ calls"</string>
+    <string name="phone_xiaomi_calls">Xiaomi CarWith calls</string>
+    <string name="phone_carplus_calls_hint">"Route cellular calls through the head unit for this profile only. Voice assistant and maps are unaffected. Requires Shizuku authorization. Applies on next connection."</string>
     <string name="phone_carlife_calls_hint">"Use the head unit speakers and microphone for cellular calls. Start and authorize Shizuku first. Applies at the next connection."</string>
     <string name="phone_open_vehicle_connectivity">"Open vehicle connectivity"</string>
     <string name="phone_open_jovi_wireless">"Open Jovi wireless connection"</string>
@@ -473,9 +492,9 @@
     <string name="phone_display_details">"%1$s × %2$s · %3$s fps (%4$s)"</string>
     <string name="phone_brand_yadea">Yadea</string>
     <string name="phone_feedback_title">"[Feedback] %1$s · %2$s · %3$s"</string>
-    <string name="phone_feedback_body">"**Environment**\n- HyperCar: %1$s\n- Device: %2$s\n- Head unit: %3$s (profile %4$s)\n\n**Issue**: &lt;!-- Describe the connection, missing icon, blank screen, touch, or audio issue. --&gt;\n\n**Logs**: Paste the full log from the clipboard at the end, or attach the exported .txt file.\n\n&gt; The log may contain the head unit name, Wi-Fi SSID, and Bluetooth MAC address. You can redact these before submitting."</string>
+    <string name="phone_feedback_body">"**Environment**\n- HyperCar: %1$s\n- Device: %2$s\n- Head unit: %3$s (profile %4$s)\n\n**Issue**: &lt;!-- Describe the connection, missing icon, blank screen, touch, or audio issue. --&gt;\n\n**Logs**: Please attach the latest .txt log from Downloads/HyperCar to help diagnose the issue. If you cannot upload it, paste the log excerpt from your clipboard.\n\n&gt; The log may contain the head unit name, Wi-Fi SSID, and Bluetooth MAC address. You can redact these before submitting."</string>
     <string name="phone_feedback_compact_device">"%1$s | Android %2$s (SDK %3$d)"</string>
-    <string name="phone_feedback_compact_body">"**Environment**\n- HyperCar: %1$s\n- Device: %2$s\n- Head unit: %3$s (profile %4$s)\n\n**Logs**: Paste the log from the clipboard or attach the exported .txt file."</string>
+    <string name="phone_feedback_compact_body">"**Environment**\n- HyperCar: %1$s\n- Device: %2$s\n- Head unit: %3$s (profile %4$s)\n\n**Issue**: \n\n**Logs**: Please attach the latest .txt log from Downloads/HyperCar to help diagnose the issue. If you cannot upload it, paste the log excerpt from your clipboard.\n\n&gt; Redact private information before submitting."</string>
     <string name="phone_feedback_product">", product=%1$s"</string>
     <string name="phone_feedback_build">" (build %1$s)"</string>
     <string name="phone_feedback_device_summary">"%1$s (device=%2$s%3$s) | Android %4$s (SDK %5$d) | System version %6$s%7$s"</string>
@@ -488,9 +507,7 @@
     <string name="phone_no_developer_options">No developer options available</string>
     <string name="phone_car_ringtone">Car ringtone</string>
     <string name="phone_car_ringtone_hint">Play a built-in ringtone on supported receivers, even when the phone is silent or vibrating. The HyperCar UI also supports incoming WeChat calls with notification access. Applies at the next connection.</string>
-    <string name="phone_voice_assistant">Voice assistant (HyperCar UI)</string>
-    <string name="phone_voice_assistant_summary">Car mic, cloud speech recognition &amp; AI</string>
-    <string name="phone_voice_mode_title">Assistant mode</string>
+    <string name="phone_voice_mode_title">Voice assistant</string>
     <string name="phone_voice_mode_hint">Applies only to the self-rendered HyperCar UI. Phone mic and Wake XiaoDe use the phone microphone; Cloud AI prefers the car microphone (with automatic phone mic fallback) and speaks back through the car audio channel. Takes effect on the next connection.</string>
     <string name="phone_voice_mic_missing_hint">Microphone permission is not granted yet. Required for phone mic recognition and car-mic fallback.</string>
     <string name="phone_voice_grant_microphone">Grant Microphone Permission</string>
@@ -523,4 +540,15 @@
     <string name="phone_enter_mac_manually">"Enter MAC manually…"</string>
     <string name="phone_manual_target_hint">"Enter the Bluetooth MAC and name shown in Android Bluetooth settings."</string>
     <string name="phone_manual_target_name">"Head unit name (e.g. BMW X6 ID8.5)"</string>
+    <string name="phone_amap_auto_gps">Send vehicle GPS and wheel speed to AMap Auto</string>
+    <string name="phone_amap_auto_gps_hint">Uses available vehicle signals in the custom UI. Enable back-end fusion in AMap Auto (see the 9.5 guide). ColorPlay Next leaves Android location and AMap permissions unchanged.</string>
+    <string name="phone_car_map_pending">The new default map will apply on the next connection. Your current navigation stays active.</string>
+    <string name="phone_car_ui">Car UI</string>
+    <string name="phone_car_ui_summary">Default apps, music card, projection apps, voice assistant</string>
+    <string name="phone_default_apps">Default apps</string>
+    <string name="phone_instrument_music">Instrument music</string>
+    <string name="phone_instrument_music_hint">Requires track subscriptions. Lyrics shows the current line and title. Mixed shows the title and current line. Shared displays may change too. Standard fields return when lyrics are unavailable. Disconnect to change.</string>
+    <string name="phone_instrument_standard">Standard</string>
+    <string name="phone_instrument_lyrics">Lyrics</string>
+    <string name="phone_instrument_mixed">Mixed</string>
 </resources>

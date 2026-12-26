@@ -1,5 +1,6 @@
 package io.github.hypercar.core
 
+import io.github.hypercar.session.AsyncLogcat
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -149,22 +150,9 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                 lifecycle.acquire()
                 pair.lease.set(true)
                 if (pair.closed) return@Thread
-                val format = MediaFormat.createVideoFormat(outputMime, targetWidth, targetHeight).apply {
-                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_PROFILE, if (outputHevc) MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
-                        else MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                    setInteger(MediaFormat.KEY_BIT_RATE, (targetWidth.toLong() * targetHeight * fps / 12).coerceIn(4_000_000, 24_000_000).toInt())
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                    setInteger(MediaFormat.KEY_PRIORITY, 0)
-                    setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
-                }
-                val decoderFormat = MediaFormat.createVideoFormat(sourceMime, width, height).apply {
+                val format = VideoHardwareCapabilities.transcodeFormat(true, outputMime, targetWidth, targetHeight, fps)
+                val decoderFormat = VideoHardwareCapabilities.transcodeFormat(false, sourceMime, width, height, fps).apply {
                     setByteBuffer("csd-0", ByteBuffer.wrap(csd))
-                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
-                    setInteger(MediaFormat.KEY_PRIORITY, 0)
-                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
                 val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
                 fun hardware(mime: String, encode: Boolean, f: MediaFormat): List<MediaCodecInfo> {
@@ -176,10 +164,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                     }
                     return rankTranscodeComponents(candidates) { item ->
                         runCatching {
-                            val caps = item.getCapabilitiesForType(mime)
-                            if ((encode && MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface !in caps.colorFormats) ||
-                                !caps.isFormatSupported(f)) HardwareVideoSupport.UNSUPPORTED
-                            else VideoHardwareCapabilities.realtimeSupport(caps.videoCapabilities, codecWidth, codecHeight, fps)
+                            VideoHardwareCapabilities.transcodeSupport(item, mime, f, fps)
                         }.getOrDefault(HardwareVideoSupport.UNSUPPORTED)
                     }.also {
                         if (it.isEmpty()) throw TranscodeHardwareUnavailable(
@@ -213,7 +198,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                     resetEncoder = pair::cleanupEncoder,
                     resetDecoder = pair::cleanupDecoder,
                 ) ?: return@Thread
-                android.util.Log.i("HyperCar-Transcode", "hardware ${dec.name} ${width}x$height -> GPU full-screen stretch/sharpen -> ${enc.name} ${targetWidth}x$targetHeight@$fps")
+                AsyncLogcat.i("HyperCar-Transcode", "hardware ${dec.name} ${width}x$height -> GPU full-screen stretch/sharpen -> ${enc.name} ${targetWidth}x$targetHeight@$fps")
                 if (!pair.closed) pair.startWorkers(width, height, viewport, fill)
               } catch (error: Throwable) {
                 if (!pair.closed) pair.failure.compareAndSet(null, error)
@@ -242,7 +227,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                 skipped += pending.size; pending.clear(); pendingBytes = 0
                 if (!hasIdr(data)) {
                     awaitingIdr = true; keyframeNeeded.set(true); skipped++
-                    android.util.Log.w("HyperCar-Transcode", "input burst exceeded bound; retire pending references and request fresh source IDR")
+                    AsyncLogcat.w("HyperCar-Transcode", "input burst exceeded bound; retire pending references and request fresh source IDR")
                     return
                 }
             }
@@ -298,6 +283,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
     }
     private fun startWorkers(width: Int, height: Int, viewport: TranscodeRect?, fill: Boolean) {
         decodeThread = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
             try {
                 val dec = checkNotNull(decoder)
                 val decoded = MediaCodec.BufferInfo()
@@ -317,7 +303,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                             value(MediaFormat.KEY_CROP_RIGHT), value(MediaFormat.KEY_CROP_BOTTOM),
                         ) ?: assumed
                         content = viewport.forSource(visible, fill)
-                        android.util.Log.i("HyperCar-Transcode", "decoder visible=$visible content=$content fill=$fill")
+                        AsyncLogcat.i("HyperCar-Transcode", "decoder visible=$visible content=$content fill=$fill")
                     }
                     if (index >= 0) {
                         check(decoded.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM == 0) { "Unexpected decoder EOS" }
@@ -347,6 +333,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
             }
         }, "CarWithDecode").apply { isDaemon = true }
         encodeThread = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
             try {
                 // Keep draining during close until the decoder releases the Surface producer.
                 var closingAt = 0L
@@ -370,7 +357,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                     if (System.nanoTime() - lastMetrics > 2_000_000_000L) {
                         lastMetrics = System.nanoTime()
                         synchronized(pending) {
-                            android.util.Log.i("HyperCar-Transcode", "units in=$queued decoded=$decoded rendered=$rendered encoded=$encoded retiredBeforeIdr=$skipped pending=${pending.size}/$pendingBytes")
+                            AsyncLogcat.i("HyperCar-Transcode", "units in=$queued decoded=$decoded rendered=$rendered encoded=$encoded retiredBeforeIdr=$skipped pending=${pending.size}/$pendingBytes")
                         }
                     }
                 }

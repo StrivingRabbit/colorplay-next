@@ -21,6 +21,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -46,12 +47,16 @@ internal fun ProjectionAppsDialog(onClose: () -> Unit) {
         value = withContext(Dispatchers.IO) { runCatching { ProjectionApps.candidates(context) } }
     }
     val candidates = loaded?.getOrNull()
-    val unavailable = if (candidates == null) emptySet()
+    val unavailable = remember(candidates, selected) {
+        if (candidates == null) emptySet()
         else selected - candidates.map { it.packageName }.toSet()
+    }
     val query = search.trim()
-    val visible = (candidates.orEmpty() + unavailable.sorted().map { ProjectionApps.Candidate(it, it) })
-        .filter { it.label.contains(query, ignoreCase = true) || it.packageName.contains(query, ignoreCase = true) }
-        .sortedBy { it.packageName !in selected }
+    val visible = remember(candidates, unavailable, selected, query) {
+        (candidates.orEmpty() + unavailable.sorted().map { ProjectionApps.Candidate(it, it) })
+            .filter { it.label.contains(query, ignoreCase = true) || it.packageName.contains(query, ignoreCase = true) }
+            .sortedBy { it.packageName !in selected }
+    }
     GlassBottomSheet(onDismissRequest = onClose) {
         Text(stringResource(R.string.phone_projection_apps), style = MaterialTheme.typography.titleLarge)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -68,6 +73,28 @@ internal fun ProjectionAppsDialog(onClose: () -> Unit) {
                         val detail = if (app.packageName in unavailable) stringResource(R.string.phone_app_currently_unavailable) else app.packageName
                         ProjectionAppOption(app.label, detail, app.packageName in selected) {
                             CarUiSettings.updateProjectionPackage(app.packageName, it)
+    val visible = (candidates.orEmpty() + unavailable.sorted().map { ProjectionApps.Candidate(it, it) })
+        .filter { it.label.contains(query, ignoreCase = true) || it.packageName.contains(query, ignoreCase = true) }
+        .sortedBy { it.packageName !in selected }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(stringResource(R.string.phone_projection_apps)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.phone_projection_apps_hint),
+                    color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.phone_projection_apps_search)) }, singleLine = true)
+                when {
+                    loaded == null -> Text(stringResource(R.string.phone_loading_installed_apps))
+                    candidates == null -> Text(stringResource(R.string.phone_projection_apps_load_failed))
+                    visible.isEmpty() -> Text(stringResource(R.string.phone_no_matching_apps))
+                    else -> LazyColumn(Modifier.fillMaxWidth().heightIn(max = 350.dp)) {
+                        items(visible, key = { it.packageName }) { app ->
+                            val detail = if (app.packageName in unavailable) stringResource(R.string.phone_app_currently_unavailable) else app.packageName
+                            ProjectionAppOption(app.label, detail, app.packageName in selected) {
+                                CarUiSettings.updateProjectionPackage(app.packageName, it)
+                            }
                         }
                     }
                 }

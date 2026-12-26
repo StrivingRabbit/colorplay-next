@@ -2,6 +2,7 @@ package io.github.hypercar.core
 
 import io.github.hypercar.settings.VideoEncodingPlan
 import io.github.hypercar.settings.VideoHardwareCapabilities
+import io.github.hypercar.settings.SettingsStore
 
 /**
  * Rust 核心层 JNI 桥（libhypercar_core.so）。
@@ -51,7 +52,8 @@ object RustCoreBridge {
         fun onCarWithReopenForEngine(attempt: Long, startup: Boolean, ticket: Long, hintOwner: Long) {}
         fun onPipeline(json: String) {}
         fun onEventChannel(rtsp: Long, uptime: Long, cause: String, videoTcp: String) {}
-        fun onCarLifeMedia(json: String) {}
+        fun onCarLifeMedia(json: String, artwork: ByteArray? = null) {}
+        fun onCarLifeStatus(status: Int) {}
         fun onCarWithNavigation(token: Long, json: String) {
             io.github.hypercar.navigation.CarWithNavigation.receive(token, json)
         }
@@ -61,9 +63,11 @@ object RustCoreBridge {
 
         /** 车机日夜模式（AirPlay setNightMode）：true = 夜间。 */
         fun onNightMode(night: Boolean)
+        fun prepareCarWithDialer(): java.util.function.BooleanSupplier? = null
         fun onReceiverUi(kind: String, payload: String) {}
         /** Consumer media usage, or a CarConsoleKey event when the projected source is the local UI. */
         fun onMediaKey(usage: Int) {}
+        fun prepareSamsungTrack(usage: Int, receivedNs: Long, ticket: Long): Runnable? = null
         fun prepareMediaKey(usage: Int): () -> Unit = { onMediaKey(usage) }
         /** Called at native receipt, before the input queue; running the result delivers it later. */
         fun prepareMediaKeyInput(usage: Int): Runnable = prepareMediaKey(usage).let { action -> Runnable { action() } }
@@ -126,6 +130,11 @@ object RustCoreBridge {
     external fun nativeFlushMediaDiagnosticsForExport()
 
     fun clusterMapAvailable(w: Int, h: Int) = ClusterMapEncoder.available(w, h)
+    fun mhi2qClusterFps() = io.github.hypercar.session.HyperCarRepo.mhi2qClusterFps
+    fun mhi2qZoomAttempt() = io.github.hypercar.session.HyperCarRepo.mhi2qZoomAttempt
+    fun mhi2qZoom(direction: Int, attempt: Long, token: Long) =
+        io.github.hypercar.carui.MapPreview.queueMhi2qZoom(direction, attempt, token)
+    external fun nativeMhi2qZoomCurrent(token: Long): Boolean
     fun clusterMapCapable() = ClusterMapEncoder.capable()
     fun clusterMapObservation() = ClusterMapEncoder.mapObservation()
     fun clusterMapForegroundEntry() = ClusterMapEncoder.foregroundEntry()
@@ -181,7 +190,8 @@ object RustCoreBridge {
 
     // JNI asks only when a cached or live receiver viewport becomes available.
     private fun resolveCarWithSourceMode(width: Int, height: Int, fps: Int): IntArray {
-        val mode = VideoHardwareCapabilities.carWithSourcePlan(VideoEncodingPlan(width, height, fps, 160))
+        val hardware = VideoHardwareCapabilities.forProjection(SettingsStore.projectionForceFill)
+        val mode = hardware.carWithSourcePlan(VideoEncodingPlan(width, height, fps, 160))
         return intArrayOf(mode.width, mode.height, mode.fps)
     }
 
@@ -213,6 +223,9 @@ object RustCoreBridge {
 
     /** Capture the native engine generation; zero means no input receiver. */
     external fun nativeVoiceKeyToken(): Long
+    // Null consumes the ticket for MediaSession. Native writes must retain the idle guard.
+    external fun nativeFinishSamsungTrack(attempt: Long, ticket: Long, idle: java.util.function.BooleanSupplier?): Boolean
+    external fun nativeSendTrackKey(token: Long, usage: Int, wifiIap2: Boolean, receivedNanos: Long): Boolean
     external fun nativeCancelMicrophone(token: Long): Boolean
     external fun nativeStartSelfVoice(owner: Long, token: Long): Boolean
     external fun nativeStartVoiceAudio(owner: Long, rate: Int, channels: Int): Boolean
@@ -275,7 +288,7 @@ object RustCoreBridge {
     external fun nativeStartNavigationAudio(rate: Int, channels: Int)
     external fun nativeSetCarRingtone(state: Long): Boolean
     external fun nativeCallAudioArmed(token: Long): Boolean
-    external fun nativeOfferCallAudio(token: Long, attempt: Long, rate: Int, socketFd: Int): Boolean
+    external fun nativeOfferCallAudio(token: Long, attempt: Long, rate: Int, socketFd: Int, muteCompat: Boolean): Boolean
     external fun nativeTryCallOutputJournalLock(fd: Int): Boolean
 
     /** The registered shell journal retains this shared selector until the UserService exits. */

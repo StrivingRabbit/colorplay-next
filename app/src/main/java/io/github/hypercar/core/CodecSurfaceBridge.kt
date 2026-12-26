@@ -49,6 +49,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     private var projectionPendingAtNs = 0L
     private var projectionTimestampNs = 0L
     private val touchFramePriority = MapTouchFramePriority()
+    private val clusterSource = ClusterSourceFrame()
     private val drawPendingProjection = Runnable { synchronized(this) { renderPendingProjectionIfDue() } }
     private val redrawPosition = Runnable {
         synchronized(this) {
@@ -148,7 +149,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
 
     // Instrument maps have one synchronous canvas producer. If a draw timed out, latch
     // that outstanding buffer without putting it into the encoder before posting another.
-    fun renderFreshCanvas(pts: Long, paint: (android.graphics.Canvas) -> Unit): Boolean {
+    fun renderFreshCanvas(pts: Long, probe: ClusterPixelProbe.Sample?, paint: (android.graphics.Canvas) -> Unit): Boolean {
         if (canvasFrames.pending && !awaitCanvasFrame(pts, encode = false)) return false
         val surface = input
         val canvas = surface.lockCanvas(null)
@@ -158,15 +159,15 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             surface.unlockCanvasAndPost(canvas)
             canvasFrames.posted()
         }
-        return awaitCanvasFrame(pts, encode = true)
+        return awaitCanvasFrame(pts, encode = true, probe)
     }
 
-    private fun awaitCanvasFrame(pts: Long, encode: Boolean): Boolean {
+    private fun awaitCanvasFrame(pts: Long, encode: Boolean, probe: ClusterPixelProbe.Sample? = null): Boolean {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250)
         while (true) {
             val remaining = deadline - System.nanoTime()
             if (remaining <= 0 || available.poll(remaining, TimeUnit.NANOSECONDS) == null) return false
-            if (draw(pts * 1000, true, canvasFrame = true, encode = encode)) return true
+            if (draw(pts * 1000, true, canvasFrame = true, encode = encode, probe = probe)) return true
         }
     }
 
@@ -309,7 +310,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     private fun draw(timeNs: Long, newFrame: Boolean, content: TranscodeRect? = null,
                      sourceWidth: Int = sw, sourceHeight: Int = sh, allowUnchangedMap: Boolean = true,
                      canvasFrame: Boolean = false, encode: Boolean = true,
-                     projectionRun: MapProjectionStatistics.Run? = null): Boolean {
+                     projectionRun: MapProjectionStatistics.Run? = null, probe: ClusterPixelProbe.Sample? = null): Boolean {
         current()
         try {
             if (newFrame) {
@@ -323,6 +324,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
                     val timestamp = tex.timestamp
                     if (!allowUnchangedMap && hasFrame && timestamp > 0L && timestamp == projectionTimestampNs) return false
                     projectionTimestampNs = timestamp
+                    clusterSource.latched(timestamp, projectionPendingAtNs)
                 }
                 tex.getTransformMatrix(matrix)
                 hasFrame = true
@@ -356,6 +358,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             }
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP,0,4)
             check(GLES20.glGetError()==GLES20.GL_NO_ERROR){"Codec GPU draw failed"}
+            probe?.readBeforeSwap(th)
             check(EGLExt.eglPresentationTimeANDROID(display,window,timeNs))
             // Measure draw preparation and the possibly blocking encoder-surface swap separately.
             // MediaCodec can report the output before eglSwapBuffers returns to the producer.
@@ -374,7 +377,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         if (maxWaitMs <= 0L || latestMapFrameSeq != lastSeq || projectionRetired || failed) return
         val deadline = SystemClock.uptimeMillis() + maxWaitMs
         synchronized(frameSignal) {
-            while (latestMapFrameSeq == lastSeq && !projectionRetired && !failed) {
+            while (latestMapFrameSeq == lastSeq && clusterSource.ready && !projectionRetired && !failed) {
                 val remaining = deadline - SystemClock.uptimeMillis()
                 if (remaining <= 0L) break
                 try {
@@ -387,9 +390,18 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         }
     }
 
+    @Synchronized fun retireClusterSource() {
+        clusterSource.retire(System.nanoTime())
+        // updateTexImage latches the latest buffer, not necessarily the one which scheduled
+        // this draw. Leave the next attachment's first buffer for its own callback.
+        projectionPending = false
+        worker?.removeCallbacks(drawPendingProjection)
+        synchronized(frameSignal) { frameSignal.notifyAll() }
+    }
+
     /** True when this bridge owns a live map OES texture that can be sampled for cluster output. */
     @Synchronized fun hasLiveMapFrame(): Boolean =
-        !projectionRetired && !failed && hasFrame && texture != null &&
+        !projectionRetired && !failed && hasFrame && clusterSource.ready && texture != null &&
             display != EGL14.EGL_NO_DISPLAY && context != EGL14.EGL_NO_CONTEXT && textureId != 0
 
     /**

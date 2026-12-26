@@ -13,6 +13,8 @@ import io.github.hypercar.spike.IPlaybackMediaRefreshAdmission;
 import io.github.hypercar.spike.IWechatAudioOffer;
 import io.github.hypercar.spike.IWechatClickGuard;
 
+import io.github.hypercar.spike.IShortVideoKey;
+
 interface ISpikeShell {
     /** 返回 "OK id=<n> flags=0x<hex>" 或 "ERR ..."。 */
     String createDisplay(IBinder owner, in Surface surface, int width, int height, int dpi, int flags, String name);
@@ -75,7 +77,7 @@ interface ISpikeShell {
                                int areaWidth, int areaHeight, boolean fillBackground, int cropLeft, in SharedMemory pixels);
 
     ParcelFileDescriptor openCallAudio(IBinder owner, long token, long offer, String callId, int rate, ICallAudioRoute route);
-    void closeCallAudio(long token);
+    void closeCallAudio(long token, long offer);
     /** Lease, retry key, first diagnostic sequence, then sanitized diagnostics after the given cursor. */
     String[] pollCallAudioIdentity(boolean verify, long publishedThrough);
     String callAudioStatus();
@@ -123,4 +125,9 @@ interface ISpikeShell {
     String restoreProjectionDisplayPower(IBinder owner, int displayId);
     /** Number of players exclusively on remote submix per media/navigation lane, -1 if mixed. */
     int[] divertedPlaybackCounts();
+    IBinder observeShortVideoKey(String host, int panelId, String panelPackage);
+    String routeShortVideoKey(IBinder observation, boolean next, IShortVideoKey key);
+    boolean sameShortVideoTarget(IBinder first, IBinder second);
+    String restoreCurrentProjectionPower(IBinder owner, int displayId, IMapCardTouchAdmission admission);
+    String detachMapSurface(IBinder owner, int displayId, IMapCardTouchAdmission admission);
 }

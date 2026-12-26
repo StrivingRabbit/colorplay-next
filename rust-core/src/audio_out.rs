@@ -333,7 +333,7 @@ pub struct AudioOut {
     d4: Option<crate::audio_diagnostics::D4Trace>,
     rtp_position: Option<(Arc<crate::audio_diagnostics::RtpPosition>, tokio::sync::watch::Receiver<crate::buffered_ownership::Ownership>)>,
     #[cfg(test)]
-    before_rtp_write: Option<Box<dyn FnOnce() + Send + Sync>>,
+    pub(crate) before_rtp_write: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(test)]
     before_sync_write: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(test)]
@@ -385,6 +385,7 @@ pub struct AudioOut {
     /** 首包 Marker 待打标记（打完即清）。 */
     marker_pending: bool,
     ownership: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    speech_grant: Option<crate::aux_audio::SpeechOutputGrant>,
     navigation_grant: Option<crate::aux_audio::NavigationAudioGrant>,
     blocked_samples: u64,
     aac: Option<crate::aac::AacEncoder>,
@@ -473,6 +474,7 @@ impl AudioOut {
             sync_count: 0,
             marker_pending: true,
             ownership: None,
+            speech_grant: None,
             navigation_grant: None,
             blocked_samples: 0,
             aac: None,
@@ -806,6 +808,10 @@ impl AudioOut {
     /// AAC receives little-endian PCM at the encoder input; its raw output is never byte-swapped.
     pub fn set_ownership(&mut self, ownership: std::sync::Arc<std::sync::atomic::AtomicBool>) { self.ownership = Some(ownership); }
 
+    pub(crate) fn set_speech_grant(&mut self, grant: crate::aux_audio::SpeechOutputGrant) {
+        self.speech_grant = Some(grant);
+    }
+
     pub(crate) fn set_navigation_grant(&mut self, grant: crate::aux_audio::NavigationAudioGrant) {
         self.navigation_grant = Some(grant);
     }
@@ -1050,6 +1056,8 @@ impl AudioOut {
     pub(crate) fn uses_realtime_pcm(&self) -> bool { self.pt == 100 && self.opus.is_none() && !self.speech_pcm }
 
     pub(crate) fn uses_realtime_aac_worker(&self) -> bool { self.pt == 102 && self.aac_worker.is_some() }
+
+    pub(crate) fn uses_buffered_aac_worker(&self) -> bool { self.pt == 103 && self.aac_worker.is_some() }
 
     pub(crate) fn enable_sent_pcm_levels(&mut self) {
         self.sent_pcm_levels = Some(Box::default());
@@ -1315,7 +1323,7 @@ impl AudioOut {
         } else if self.is_aac() {
             if self.aac_needs_reset {
                 self.aac_needs_reset = false;
-                self.aac = Some(if self.pt == 102 { crate::aac::AacEncoder::realtime(self.sample_rate)? }
+                self.aac = Some(if matches!(self.pt, 102 | 103) { crate::aac::AacEncoder::realtime(self.sample_rate)? }
                     else { crate::aac::AacEncoder::at_rate(self.sample_rate)? });
             }
             let encoder = self.aac.as_mut().ok_or_else(|| std::io::Error::other("AAC encoder stopped"))?;
@@ -1494,7 +1502,8 @@ impl AudioOut {
             let marked = mix.as_ref().is_some_and(|mix| mix.media_splice_gains.contains(&0.0));
             self.rejected_aac_splice = (retry_rejected || marked).then_some(scope);
         }
-        for _ in 0..aac_worker::QUEUED_BLOCKS {
+        let drain_limit = self.aac_worker.as_ref().unwrap().queue_capacity();
+        for _ in 0..drain_limit {
             if matches!(&self.transport, AudioTransport::Buffered(link) if link.media_boundary_pending()) { break; }
             let Some(output) = self.aac_worker.as_ref().unwrap().try_output()? else { break; };
             if output.generation != generation { continue; }
@@ -1756,6 +1765,9 @@ impl AudioOut {
                     return Ok(true);
                 };
                 result
+            } else if let Some(grant) = &self.speech_grant {
+                let Some(result) = grant.while_valid(write) else { return Ok(true); };
+                result
             } else { write() }
         };
         // Only live main PCM can spend this slot's slack. A catch-up burst,
@@ -1895,6 +1907,9 @@ impl AudioOut {
             None => socket2::SockRef::from(sync).send_with_flags(&packet, libc::MSG_DONTWAIT),
         };
         let result = if let Some(grant) = &self.navigation_grant {
+            let Some(result) = grant.while_valid(write) else { return Ok(()); };
+            result
+        } else if let Some(grant) = &self.speech_grant {
             let Some(result) = grant.while_valid(write) else { return Ok(()); };
             result
         } else { write() };

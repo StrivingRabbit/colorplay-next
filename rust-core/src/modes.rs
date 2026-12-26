@@ -115,53 +115,56 @@ impl Resource {
         true
     }
     fn request(&mut self, value: &Value, actor: i64) -> bool {
+        self.checked_request(value, actor).is_ok()
+    }
+    fn checked_request(&mut self, value: &Value, actor: i64) -> Result<(), &'static str> {
         let other = 3 - actor;
         match integer(value, "transferType") {
             Some(1) => {
                 let (Some(priority), Some(take), Some(borrow)) = (
                     priority(value), constraint(value, "takeConstraint"), constraint(value, "borrowConstraint"),
-                ) else { return false; };
-                self.take_by(actor, priority, take, borrow)
+                ) else { return Err("take-fields"); };
+                self.take_by(actor, priority, take, borrow).then_some(()).ok_or("take-or-unborrow-constraint")
             }
             Some(2) => {
-                if !release_fields_empty(value) { return false; }
+                if !release_fields_empty(value) { return Err("release-fields"); }
                 if self.permanent == actor { *self = Self::owned(0, ANYTIME, ANYTIME); }
                 else if self.current == actor && self.permanent == other {
                     // Untake releases all temporary holds without changing the permanent grant.
                     self.borrows.clear();
                     self.current = self.permanent;
                 }
-                true
+                Ok(())
             }
             Some(3) => {
                 // A receiver may borrow the screen while also declaring a takeConstraint
                 // (a reverse-camera borrow on some head units carries take=NEVER alongside
                 // the borrow). Accept the borrow and let its return constraint take effect;
                 // only an explicit borrowConstraint is contradictory with a borrow request.
-                if value.get("borrowConstraint").is_some() { return false; }
-                let (Some(priority), Some(unborrow)) = (priority(value), constraint(value, "unborrowConstraint")) else { return false; };
-                let Some(id) = BorrowId::parse(value) else { return false; };
+                if value.get("borrowConstraint").is_some() { return Err("borrow-fields"); }
+                let (Some(priority), Some(unborrow)) = (priority(value), constraint(value, "unborrowConstraint")) else { return Err("borrow-priority-or-constraint"); };
+                let Some(id) = BorrowId::parse(value) else { return Err("borrow-id"); };
                 if self.permanent == actor {
-                    if self.current != actor || resource_id(value) != Some(0) { return false; }
+                    if self.current != actor || resource_id(value) != Some(0) { return Err("borrow-owner"); }
                 } else if self.current != actor {
-                    if !Self::allowed(priority, self.borrow) { return false; }
+                    if !Self::allowed(priority, self.borrow) { return Err("borrow-constraint"); }
                     self.permanent = other;
                     self.current = actor;
                 }
-                self.record_borrow(id, unborrow)
+                self.record_borrow(id, unborrow).then_some(()).ok_or("borrow-limit")
             }
             Some(4) => {
-                if !release_fields_empty(value) { return false; }
-                let Some(id) = BorrowId::parse(value) else { return false; };
+                if !release_fields_empty(value) { return Err("release-fields"); }
+                let Some(id) = BorrowId::parse(value) else { return Err("borrow-id"); };
                 if self.current == actor {
                     if let Some(index) = self.borrows.iter().rposition(|b| b.id == id) {
                         self.borrows.remove(index);
                         if self.borrows.is_empty() { self.current = self.permanent; }
                     }
-                } else if self.current == other && self.permanent == actor { return false; }
-                true
+                } else if self.current == other && self.permanent == actor { return Err("unborrow-owner"); }
+                Ok(())
             }
-            _ => false,
+            _ => Err("transfer-type"),
         }
     }
 }
@@ -186,13 +189,23 @@ enum M2ProVideo {
     Streaming,
 }
 
+// MGU-81 can report an empty borrowID in /info and return a named ID at reconnect.
+// Never infer a release from requestUI alone or from an unmatched live camera return.
+#[derive(Clone, Debug)]
+enum InitialScreenReturn {
+    Anonymous,
+    AwaitingUi(std::time::Instant),
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Modes {
+    initial_screen_return: Option<InitialScreenReturn>,
     resources: [Resource; 2],
     apps: [i64; 3],
     speech: i64,
     playback_enabled: bool,
     // Until the first ccNC media sender is installed, an Untake only frees the slot.
+    ccnc: bool,
     ccnc_waiting_for_media: bool,
     receiver_audio_taken: bool,
     receiver_screen_requested: bool,
@@ -210,6 +223,8 @@ pub struct Modes {
     audio_change_epoch: u64,
     speech_epoch: u64,
     audio_borrow_epoch: u64,
+    // Receiver speech can preempt the app without reclaiming main audio.
+    speech_borrow: Option<u64>,
     phone_epoch: u64,
     pending_call_borrow: Option<(u64, u64)>,
     navigation_epoch: u64,
@@ -221,8 +236,14 @@ pub struct Modes {
 pub(crate) enum UnconfirmedNavigation { MayDiffer, MayHaveReleased }
 
 #[derive(Clone, Debug)]
-pub struct SpeechLease { generation:u64, borrow_generation:u64, borrowed:bool, mode:i64 }
-impl SpeechLease { pub fn valid(&self,modes:&Modes)->bool { modes.speech_epoch==self.generation && modes.audio_borrow_epoch==self.borrow_generation && modes.apps[0]==1 && modes.speech==self.mode && modes.audio_owned() } }
+pub struct SpeechLease { generation:u64, borrow_generation:u64, phone_epoch:u64, borrowed:bool, mode:i64 }
+impl SpeechLease {
+    pub fn valid(&self, modes: &Modes) -> bool {
+        modes.speech_epoch == self.generation && modes.audio_borrow_epoch == self.borrow_generation
+            && modes.phone_epoch == self.phone_epoch && modes.apps[0] == 1
+            && modes.speech == self.mode && modes.audio_owned()
+    }
+}
 #[derive(Clone, Debug)]
 pub struct NavigationLease { generation:u64 }
 impl NavigationLease { pub(crate) fn generation(&self) -> u64 { self.generation } }
@@ -239,11 +260,9 @@ pub(crate) struct AuxTransition { base:(u64,u64,u64), next:Modes, speech:bool }
 impl AuxTransition {
     pub fn declaration(&self)->Vec<u8> { self.next.declaration() }
 
-    pub(crate) fn navigation_declaration(&self) -> Vec<u8> {
-        if self.next.lincoln { return self.declaration(); }
-        let app = Value::dict(vec![("appStateID", Value::int(3)), ("entity", Value::int(self.next.apps[2]))]);
-        bplist::encode(&Value::dict(vec![("type", Value::str("modesChanged")),
-            ("params", Value::dict(vec![("appStates", Value::array(vec![app]))]))]))
+    pub(crate) fn main_audio_owners(&self) -> (i64, i64) {
+        let audio = &self.next.resources[1];
+        (audio.current, audio.permanent)
     }
 }
 
@@ -311,6 +330,7 @@ impl Modes {
         if proposal.transfer_audio {
             self.resources[1] = proposal.next.resources[1].clone();
             self.audio_borrow_epoch = proposal.next.audio_borrow_epoch;
+            self.speech_borrow = None;
             self.audio_epoch = self.audio_epoch.wrapping_add(1);
         }
         self.set_phone_entity(proposal.next.phone_entity());
@@ -336,9 +356,10 @@ impl Modes {
     }
 
     fn speech_begin_mode(&self,user:bool,mode:i64)->Option<(AuxTransition,SpeechLease)> {
-        if self.apps[0]!=0 || self.speech!=-1 { return None; }
-        let mut next=self.clone(); let borrowed=!self.audio_owned();
-        if borrowed {
+        if self.apps[0]!=0 || self.speech!=-1 || self.phone_entity()!=0 { return None; }
+        let mut next=self.clone();
+        let borrowed = !self.audio_owned() || self.speech_borrow == Some(self.audio_borrow_epoch);
+        if !self.audio_owned() {
             // A temporary reply never takes permanent media ownership or interrupts
             // an accessory borrowing our permanent resource.
             if self.resources[1].permanent!=2 {return None;}
@@ -349,18 +370,28 @@ impl Modes {
         }
         next.apps[0]=1; next.speech=mode; next.speech_epoch=self.speech_epoch.wrapping_add(1);
         next.audio_borrow_epoch=self.audio_borrow_epoch.wrapping_add(1);
-        let lease=SpeechLease{generation:next.speech_epoch,borrow_generation:next.audio_borrow_epoch,borrowed,mode};
+        // Adopt an outstanding speech hold on rapid wake, never a call or media grant.
+        next.speech_borrow = borrowed.then_some(next.audio_borrow_epoch);
+        let lease=SpeechLease{generation:next.speech_epoch,borrow_generation:next.audio_borrow_epoch,phone_epoch:self.phone_epoch,borrowed,mode};
         Some((AuxTransition{base:self.aux_generations(),next,speech:true},lease))
     }
     pub(crate) fn speech_end(&self,lease:&SpeechLease)->Option<AuxTransition> {
-        // Receiver audio arbitration revokes the playback gate, but does not take
-        // ownership of our speech app. Clear only that app if it is still ours.
-        if self.speech_epoch!=lease.generation || self.apps[0]!=1 || self.speech!=lease.mode {return None;}
-        let mut next=self.clone();
-        if lease.borrowed && self.audio_borrow_epoch==lease.borrow_generation &&
-            !next.resources[1].request(&Value::dict(vec![("transferType",Value::int(4))]),1) {return None;}
-        next.apps[0]=0; next.speech=-1; next.speech_epoch=self.speech_epoch.wrapping_add(1);
-        next.audio_borrow_epoch=self.audio_borrow_epoch.wrapping_add(1);
+        let clear = self.speech_epoch == lease.generation && self.apps[0] == 1 && self.speech == lease.mode;
+        let release = lease.borrowed && self.audio_borrow_epoch == lease.borrow_generation
+            && self.speech_borrow == Some(lease.borrow_generation) && self.audio_owned()
+            && self.resources[1].permanent == 2;
+        if !clear && !release { return None; }
+        let mut next = self.clone();
+        if release {
+            if !next.resources[1].request(&Value::dict(vec![("transferType",Value::int(4))]),1) { return None; }
+            next.speech_borrow = None;
+            next.audio_borrow_epoch = self.audio_borrow_epoch.wrapping_add(1);
+        }
+        if clear {
+            next.apps[0] = 0;
+            next.speech = -1;
+            next.speech_epoch = self.speech_epoch.wrapping_add(1);
+        }
         Some(AuxTransition{base:self.aux_generations(),next,speech:true})
     }
     pub(crate) fn navigation_begin(&self)->Option<(AuxTransition,NavigationLease)> {
@@ -410,24 +441,39 @@ impl Modes {
         // A full declaration queued behind another command must not undo its changes.
         // After the write, the ACK still commits only appStateID 3.
         let next = &proposal.next;
-        self.aux_transition_current(proposal) && (!self.lincoln ||
-            (self.resources == next.resources && self.apps[..2] == next.apps[..2] && self.speech == next.speech))
+        self.aux_transition_current(proposal) && self.resources == next.resources
+            && self.apps[..2] == next.apps[..2] && self.speech == next.speech
     }
     pub(crate) fn aux_transition_current(&self, proposal: &AuxTransition) -> bool {
         let base = self.aux_generations();
         if proposal.speech {
             base.0 == proposal.base.0 && base.1 == proposal.base.1
+                && (proposal.next.apps[0] != 1 || self.phone_epoch == proposal.next.phone_epoch)
         } else {
             base.2 == proposal.base.2
         }
     }
+    pub(crate) fn speech_write_current(&self, proposal: &AuxTransition) -> bool {
+        proposal.speech && self.aux_transition_current(proposal)
+            && self.resources[0] == proposal.next.resources[0] && self.phone_entity() == proposal.next.phone_entity()
+    }
     pub(crate) fn commit_aux(&mut self,proposal:&AuxTransition)->bool {
         // Only changed domains invalidate an acknowledged proposal. Merge the
         // touched fields so a receiver screen/other-app update is never reverted.
-        if !self.aux_transition_current(proposal) { return false; }
+        // A return ACK can settle the same hold even if receiver speech changed
+        // during the round trip. Every new local start advances the audio epoch.
+        let returning = proposal.speech && proposal.next.audio_borrow_epoch != proposal.base.1
+            && proposal.next.speech_borrow.is_none() && !proposal.next.audio_owned();
+        let same_speech = self.speech_epoch == proposal.base.0;
+        if !self.aux_transition_current(proposal)
+            && !(returning && self.audio_borrow_epoch == proposal.base.1) { return false; }
         if proposal.speech {
-            self.resources[1]=proposal.next.resources[1].clone(); self.apps[0]=proposal.next.apps[0];
-            self.speech=proposal.next.speech; self.speech_epoch=proposal.next.speech_epoch;
+            self.resources[1]=proposal.next.resources[1].clone();
+            if same_speech {
+                self.apps[0]=proposal.next.apps[0];
+                self.speech=proposal.next.speech; self.speech_epoch=proposal.next.speech_epoch;
+            }
+            self.speech_borrow = proposal.next.speech_borrow;
             self.audio_borrow_epoch=proposal.next.audio_borrow_epoch;
             self.audio_epoch=self.audio_epoch.wrapping_add(1);
             self.audio_change_epoch=self.audio_change_epoch.wrapping_add(1);
@@ -445,6 +491,11 @@ impl Modes {
         value
     }
     pub fn audio_owned(&self) -> bool { self.resources[1].current == 1 }
+    // Split speech releases the media transition lock while its temporary
+    // grant remains live. Calls must wait for the return and borrow separately.
+    pub(crate) fn call_can_use_main_audio(&self) -> bool {
+        self.audio_can_send() && self.speech_borrow != Some(self.audio_borrow_epoch)
+    }
     pub(crate) fn audio_can_send(&self) -> bool {
         // The remote borrow has been acknowledged, but the old sender still has the slot.
         self.audio_owned() && self.pending_call_borrow != Some(self.call_audio_epochs())
@@ -466,9 +517,48 @@ impl Modes {
         self.receiver_audio_taken = false;
         self.audio_epoch = self.audio_epoch.wrapping_add(1);
         self.audio_borrow_epoch = self.audio_borrow_epoch.wrapping_add(1);
+        self.speech_borrow = None;
         true
     }
     pub fn screen_owned(&self) -> bool { self.resources[0].current == 1 }
+    fn sole_anonymous_screen_hold(&self) -> bool {
+        let screen = &self.resources[0];
+        screen.current == 2 && screen.permanent == 1 && !self.receiver_screen_requested &&
+            matches!(screen.borrows.as_slice(), [Borrow { id: BorrowId::Anonymous, unborrow: NEVER }])
+    }
+
+    pub(crate) fn configure_initial_screen_return(&mut self, info: &Value, profile: &str, desktop: bool, skip_handoff: bool) {
+        if profile != "bmw_id85" || desktop || skip_handoff || !self.sole_anonymous_screen_hold() { return; }
+        let Some(entries) = info.get("modes").and_then(|m| m.get("resources")).and_then(Value::as_array) else { return; };
+        let mut screen = entries.iter().filter(|v| resource_id(v) == Some(0));
+        let Some(entry) = screen.next() else { return; };
+        if screen.next().is_none() && integer(entry, "transferType") == Some(3) &&
+            priority(entry) == Some(USER_INITIATED) && entry.get("borrowID").and_then(Value::as_str) == Some("") {
+            self.initial_screen_return = Some(InitialScreenReturn::Anonymous);
+            crate::emit_log("MODES: BMW /info main screen borrowID=empty unborrow=1000");
+        }
+    }
+
+    // Only a main-display request from the receiver can complete this pair.
+    pub(crate) fn receiver_request_ui_at(&mut self, received: std::time::Instant) {
+        if let Some(InitialScreenReturn::AwaitingUi(at)) = self.initial_screen_return {
+            // Control and event readers can queue behind the same modes lock.
+            // An older UI request must neither consume the release nor grant the screen.
+            let Some(delta) = received.checked_duration_since(at) else { return; };
+            self.initial_screen_return = None;
+            let window = std::time::Duration::from_secs(1);
+            if delta <= window && at.elapsed() <= window && self.sole_anonymous_screen_hold() {
+                let before = self.resources[0].clone();
+                self.resources[0].borrows.clear();
+                self.resources[0].current = self.resources[0].permanent;
+                self.receiver_screen_requested = true;
+                self.track_screen_change(&before);
+                crate::emit_log("MODES: BMW /info borrowID=empty matched by unborrow + main requestUI remaining=0");
+            }
+        }
+        self.request_ui();
+    }
+
     pub(crate) fn set_receiver_profile(&mut self, profile: &str) {
         self.lincoln = profile == "lincoln_generic";
     }
@@ -613,6 +703,7 @@ impl Modes {
         // A release-only /info row has no owner. Start from the receiver, while
         // still honouring explicit permanent owners, borrows and constraints.
         let mut value = Self::screen_initial_with_base(info, enable_audio, "HYUNDAI-CCNC", true, Self::box_initial());
+        value.ccnc = true;
         value.ccnc_waiting_for_media = true;
         value
     }
@@ -696,7 +787,7 @@ impl Modes {
                 }
             }
         }
-        if !next.apply_apps(params) { return None; }
+        next.apply_apps(params).ok()?;
         let [screen, _] = fields;
         Some((next, screen))
     }
@@ -714,28 +805,64 @@ impl Modes {
             }).collect())),
         ])
     }
-    pub fn declaration(&self) -> Vec<u8> {
-        bplist::encode(&Value::dict(vec![("type", Value::str("modesChanged")), ("params", self.snapshot())]))
+    pub(crate) fn declaration_value(&self) -> Value {
+        Value::dict(vec![("type", Value::str("modesChanged")), ("params", self.snapshot())])
     }
+    pub fn declaration(&self) -> Vec<u8> { bplist::encode(&self.declaration_value()) }
     pub(crate) fn phone_entity(&self) -> i64 { self.apps[1] }
     pub(crate) fn set_phone_entity(&mut self, entity: i64) {
         if entity == self.apps[1] { return; }
         self.apps[1] = entity;
         self.phone_epoch = self.phone_epoch.wrapping_add(1);
     }
+    #[cfg(test)]
     pub fn change(&mut self, params: &Value) -> bool {
+        self.change_at(params, std::time::Instant::now())
+    }
+    fn change_at(&mut self, params: &Value, received: std::time::Instant) -> bool {
+        match self.checked_change(params, received) {
+            Ok(()) => true,
+            Err(reason) => {
+                self.initial_screen_return = None;
+                crate::emit_log(&format!("MODES: changeModes rejected reason={reason}"));
+                false
+            }
+        }
+    }
+    fn checked_change(&mut self, params: &Value, received: std::time::Instant) -> Result<(), &'static str> {
         let mut next = self.clone();
         let mut audio_request = false;
         let mut resource_request = false;
-        if params.as_dict().is_none() { return false; }
+        if params.as_dict().is_none() { return Err("params"); }
         // CatPlay ignores initialPermanentEntity in live requests. Only /info can set the base.
         if let Some(values) = params.get("resources") {
-            let Some(values) = values.as_array() else { return false; };
-            if values.len() > 8 { return false; }
+            let Some(values) = values.as_array() else { return Err("resources-type"); };
+            if values.len() > 8 { return Err("resources-limit"); }
             for v in values {
-                let Some(id) = resource_id(v) else { return false; };
+                let Some(id) = resource_id(v) else { return Err("resource-id"); };
                 let before = next.resources[id].clone();
-                if !next.resources[id].request(v, 2) { return false; }
+                if let Err(reason) = next.resources[id].checked_request(v, 2) {
+                    crate::emit_log(&format!("MODES: rejected resourceID={} transfer={:?} current={} permanent={} take={} borrow={} unborrow={}",
+                        id + 1, integer(v, "transferType"), before.current, before.permanent,
+                        before.take, before.borrow, before.unborrow_constraint()));
+                    return Err(reason);
+                }
+                let transfer = integer(v, "transferType");
+                // Only a main-screen transaction consumes the pending return. Audio and
+                // app updates preserve its original deadline and cannot arm a second one.
+                if id == 0 && matches!(next.initial_screen_return.take(), Some(InitialScreenReturn::Anonymous)) && values.len() == 1 &&
+                    transfer == Some(4) && next.resources[0] == before && next.sole_anonymous_screen_hold() &&
+                    matches!(BorrowId::parse(v), Some(BorrowId::Text(_) | BorrowId::Number(_))) &&
+                    ["borrowID", "resourceID", "transferType"].iter().all(|key|
+                        v.as_dict().is_some_and(|fields| fields.iter().filter(|(k, _)| k.as_str() == Some(*key)).count() == 1)) {
+                    next.initial_screen_return = Some(InitialScreenReturn::AwaitingUi(received));
+                }
+                if matches!(transfer, Some(3 | 4)) {
+                    let matched = BorrowId::parse(v).is_some_and(|key| before.borrows.iter().any(|b| b.id == key));
+                    let pending = id == 0 && matches!(next.initial_screen_return, Some(InitialScreenReturn::AwaitingUi(_)));
+                    crate::emit_log(&format!("MODES: resource={} borrowID_match={matched} pending_main_ui={pending} proposed_remaining={}",
+                        id + 1, next.resources[id].borrows.len()));
+                }
                 if next.resources[id] == before && (matches!(integer(v, "transferType"), Some(3 | 4))
                     || (id == 1 && integer(v, "transferType") == Some(2))) {
                     continue; // Retransmissions and unrelated returns cannot invalidate a pending recovery.
@@ -763,55 +890,77 @@ impl Modes {
                 }
             }
         }
-        if !next.apply_apps(params) { return false; }
+        next.apply_apps(params)?;
         let requested_app = |id| params.get("appStates").and_then(Value::as_array)
             .map(|values| values.iter().any(|v| integer(v,"appStateID")==Some(id))).unwrap_or(false);
-        if audio_request {next.audio_borrow_epoch=self.audio_borrow_epoch.wrapping_add(1);}
-        if requested_app(1) {next.speech_epoch=self.speech_epoch.wrapping_add(1);}
+        if audio_request {
+            next.audio_borrow_epoch = self.audio_borrow_epoch.wrapping_add(1);
+            next.speech_borrow = None;
+        }
+        let speech_changed = (self.apps[0], self.speech) != (next.apps[0], next.speech);
+        if speech_changed {next.speech_epoch=self.speech_epoch.wrapping_add(1);}
         if requested_app(3) && next.apps[2] != self.apps[2] {
             next.navigation_epoch = self.navigation_epoch.wrapping_add(1);
             next.navigation_receiver_epoch = self.navigation_receiver_epoch.wrapping_add(1);
             next.unconfirmed_navigation = None;
         }
         // Even an identical receiver take supersedes a pending local audio claim.
-        if resource_request || params.get("appStates").and_then(Value::as_array).is_some_and(|s| !s.is_empty()) {
+        if resource_request || speech_changed || requested_app(2) || requested_app(3) {
             next.audio_epoch = self.audio_epoch.wrapping_add(1);
         }
         if audio_request || next.apps != self.apps || next.speech != self.speech {
             next.audio_change_epoch = self.audio_change_epoch.wrapping_add(1);
         }
         *self = next;
-        true
+        Ok(())
     }
-    fn apply_apps(&mut self, params: &Value) -> bool {
+    fn apply_apps(&mut self, params: &Value) -> Result<(), &'static str> {
         if let Some(values) = params.get("appStates") {
-            let Some(values) = values.as_array() else { return false; };
-            if values.len() > 8 { return false; }
+            let Some(values) = values.as_array() else { return Err("apps-type"); };
+            if values.len() > 8 { return Err("apps-limit"); }
             for v in values {
-                let Some(id @ 1..=3) = integer(v, "appStateID") else { return false; };
+                let Some(id @ 1..=3) = integer(v, "appStateID") else { return Err("app-id"); };
                 if id == 1 {
-                    let Some(mode @ -1..=2) = integer(v, "speechMode") else { return false; };
+                    let Some(mode @ -1..=2) = integer(v, "speechMode") else { return Err("speech-mode"); };
+                    // NotApplicable is a placeholder. None releases the sender's speech only.
+                    if mode == 0 || (mode == -1 && self.apps[0] != 2) { continue; }
                     self.speech = mode;
                     self.apps[0] = if mode == -1 { 0 } else { 2 };
                 } else if let Some(active) = v.get("state").and_then(Value::as_bool) {
                     if id == 2 {
-                        if active && self.phone_entity() == 1 { return false; }
+                        if active && self.phone_entity() == 1 { return Err("phone-busy"); }
                         if active { self.set_phone_entity(2); }
                         else if self.phone_entity() == 2 { self.set_phone_entity(0); }
                     } else if active {
                         self.apps[id as usize - 1] = 2;
                     } else if self.apps[id as usize - 1] == 2 { self.apps[id as usize - 1] = 0; }
-                } else { return false; }
+                } else { return Err("app-state"); }
             }
         }
-        true
+        Ok(())
     }
+    #[cfg(test)]
     pub fn response(&mut self, command: &Value, receiver_audio_generation: &std::sync::atomic::AtomicU64) -> Option<ModeReply> {
-        if command.get("type").and_then(Value::as_str) != Some("changeModes") { return None; }
+        self.response_at(command, receiver_audio_generation, std::time::Instant::now())
+    }
+    pub(crate) fn response_at(&mut self, command: &Value, receiver_audio_generation: &std::sync::atomic::AtomicU64,
+                              received: std::time::Instant) -> Option<ModeReply> {
+        let kind = command.get("type").and_then(Value::as_str)?;
+        if kind == "modesChanged" {
+            return self.ccnc.then(|| self.absorb_ccnc_modes_changed(command.get("params"), receiver_audio_generation));
+        }
+        if kind != "changeModes" { return None; }
         let resources = command.get("params").and_then(|p| p.get("resources")).and_then(Value::as_array);
         if let Some(resources) = resources {
             for r in resources.iter().take(8) {
-                crate::emit_log(&format!("MODES: request id={:?} transfer={:?} priority={:?} take={:?} borrow={:?} unborrow={:?}",
+                let borrow_id = match r.get("borrowID") {
+                    None => "absent".to_owned(),
+                    Some(Value::String(s)) if s.is_empty() => "empty".to_owned(),
+                    Some(Value::String(s)) => format!("text({}B)", s.len()),
+                    Some(Value::Int(n)) => format!("number({n})"),
+                    _ => "invalid".to_owned(),
+                };
+                crate::emit_log(&format!("MODES: request id={:?} transfer={:?} priority={:?} take={:?} borrow={:?} unborrow={:?} borrowID={borrow_id}",
                     integer(r,"resourceID"), integer(r,"transferType"), integer(r,"transferPriority"),
                     integer(r,"takeConstraint"), integer(r,"borrowConstraint"), integer(r,"unborrowConstraint")));
             }
@@ -829,7 +978,11 @@ impl Modes {
             screen.next().and_then(|r| integer(r, "transferType")) == Some(2) && screen.next().is_none()
         });
         let previous_transport = self.main_transport_generation();
-        let accepted = command.get("params").map(|p| self.change(p)).unwrap_or(false);
+        let accepted = command.get("params").map(|p| self.change_at(p, received)).unwrap_or_else(|| {
+            self.initial_screen_return = None;
+            crate::emit_log("MODES: changeModes rejected reason=missing-params");
+            false
+        });
         // Only a committed receiver main-audio request (including an identical Take) advances this clock.
         if self.audio_borrow_epoch != previous_audio_request {
             receiver_audio_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -873,6 +1026,180 @@ impl Modes {
             }));
         Some(ModeReply { body, receiver_audio_take, audio_returned, audio_requires_claim })
     }
+
+    /// #497: absorb receiver-pushed modesChanged snapshots for hyundai_ccnc only,
+    /// validating atomically and preserving active phone call/speech ownership and epochs.
+    fn absorb_ccnc_modes_changed(
+        &mut self,
+        params: Option<&Value>,
+        receiver_audio_generation: &std::sync::atomic::AtomicU64,
+    ) -> ModeReply {
+        let noop = || ModeReply {
+            body: Vec::new(),
+            receiver_audio_take: None,
+            audio_returned: false,
+            audio_requires_claim: false,
+        };
+        let Some(params) = params.filter(|p| p.as_dict().is_some()) else {
+            crate::emit_log(&format!("HYUNDAI-CCNC: receiver modesChanged ignored reason=missing-params {}", self.diagnostics()));
+            return noop();
+        };
+        let mut next = self.clone();
+        let previous_screen_owned = self.screen_owned();
+        let previous_audio_holder = self.resources[1].current;
+        let previous_audio_owner = self.resources[1].permanent;
+        let mut audio_changed = false;
+        let mut resource_changed = false;
+        if let Some(rows) = params.get("resources") {
+            let Some(rows) = rows.as_array() else {
+                crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=resources-type");
+                return noop();
+            };
+            if rows.len() > 8 {
+                crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=resources-limit");
+                return noop();
+            }
+            let mut seen = [false; 2];
+            for v in rows {
+                let Some(id) = resource_id(v) else {
+                    crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=resource-id");
+                    return noop();
+                };
+                if seen[id] {
+                    crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=duplicate-resource");
+                    return noop();
+                }
+                seen[id] = true;
+                let Some(entity) = integer(v, "entity").filter(|n| (0..=2).contains(n)) else {
+                    crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=entity");
+                    return noop();
+                };
+                let permanent = match v.get("permanentEntity") {
+                    None => next.resources[id].permanent,
+                    Some(_) => match integer(v, "permanentEntity").filter(|n| (1..=2).contains(n)) {
+                        Some(p) => p,
+                        None => {
+                            crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=permanent-entity");
+                            return noop();
+                        }
+                    },
+                };
+                let before = next.resources[id].clone();
+                next.resources[id].current = entity;
+                next.resources[id].permanent = permanent;
+                if entity == permanent || entity == 0 {
+                    next.resources[id].borrows.clear();
+                } else if id == 0 && entity == 2 && permanent == 1 && next.resources[0].borrows.is_empty() {
+                    next.resources[0].record_borrow(BorrowId::Anonymous, ANYTIME);
+                }
+                if next.resources[id] != before {
+                    resource_changed = true;
+                    if id == 0 {
+                        next.receiver_screen_requested = true;
+                        next.track_screen_change(&before);
+                    } else {
+                        audio_changed = true;
+                        next.receiver_audio_taken = permanent == 2 && entity == 2;
+                    }
+                }
+            }
+        }
+        if let Some(rows) = params.get("appStates") {
+            let Some(rows) = rows.as_array() else {
+                crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=apps-type");
+                return noop();
+            };
+            if rows.len() > 8 {
+                crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=apps-limit");
+                return noop();
+            }
+            for v in rows {
+                let Some(id @ 1..=3) = integer(v, "appStateID") else {
+                    crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=app-id");
+                    return noop();
+                };
+                let Some(entity) = integer(v, "entity").filter(|n| (0..=2).contains(n)) else {
+                    crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=app-entity");
+                    return noop();
+                };
+                match id {
+                    1 => {
+                        let mode = match v.get("speechMode") {
+                            None => None,
+                            Some(_) => match integer(v, "speechMode").filter(|m| (-1..=2).contains(m)) {
+                                Some(m) => Some(m),
+                                None => {
+                                    crate::emit_log("HYUNDAI-CCNC: receiver modesChanged rejected reason=speech-mode");
+                                    return noop();
+                                }
+                            },
+                        };
+                        if entity == 2 && mode != Some(-1) {
+                            if next.apps[0] == 1 {
+                                crate::emit_log("HYUNDAI-CCNC: receiver modesChanged preserved active phone speech");
+                            } else {
+                                next.apps[0] = 2;
+                                if let Some(m) = mode.filter(|m| matches!(*m, 1 | 2)) { next.speech = m; }
+                                else if next.speech == -1 { next.speech = 1; }
+                            }
+                        } else if (entity == 0 || mode == Some(-1)) && next.apps[0] == 2 {
+                            next.apps[0] = 0;
+                            next.speech = -1;
+                        }
+                    }
+                    2 => {
+                        if entity == 2 {
+                            if next.phone_entity() == 1 {
+                                crate::emit_log("HYUNDAI-CCNC: receiver modesChanged preserved active phone call");
+                            } else {
+                                next.set_phone_entity(2);
+                            }
+                        } else if entity == 0 && next.phone_entity() == 2 {
+                            next.set_phone_entity(0);
+                        }
+                    }
+                    3 => {
+                        if entity == 2 { next.apps[2] = 2; }
+                        else if entity == 0 && next.apps[2] == 2 { next.apps[2] = 0; }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        if audio_changed {
+            next.audio_borrow_epoch = self.audio_borrow_epoch.wrapping_add(1);
+            next.speech_borrow = None;
+            receiver_audio_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        let speech_changed = (self.apps[0], self.speech) != (next.apps[0], next.speech);
+        if speech_changed { next.speech_epoch = self.speech_epoch.wrapping_add(1); }
+        let nav_changed = self.apps[2] != next.apps[2];
+        if nav_changed {
+            next.navigation_epoch = self.navigation_epoch.wrapping_add(1);
+            next.navigation_receiver_epoch = self.navigation_receiver_epoch.wrapping_add(1);
+            next.unconfirmed_navigation = None;
+        }
+        let phone_changed = self.apps[1] != next.apps[1];
+        if resource_changed || speech_changed || phone_changed || nav_changed {
+            next.audio_epoch = self.audio_epoch.wrapping_add(1);
+        }
+        if audio_changed || next.apps != self.apps || next.speech != self.speech {
+            next.audio_change_epoch = self.audio_change_epoch.wrapping_add(1);
+        }
+        next.returned_screen_grant = (!previous_screen_owned && next.screen_owned() && !audio_changed)
+            .then_some(next.screen_grant_generation);
+        let receiver_audio_take = if self.playback_enabled {
+            match (previous_audio_owner, next.resources[1].permanent) {
+                (1, 2) => Some(true),
+                (2, 0 | 1) => Some(false),
+                _ => None,
+            }
+        } else { None };
+        let audio_returned = self.playback_enabled && previous_audio_holder == 2 && next.audio_can_send();
+        *self = next;
+        crate::emit_log(&format!("HYUNDAI-CCNC: receiver modesChanged applied {}", self.diagnostics()));
+        ModeReply { body: Vec::new(), receiver_audio_take, audio_returned, audio_requires_claim: false }
+    }
     pub fn request_ui(&mut self) {
         let before=self.resources[0].clone();
         crate::emit_log(&format!("MODES: requestUI before {}", self.diagnostics()));
@@ -882,13 +1209,32 @@ impl Modes {
             self.resources[0].current, self.resources[0].permanent, self.resources[1].current, self.resources[1].permanent));
     }
 
-    /// ccNC boot is not a user request. Keep the usual ANYTIME priority and
-    /// leave a receiver Take/Borrow that arrived during RECORD untouched.
-    pub(crate) fn claim_ccnc_screen(&mut self) {
-        if self.screen_owned() || self.revision != 0 || self.receiver_screen_requested { return; }
+    pub(crate) fn can_claim_startup_500(&self) -> bool {
+        let screen = &self.resources[0];
+        self.revision == 0 && !self.receiver_screen_requested &&
+            screen.current == 2 && screen.permanent == 2 && screen.take == USER_INITIATED &&
+            screen.borrows.is_empty()
+    }
+
+    pub(crate) fn claim_startup_500(&mut self) -> bool {
+        if !self.can_claim_startup_500() { return false; }
         let before = self.resources[0].clone();
-        self.resources[0].take_by(1, ANYTIME, ANYTIME, ANYTIME);
+        // Raise only the priority of our initial Take. Let the receiver reclaim
+        // or borrow the screen with its usual priority afterwards.
+        if !self.resources[0].take_by(1, USER_INITIATED, ANYTIME, ANYTIME) { return false; }
         self.track_screen_change(&before);
+        true
+    }
+
+    /// #478: only the legacy ANYTIME claim can commit here. The RTSP writer
+    /// commits a manual priority-500 claim when the first byte is written.
+    pub(crate) fn claim_ccnc_screen(&mut self, manual: bool) -> Option<i64> {
+        if self.screen_owned() || self.revision != 0 || self.receiver_screen_requested { return None; }
+        if manual && !self.resources[0].borrows.is_empty() { return None; }
+        let before = self.resources[0].clone();
+        if !self.resources[0].take_by(1, ANYTIME, ANYTIME, ANYTIME) { return None; }
+        self.track_screen_change(&before);
+        Some(ANYTIME)
     }
 
     /// Box 0x28cb8 -> 0x7d034 requests screen Take at priority 500 after session start.
@@ -980,7 +1326,7 @@ mod tests {
     fn ccnc_startup_does_not_steal_a_reasserted_screen_take() {
         let mut m = Modes::ccnc_initial(&Value::dict(vec![]), true);
         assert!(m.change(&Value::dict(vec![("resources", Value::array(vec![resource(1,1)]))])));
-        m.claim_ccnc_screen();
+        assert_eq!(m.claim_ccnc_screen(true), None);
         assert!(!m.screen_owned());
         assert!(!m.audio_owned());
     }
@@ -1101,6 +1447,116 @@ mod tests {
         assert!(reply.audio_returned && reply.audio_requires_claim);
         assert!(m.change(&resources(vec![named(1, 3, Value::str("new")), named(1, 4, Value::str("nav"))])));
         assert!(!m.screen_owned());
+    }
+
+    fn mgu_initial(profile: &str, desktop: bool, skip_handoff: bool, name: &str) -> Modes {
+        let info = Value::dict(vec![("modes", resources(vec![held(1, Value::str(name))]))]);
+        let mut m = Modes::from_info(&info, true, true);
+        m.configure_initial_screen_return(&info, profile, desktop, skip_handoff);
+        m
+    }
+
+    #[test]
+    fn bmw_initial_return_requires_the_receiver_main_ui_and_only_one_grant() {
+        for id in [Value::str("return"), Value::int(7)] {
+            let mut m = mgu_initial("bmw_id85", false, false, "");
+            m.receiver_request_ui_at(std::time::Instant::now());
+            assert!(!m.screen_owned());
+            let cmd = Value::dict(vec![("type", Value::str("changeModes")),
+                ("params", resources(vec![named(1, 4, id)]))]);
+            m.response(&cmd, &Default::default()).unwrap();
+            m.request_ui(); // local recovery cannot impersonate a receiver command
+            assert!(!m.screen_owned());
+            m.receiver_request_ui_at(std::time::Instant::now());
+            assert!(m.screen_owned() && m.audio_owned());
+            assert_eq!(m.main_transport_generation(), 1);
+            m.receiver_request_ui_at(std::time::Instant::now());
+            assert_eq!(m.main_transport_generation(), 1);
+        }
+    }
+
+    #[test]
+    fn bmw_audio_and_navigation_do_not_consume_or_extend_screen_return() {
+        use std::time::{Duration, Instant};
+        for delay in [900, 1001] {
+            let mut m = mgu_initial("bmw_id85", false, false, "");
+            let at = Instant::now();
+            assert!(m.change_at(&resources(vec![named(1, 4, Value::str("return"))]), at));
+            let update = at + Duration::from_millis(800);
+            assert!(m.change_at(&resources(vec![resource(2, 1)]), update));
+            assert!(m.change_at(&Value::dict(vec![("appStates", Value::array(vec![Value::dict(vec![
+                ("appStateID", Value::int(3)), ("state", Value::bool(true)),
+            ])]))]), update));
+            assert!(!m.screen_owned());
+            m.receiver_request_ui_at(at + Duration::from_millis(delay));
+            assert_eq!(m.screen_owned(), delay <= 1000);
+            assert!(!m.audio_owned());
+        }
+    }
+
+    #[test]
+    fn bmw_return_window_uses_receive_order_and_parking_wins_at_deadline() {
+        use std::time::{Duration, Instant};
+        let cmd = |entry| Value::dict(vec![("type", Value::str("changeModes")), ("params", resources(vec![entry]))]);
+        for (parking, delay, expected) in [(None, 1000, true), (None, 1001, false),
+            (Some("camera"), 1000, false), (Some(""), 999, false)] {
+            let mut m = mgu_initial("bmw_id85", false, false, "");
+            let at = Instant::now();
+            let ui = at + Duration::from_millis(delay);
+            let audio = Default::default();
+            m.response_at(&cmd(named(1, 4, Value::str("return"))), &audio, at).unwrap();
+            m.receiver_request_ui_at(at - Duration::from_millis(1));
+            assert!(!m.screen_owned());
+            if let Some(name) = parking {
+                m.response_at(&cmd(held(1, Value::str(name))), &audio, ui).unwrap();
+            }
+            m.receiver_request_ui_at(ui);
+            m.receiver_request_ui_at(ui);
+            assert_eq!(m.screen_owned(), expected);
+            assert_eq!(m.main_transport_generation(), u64::from(expected));
+            assert_eq!(m.resources[0].borrows.len(), if parking.is_some() { 2 } else { usize::from(!expected) });
+        }
+    }
+
+    #[test]
+    fn bmw_initial_return_never_unlocks_other_profiles_or_named_holds() {
+        for (profile, desktop, skip, name) in [
+            ("bmw_id9", false, false, ""), ("bmw_id6", false, false, ""), ("generic", false, false, ""),
+            ("bmw_id85", true, false, ""), ("bmw_id85", false, true, ""), ("bmw_id85", false, false, "park"),
+        ] {
+            let mut m = mgu_initial(profile, desktop, skip, name);
+            assert!(m.change(&resources(vec![named(1, 4, Value::str("other"))])));
+            m.receiver_request_ui_at(std::time::Instant::now());
+            assert!(!m.screen_owned());
+        }
+    }
+
+    #[test]
+    fn bmw_stale_or_invalid_return_and_intervening_parking_do_not_grant_screen() {
+        for case in 0..5 {
+            let mut m = mgu_initial("bmw_id85", false, false, "");
+            let release = resources(vec![named(1, 4, Value::str("other"))]);
+            if case == 0 { assert!(!m.change(&resources(vec![named(1, 4, Value::bool(false))]))); }
+            else { assert!(m.change(&release)); }
+            match case {
+                1 => m.initial_screen_return = Some(InitialScreenReturn::AwaitingUi(
+                    std::time::Instant::now() - std::time::Duration::from_secs(2))),
+                2 | 3 => {
+                    let name = if case == 2 { "camera" } else { "" };
+                    assert!(m.change(&resources(vec![held(1, Value::str(name))])));
+                    m.receiver_request_ui_at(std::time::Instant::now());
+                    assert!(!m.screen_owned());
+                    assert!(m.change(&resources(vec![named(1, 4, Value::str(name))])));
+                    assert!(m.change(&release));
+                }
+                4 => assert!(!m.change(&resources(vec![held(1, Value::str("park")), resource(9, 4)]))),
+                _ => {}
+            }
+            m.receiver_request_ui_at(std::time::Instant::now());
+            assert!(!m.screen_owned());
+            assert!(m.change(&change(1, 4)));
+            assert!(m.screen_owned());
+        }
     }
 
     #[test]
@@ -1391,7 +1847,7 @@ mod tests {
             ])])));
         } }
         let modes=Modes::from_info(&info,true,true);
-        assert!(!modes.audio_owned()); assert_eq!(modes.speech,0);
+        assert!(!modes.audio_owned()); assert_eq!((modes.apps[0], modes.speech), (0, -1));
     }
 
     fn camera_borrow(unborrow: i64) -> Value {
@@ -1428,6 +1884,20 @@ mod tests {
         assert_eq!(modes.screen_grant_generation(), grant);
         modes.request_ui();
         assert!(modes.screen_owned());
+    }
+
+    #[test]
+    fn smart_dhu_initial_borrow_blocks_even_a_user_priority_claim() {
+        let screen = Value::dict(vec![("resourceID", Value::int(1)), ("permanentEntity", Value::int(2)),
+            ("takeConstraint", Value::int(USER_INITIATED)), ("borrowConstraint", Value::int(ANYTIME))]);
+        let info = Value::dict(vec![("modes", Value::dict(vec![
+            ("initialPermanentEntity", Value::array(vec![screen])),
+            ("resources", Value::array(vec![camera_borrow(ANYTIME)])),
+        ]))]);
+        let mut m = Modes::from_info(&info, true, false);
+        assert!(!m.claim_startup_500());
+        assert!(!m.screen_owned());
+        assert!(m.audio_owned());
     }
 
     #[test]
@@ -1486,6 +1956,82 @@ mod tests {
         let parsed = bplist::parse(&response.body).unwrap(); assert_eq!(parsed.get("status").and_then(Value::as_int),Some(1)); assert!(parsed.get("params").is_none());
         assert_eq!(before,m.snapshot());
     }
+
+    #[test]
+    fn ccnc_absorbs_receiver_modes_changed_and_protects_other_profiles_and_active_call() {
+        let take_screen = Value::dict(vec![
+            ("type", Value::str("modesChanged")),
+            ("params", Value::dict(vec![
+                ("resources", Value::array(vec![
+                    Value::dict(vec![("resourceID", Value::int(1)), ("entity", Value::int(2)), ("permanentEntity", Value::int(1))]),
+                    Value::dict(vec![("resourceID", Value::int(2)), ("entity", Value::int(1)), ("permanentEntity", Value::int(1))]),
+                ])),
+                ("appStates", Value::array(vec![
+                    Value::dict(vec![("appStateID", Value::int(2)), ("entity", Value::int(2))]),
+                ])),
+            ])),
+        ]);
+        // Non-ccNC profiles ignore inbound modesChanged completely.
+        for mut other in [Modes::initial(), Modes::box_initial()] {
+            let before = other.snapshot();
+            assert!(other.response(&take_screen, &Default::default()).is_none());
+            assert_eq!(before, other.snapshot());
+        }
+
+        // ccNC absorbs screen borrow + audio grant, bumps receiver_audio_generation, and preserves an active phone call.
+        let mut ccnc = Modes::ccnc_initial(&Value::dict(vec![]), true);
+        ccnc.claim_ccnc_screen(false);
+        assert!(ccnc.screen_owned());
+        ccnc.set_phone_entity(1);
+        let audio_gen = std::sync::atomic::AtomicU64::new(0);
+        let reply = ccnc.response(&take_screen, &audio_gen).unwrap();
+        assert!(reply.body.is_empty());
+        assert!(!ccnc.screen_owned());
+        assert!(ccnc.phone_screen_lease().is_some());
+        assert!(ccnc.audio_owned());
+        assert!(reply.audio_returned);
+        assert_eq!(reply.receiver_audio_take, Some(false));
+        assert_eq!(audio_gen.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(ccnc.phone_entity(), 1, "active phone call must not be clobbered by receiver modesChanged");
+
+        // Malformed modesChanged is rejected atomically without mutating state.
+        let before = ccnc.snapshot();
+        let bad = Value::dict(vec![
+            ("type", Value::str("modesChanged")),
+            ("params", Value::dict(vec![("resources", Value::array(vec![
+                Value::dict(vec![("resourceID", Value::int(1)), ("entity", Value::int(1))]),
+                Value::dict(vec![("resourceID", Value::int(9)), ("entity", Value::int(1))]),
+            ]))])),
+        ]);
+        let bad_reply = ccnc.response(&bad, &audio_gen).unwrap();
+        assert!(bad_reply.body.is_empty());
+        assert_eq!(before, ccnc.snapshot());
+
+        // speechMode=-1 with entity=2 must never produce invalid (apps[0]=2, speech=-1),
+        // and an active phone speech lease (apps[0]=1) must be preserved.
+        let mut speech_ccnc = Modes::ccnc_initial(&Value::dict(vec![]), true);
+        let none_speech = Value::dict(vec![
+            ("type", Value::str("modesChanged")),
+            ("params", Value::dict(vec![("appStates", Value::array(vec![
+                Value::dict(vec![("appStateID", Value::int(1)), ("entity", Value::int(2)), ("speechMode", Value::int(-1))]),
+            ]))])),
+        ]);
+        assert!(speech_ccnc.response(&none_speech, &audio_gen).is_some());
+        assert_eq!((speech_ccnc.apps[0], speech_ccnc.speech), (0, -1));
+
+        let (begin, _lease) = speech_ccnc.speech_begin(true).unwrap();
+        assert!(speech_ccnc.commit_aux(&begin));
+        assert_eq!((speech_ccnc.apps[0], speech_ccnc.speech), (1, 1));
+        let car_speech = Value::dict(vec![
+            ("type", Value::str("modesChanged")),
+            ("params", Value::dict(vec![("appStates", Value::array(vec![
+                Value::dict(vec![("appStateID", Value::int(1)), ("entity", Value::int(2)), ("speechMode", Value::int(2))]),
+            ]))])),
+        ]);
+        assert!(speech_ccnc.response(&car_speech, &audio_gen).is_some());
+        assert_eq!((speech_ccnc.apps[0], speech_ccnc.speech), (1, 1),
+            "active phone speech must not be clobbered by receiver modesChanged");
+    }
 }
 
 #[cfg(test)]
@@ -1538,12 +2084,124 @@ mod speech_resource_tests {
         assert!(!m.audio_owned());
         let(next,_)=m.speech_begin(false).expect("next reply must use current receiver constraints");assert!(m.commit_aux(&next));
     }
+    fn receiver_speech(mode: i64) -> Value {
+        Value::dict(vec![("appStates", Value::array(vec![Value::dict(vec![
+            ("appStateID", Value::int(1)), ("speechMode", Value::int(mode)),
+        ])]))])
+    }
+
+    #[test]
+    fn speech_placeholder_and_peer_idle_preserve_pending_and_active_recognition() {
+        let mut m = Modes::box_initial();
+        let (start, lease) = m.recognition_begin().unwrap();
+        let epoch = m.audio_epoch;
+        for mode in [0, -1] { assert!(m.change(&receiver_speech(mode))); }
+        assert_eq!(epoch, m.audio_epoch);
+        assert!(m.speech_write_current(&start));
+        assert!(m.commit_aux(&start));
+        for mode in [0, -1] { assert!(m.change(&receiver_speech(mode))); }
+        assert!(lease.valid(&m));
+        assert!(m.change(&receiver_speech(1)));
+        assert!(!lease.valid(&m));
+        let release = m.speech_end(&lease).unwrap();
+        assert!(m.change(&receiver_speech(2)));
+        assert!(!m.speech_write_current(&release));
+        assert!(m.commit_aux(&release));
+        assert_eq!((m.apps[0], m.speech), (2, 2));
+        assert!(!m.audio_owned());
+        assert!(m.change(&receiver_speech(-1)));
+        assert!(m.recognition_begin().is_some());
+    }
+
+    #[test]
+    fn speech_return_cannot_release_a_new_call_after_receiver_retake() {
+        let mut m = Modes::box_initial();
+        let (start, old) = m.speech_begin(true).unwrap();
+        assert!(m.commit_aux(&start));
+        assert!(!m.call_can_use_main_audio());
+        let delayed = m.speech_end(&old).unwrap();
+        assert!(m.change(&take(ANYTIME)));
+        let clear = m.speech_end(&old).unwrap();
+        assert!(m.commit_aux(&clear));
+        let (call, current) = m.call_audio_begin().unwrap();
+        assert!(m.commit_call_audio(&call));
+        assert!(!m.commit_aux(&delayed));
+        assert!(m.speech_end(&old).is_none());
+        assert!(current.valid(&m));
+    }
+
+    #[test]
+    fn receiver_phone_cycle_revokes_speech_without_losing_its_cleanup() {
+        let mut m = Modes::box_initial();
+        let (start, old) = m.recognition_begin().unwrap();
+        assert!(m.commit_aux(&start));
+        m.set_phone_entity(2);
+        assert!(!old.valid(&m));
+        m.set_phone_entity(0);
+        assert!(!old.valid(&m));
+        let cleanup = m.speech_end(&old).unwrap();
+        assert!(m.commit_aux(&cleanup));
+        assert!(!m.audio_owned());
+        assert!(m.recognition_begin().is_some());
+        assert!(Modes::initial().call_can_use_main_audio());
+    }
+
+    #[test]
+    fn rapid_wake_adopts_only_the_outstanding_speech_borrow() {
+        let mut m = Modes::box_initial();
+        let (start, old) = m.recognition_begin().unwrap();
+        assert!(m.commit_aux(&start));
+        let delayed = m.speech_end(&old).unwrap();
+        assert!(m.change(&receiver_speech(1)));
+        assert!(m.change(&receiver_speech(-1)));
+        let (again, current) = m.speech_begin(true).unwrap();
+        assert!(m.commit_aux(&again));
+        assert!(!m.commit_aux(&delayed));
+        assert!(m.speech_end(&old).is_none());
+        assert!(current.valid(&m));
+        let end = m.speech_end(&current).unwrap();
+        assert!(m.commit_aux(&end));
+        assert!(!m.audio_owned());
+        assert_eq!(m.resources[1].current, 2);
+        assert!(m.resources[1].borrows.is_empty());
+    }
+
+    #[test]
+    fn speech_cannot_take_a_call_borrow_or_commit_across_incoming_call() {
+        let mut m = Modes::box_initial();
+        let (pending, _) = m.recognition_begin().unwrap();
+        let (call, lease) = m.call_audio_begin().unwrap();
+        assert!(m.commit_call_audio(&call));
+        assert!(m.speech_begin(true).is_none());
+        assert!(!m.speech_write_current(&pending));
+        assert!(!m.commit_aux(&pending));
+        assert!(lease.valid(&m));
+    }
+
+    #[test]
+    fn failed_mode_transaction_identifies_reason_without_applying_earlier_rows() {
+        let mut m = Modes::initial();
+        let before = m.resources.clone();
+        let request = Value::dict(vec![("resources", Value::array(vec![
+            take(ANYTIME).get("resources").unwrap().as_array().unwrap()[0].clone(),
+            Value::dict(vec![("resourceID", Value::int(2)), ("transferType", Value::int(99))]),
+        ]))]);
+        assert_eq!(m.checked_change(&request, std::time::Instant::now()), Err("transfer-type"));
+        assert_eq!(m.resources, before);
+        assert_eq!(m.checked_change(&receiver_speech(9), std::time::Instant::now()), Err("speech-mode"));
+    }
+
     #[test] fn receiver_speech_update_prevents_old_end_from_clearing_its_app() {
         let mut m=Modes::box_initial();let(proposal,lease)=m.speech_begin(false).unwrap();assert!(m.commit_aux(&proposal));
         assert!(m.change(&Value::dict(vec![("appStates",Value::array(vec![Value::dict(vec![
             ("appStateID",Value::int(1)),("speechMode",Value::int(2)),
         ])]))])));
-        assert!(!lease.valid(&m));assert!(m.speech_end(&lease).is_none());assert_eq!(m.apps[0],2);assert_eq!(m.speech,2);
+        assert!(!lease.valid(&m));
+        let release = m.speech_end(&lease).unwrap();
+        assert!(m.commit_aux(&release));
+        assert!(!m.audio_owned());
+        assert!(m.speech_end(&lease).is_none());
+        assert_eq!((m.apps[0], m.speech), (2, 2));
     }
     #[test] fn navigation_changes_only_its_app_state_and_does_not_invalidate_speech() {
         let mut m=Modes::initial(); let (speech,lease)=m.speech_begin(false).unwrap(); assert!(m.commit_aux(&speech));

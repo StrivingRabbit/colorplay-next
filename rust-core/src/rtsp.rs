@@ -251,6 +251,7 @@ fn find_head_separator(buf: &[u8]) -> Option<usize> {
 /// - 入向请求（车机发来的 POST /command 等）：及时应答，非法 `/command` 回 400、未知命令回 501，
 ///   `/command` 的 body 经 [RtspChannel::inbound] 交给上层分发。
 pub struct RtspChannel {
+    pub(crate) call_mute: crate::call_mute::FeedbackTarget,
     pub(crate) nav_recovery_feedback: std::sync::OnceLock<mpsc::Sender<crate::nav_recovery_diagnostics::Event>>,
     pub(crate) focus_transfer: std::sync::OnceLock<crate::receiver_ui::FocusSession>,
     pub(crate) cluster_display: std::sync::OnceLock<Vec<crate::cluster_screen::Display>>,
@@ -326,13 +327,83 @@ struct SessionEnd {
     map_suggestion_replies: Mutex<VecDeque<(u64, i32)>>,
     probe_setup_replies: Mutex<VecDeque<(u64, i32)>>,
     cluster_ingress: Arc<crate::cluster_screen::Ingress>,
-    native_navigation_pending: Mutex<NativeNavigationPending>,
+    pending_mode_changes: Mutex<PendingModeChanges>,
+    mode_changes_drained: tokio::sync::Notify,
+    control_audio_reply: std::sync::OnceLock<std::sync::Weak<CommandHandler>>,
     modes: std::sync::OnceLock<Arc<Mutex<crate::modes::Modes>>>,
     bmw_audio_diagnostics: std::sync::OnceLock<BmwAudioDiagnostics>,
     ccnc_keep_alive: std::sync::OnceLock<Mutex<CcncKeepAlive>>,
+    carwith_startup: std::sync::OnceLock<Arc<CarWithStartup>>,
     uri: Arc<std::sync::OnceLock<crate::rtsp_uri::SessionUri>>,
     session_header: Arc<SessionHeader>,
     status: watch::Sender<SessionEndStatus>,
+}
+
+pub(crate) struct CarWithStartup {
+    attempt: u64,
+    screen: Mutex<CarWithScreen>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct CarWithScreen {
+    round: u64,
+    dial: Option<tokio::time::Instant>,
+    ready: Option<tokio::time::Instant>,
+    connection: Option<u64>,
+    opened: Option<tokio::time::Instant>,
+    config: Option<tokio::time::Instant>,
+    idr: Option<tokio::time::Instant>,
+}
+
+impl CarWithStartup {
+    pub(crate) fn dial(&self, round: u64, at: tokio::time::Instant) {
+        let mut s = self.screen.lock();
+        if round <= s.round { return; }
+        s.round = round;
+        s.dial = Some(at);
+        s.ready = None;
+        s.config = None;
+        s.idr = None;
+    }
+
+    pub(crate) fn channels_ready(&self, round: u64, at: tokio::time::Instant) {
+        let mut s = self.screen.lock();
+        if s.round == round { s.ready.get_or_insert(at); }
+    }
+
+    pub(crate) fn installed(&self, connection: u64, opened: tokio::time::Instant) {
+        let mut s = self.screen.lock();
+        s.connection = Some(connection);
+        s.opened = Some(opened);
+        s.config = None;
+        s.idr = None;
+    }
+
+    pub(crate) fn written(&self, connection: u64, idr: bool, at: tokio::time::Instant) {
+        let mut screen = self.screen.lock();
+        // Round zero is an already-running source attached to a new RTSP session.
+        if screen.connection == Some(connection) &&
+            (screen.round == 0 || screen.ready.is_some_and(|ready| at >= ready)) {
+            let slot = if idr { &mut screen.idr } else { &mut screen.config };
+            slot.get_or_insert(at);
+        }
+    }
+
+    fn snapshot(&self) -> CarWithScreen { *self.screen.lock() }
+}
+
+impl CarWithScreen {
+    fn summary(&self, end: tokio::time::Instant) -> String {
+        let (dial, ready) = (self.dial, self.ready);
+        let ms = |a: Option<tokio::time::Instant>, b: Option<tokio::time::Instant>| {
+            b.filter(|t| *t <= end).and_then(|t| t.checked_duration_since(a?))
+                .map_or_else(|| "none".to_owned(), |d| d.as_millis().to_string())
+        };
+        format!("round={} streamConnectionID={:?} dial_to_channels_ms={} dial_to_end_ms={} channels_to_end_ms={} screen_open_to_end_ms={} screen_to_config_ms={} screen_to_idr_ms={} idr_to_end_ms={}",
+            self.round, self.connection, ms(dial, ready), ms(dial, Some(end)),
+            ms(ready, Some(end)), ms(self.opened, Some(end)), ms(self.opened, self.config),
+            ms(self.opened, self.idr), ms(self.idr, Some(end)))
+    }
 }
 
 // Shared by the control and event readers of one RTSP session. Only an
@@ -340,6 +411,7 @@ struct SessionEnd {
 #[derive(Default, Clone, Copy)]
 struct CcncKeepAlive {
     connection: Option<u64>,
+    opened: Option<tokio::time::Instant>,
     writes: u64,
     first: Option<tokio::time::Instant>,
     last: Option<tokio::time::Instant>,
@@ -350,8 +422,8 @@ impl CcncKeepAlive {
         let elapsed = |at: Option<tokio::time::Instant>| at
             .and_then(|t| now.checked_duration_since(t))
             .map_or_else(|| "none".to_owned(), |d| d.as_millis().to_string());
-        format!("streamConnectionID={:?} writes={} first_keepalive_to_eof_ms={} last_keepalive_to_eof_ms={}",
-            self.connection, self.writes, elapsed(self.first), elapsed(self.last))
+        format!("streamConnectionID={:?} writes={} first_keepalive_to_eof_ms={} last_keepalive_to_eof_ms={} screen_open_to_eof_ms={}",
+            self.connection, self.writes, elapsed(self.first), elapsed(self.last), elapsed(self.opened))
     }
 }
 
@@ -440,19 +512,72 @@ impl BmwAudioDiagnostics {
     }
 }
 
-#[derive(Default)]
-struct NativeNavigationPending { updates: usize, takes: usize }
+// The two sockets have independent CSeq, writers and encryption counters. Share
+// only the business result of an overlapping, identical main-audio request.
+struct AudioChange {
+    resource: Option<crate::bplist::Value>,
+    response: std::sync::OnceLock<(Vec<u8>, Option<ReceiverAudioReturn>)>,
+}
 
-struct NativeNavigationUpdate<'a> {
-    pending: &'a Mutex<NativeNavigationPending>,
+#[derive(Default)]
+struct PendingModeChanges {
+    all: usize,
+    navigation_updates: usize,
+    navigation_takes: usize,
+    audio: usize,
+    last_audio: Option<(bool, std::sync::Weak<AudioChange>)>,
+    audio_queue: VecDeque<std::sync::Weak<AudioChange>>,
+    untake: std::sync::Weak<AudioChange>,
+}
+
+impl PendingModeChanges {
+    fn awaiting_reclaim_ack(&self, epoch: u64) -> bool {
+        self.untake.upgrade().is_some_and(|change| {
+            // The handler may have unlocked Modes before publishing its result.
+            change.response.get().is_none_or(|(_, returned)| {
+                returned.is_some_and(|r| r.requires_claim && r.epoch == epoch)
+            })
+        })
+    }
+
+    fn register_audio(&mut self, event: bool, resource: Option<crate::bplist::Value>) -> Arc<AudioChange> {
+        self.audio += 1;
+        // Consume at most one mirror. Never collapse a fresh assertion on the
+        // same socket, a different borrowID or a Take after an intervening return.
+        if let Some((previous, weak)) = self.last_audio.take() {
+            if previous != event && resource.is_some() {
+                if let Some(change) = weak.upgrade() {
+                    if change.resource == resource { return change; }
+                }
+            }
+        }
+        let change = Arc::new(AudioChange { resource, response: Default::default() });
+        self.last_audio = Some((event, Arc::downgrade(&change)));
+        self.audio_queue.push_back(Arc::downgrade(&change));
+        change
+    }
+}
+
+struct PendingModeChange<'a> {
+    session: &'a SessionEnd,
+    control_reply: Option<CommandReply>,
+    audio: Option<Arc<AudioChange>>,
+    navigation: bool,
     takes: bool,
 }
 
-impl Drop for NativeNavigationUpdate<'_> {
+impl Drop for PendingModeChange<'_> {
     fn drop(&mut self) {
-        let mut pending = self.pending.lock();
-        pending.updates -= 1;
-        pending.takes -= usize::from(self.takes);
+        let mut pending = self.session.pending_mode_changes.lock();
+        pending.all -= 1;
+        pending.navigation_updates -= usize::from(self.navigation);
+        pending.navigation_takes -= usize::from(self.takes);
+        if let Some(audio) = self.audio.take() {
+            drop(audio);
+            pending.audio -= 1;
+            pending.audio_queue.retain(|entry| entry.strong_count() != 0);
+        } else if pending.all != 0 { return; }
+        self.session.mode_changes_drained.notify_waiters();
     }
 }
 
@@ -477,6 +602,34 @@ impl Drop for TeardownAck<'_> {
 }
 
 impl SessionEnd {
+    // Apply transfers in parser order across both sockets, independently of
+    // ACK completion. No queue lock is held through a callback or socket write.
+    async fn apply_audio_change(&self, change: &Arc<AudioChange>,
+        apply: impl FnOnce() -> (Vec<u8>, Option<ReceiverAudioReturn>),
+    ) -> (Vec<u8>, bool) {
+        loop {
+            let ready = self.mode_changes_drained.notified();
+            if change.response.get().is_some() || self.pending_mode_changes.lock()
+                .audio_queue.front().is_some_and(|entry| entry.as_ptr() == Arc::as_ptr(change)) {
+                break;
+            }
+            ready.await;
+        }
+        let mut mirrored = true;
+        let (body, _) = change.response.get_or_init(|| {
+            mirrored = false;
+            if change.resource.as_ref().and_then(|r| r.get("transferType")?.as_int()) == Some(2) {
+                self.pending_mode_changes.lock().untake = Arc::downgrade(change);
+            }
+            apply()
+        });
+        if !mirrored {
+            self.pending_mode_changes.lock().audio_queue.pop_front();
+            self.mode_changes_drained.notify_waiters();
+        }
+        (body.clone(), mirrored)
+    }
+
     fn mode_snapshot(&self, body: &[u8], reply: bool) -> Option<ModeSnapshot<'_>> {
         let modes = self.modes.get()?;
         let value = crate::bplist::parse(body).ok()?;
@@ -486,22 +639,44 @@ impl SessionEnd {
         if !apps.iter().any(|app| matches!(app.get("appStateID").and_then(crate::bplist::Value::as_int), Some(1 | 2))) {
             return None;
         }
-        Some(ModeSnapshot { modes, native_pending: &self.native_navigation_pending, value })
+        Some(ModeSnapshot { modes, native_pending: &self.pending_mode_changes, proposed: Some(value), native_reply: false, startup_claim: None,
+            claim_epoch: (!reply).then(|| modes.lock().call_audio_epochs().1) })
     }
 
-    fn register_native_navigation(&self, command: &crate::bplist::Value) -> Option<NativeNavigationUpdate<'_>> {
-        if command.get("type").and_then(crate::bplist::Value::as_str) != Some("changeModes") { return None; }
-        let apps = command.get("params")?.get("appStates")?.as_array()?;
-        if apps.len() > 8 { return None; }
+    fn register_mode_change(&self, command: &crate::bplist::Value, event: bool) -> Option<PendingModeChange<'_>> {
+        if command.get("type")?.as_str()? != "changeModes" { return None; }
+        let params = command.get("params")?;
+        let apps = params.get("appStates").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or_default();
+        let resources = params.get("resources").and_then(|v| v.as_array());
+        if apps.is_empty() && resources.is_none_or(Vec::is_empty) { return None; }
+        // All nonempty changes can invalidate a full navigation snapshot. Keep the
+        // existing HUD and native navigation gates specific to event appStateID 3.
         let mut states = apps.iter().filter_map(|app| {
             (app.get("appStateID")?.as_int()? == 3).then_some(app.get("state")?.as_bool()?)
         });
-        let first = states.next()?;
-        let takes = first || states.any(|state| state);
-        let mut pending = self.native_navigation_pending.lock();
-        pending.updates += 1;
-        pending.takes += usize::from(takes);
-        Some(NativeNavigationUpdate { pending: &self.native_navigation_pending, takes })
+        let first = if event && apps.len() <= 8 { states.next() } else { None };
+        let navigation = first.is_some();
+        let takes = first.is_some_and(|active| active || states.any(|state| state));
+        let mut pending = self.pending_mode_changes.lock();
+        pending.all += 1;
+        pending.navigation_updates += usize::from(navigation);
+        pending.navigation_takes += usize::from(takes);
+        let standalone = control_audio_change(command);
+        let control_reply = if !event && standalone {
+            self.control_audio_reply.get().and_then(std::sync::Weak::upgrade)
+        } else { None };
+        let audio = resources.filter(|entries| (event || control_reply.is_some()) && entries.iter().take(8)
+            .any(|r| r.get("resourceID").and_then(|v| v.as_int()) == Some(2))).map(|entries| {
+            let resource = standalone.then(|| {
+                let mut value = entries[0].clone();
+                if let crate::bplist::Value::Dict(fields) = &mut value {
+                    fields.sort_by(|(a, _), (b, _)| a.as_str().cmp(&b.as_str()));
+                }
+                value
+            });
+            pending.register_audio(event, resource)
+        });
+        Some(PendingModeChange { session: self, control_reply, audio, navigation, takes })
     }
 
     fn matches_teardown(&self, msg: &RtspMessage) -> bool {
@@ -547,18 +722,39 @@ impl SessionEnd {
 
 struct ModeSnapshot<'a> {
     modes: &'a Mutex<crate::modes::Modes>,
-    native_pending: &'a Mutex<NativeNavigationPending>,
-    value: crate::bplist::Value,
+    startup_claim: Option<&'static str>,
+    native_pending: &'a Mutex<PendingModeChanges>,
+    // Claims and business replies carry a specific transition. Only unsolicited
+    // state feedback describes the live owners at the first socket write.
+    proposed: Option<crate::bplist::Value>,
+    claim_epoch: Option<u64>,
+    native_reply: bool,
 }
 
 impl ModeSnapshot<'_> {
-    fn encoded(&self, navigation: Option<i64>) -> Vec<u8> {
+    fn encoded(&self, modes: &crate::modes::Modes, pending: &PendingModeChanges) -> Vec<u8> {
         use crate::bplist::Value;
         fn get_mut<'a>(value: &'a mut Value, key: &str) -> Option<&'a mut Value> {
             let Value::Dict(fields) = value else { return None; };
             fields.iter_mut().find(|(name, _)| name.as_str() == Some(key)).map(|(_, value)| value)
         }
-        let mut value = self.value.clone();
+        let mut value = self.proposed.clone().unwrap_or_else(|| modes.declaration_value());
+        // Even an unrelated event ACK includes both resources. Until the
+        // permanent Untake is on the wire it can only report the free slot.
+        if pending.awaiting_reclaim_ack(modes.call_audio_epochs().1) {
+            if let Some(Value::Array(rows)) = get_mut(&mut value, "params").and_then(|p| get_mut(p, "resources")) {
+                for row in rows {
+                    if row.get("resourceID").and_then(Value::as_int) == Some(2)
+                        && row.get("entity").and_then(Value::as_int) == Some(1) {
+                        for key in ["entity", "permanentEntity"] {
+                            if let Some(field) = get_mut(row, key) { *field = Value::int(0); }
+                        }
+                    }
+                }
+            }
+        }
+        if self.native_reply { return crate::bplist::encode(&value); }
+        let navigation = modes.wire_navigation(pending.navigation_updates != 0);
         if let Some(Value::Array(apps)) = get_mut(&mut value, "params").and_then(|params| get_mut(params, "appStates")) {
             apps.retain_mut(|app| {
                 if app.get("appStateID").and_then(Value::as_int) != Some(3) { return true; }
@@ -576,15 +772,37 @@ impl ModeSnapshot<'_> {
     ) -> io::Result<Option<(usize, Vec<u8>, Option<u64>, Vec<u8>, T)>> {
         loop {
             writer.writable().await?;
-            let modes = self.modes.lock();
+            let mut modes = self.modes.lock();
             if condition.is_some_and(|is_current| !is_current(&modes)) { return Ok(None); }
             let native_pending = self.native_pending.lock();
-            let body = self.encoded(modes.wire_navigation(native_pending.updates != 0));
+            // An Untake reply still owes the receiver entity=0 before we may
+            // advertise the reclaimed resource. Release the writer for that ACK.
+            if self.proposed.is_none() && native_pending.all != 0 { return Ok(None); }
+            if self.claim_epoch.is_some_and(|epoch| native_pending.audio != 0 || modes.call_audio_epochs().1 != epoch) {
+                return Ok(None);
+            }
+            // A queued Take must not change the permanent owner observed by a
+            // parking Borrow. Recheck eligibility on every writable wakeup.
+            let claim = self.startup_claim.and_then(|_| {
+                let mut next = modes.clone();
+                next.claim_startup_500().then_some(next)
+            });
+            let body = self.encoded(claim.as_ref().unwrap_or(&modes), &native_pending);
             let (plaintext, metadata) = encode(&body);
             let (wire, counter) = preview_wire(cipher, plaintext);
             match writer.try_write(&wire) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(written) => return Ok(Some((written, wire, counter, body, metadata))),
+                Ok(written) => {
+                    if let Some(reason) = self.startup_claim {
+                        let claimed = claim.is_some();
+                        if let Some(next) = claim { *modes = next; }
+                        let state = modes.diagnostics();
+                        drop(native_pending);
+                        drop(modes);
+                        crate::emit_log(&format!("MODES: startup reason={reason} takeConstraint=500 priority=500 claimed={claimed} {state}"));
+                    }
+                    return Ok(Some((written, wire, counter, body, metadata)));
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(error) => return Err(error),
             }
@@ -610,6 +828,7 @@ pub(crate) enum InstrumentSetupKind { Probe, Selected, SelectedWithGrace }
 
 enum RequestPurpose<'a> {
     Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure), BluetoothHandoff,
+    ModeFeedback(&'a Mutex<crate::modes::Modes>, Option<&'static str>),
     AudiMib3Release,
     InstrumentSetup(InstrumentSetupKind, &'a DeferredReply, ReplyCancellation<'a>), NavigationDuck(&'a DeferredReply),
     Metrics, RealtimeFlush, BoxHid(&'a DeferredReply), CheckedModes(ModeWriteCondition<'a>),
@@ -810,9 +1029,21 @@ impl RtspChannel {
         self.session_end.ccnc_keep_alive.get_or_init(Default::default);
     }
 
-    pub(crate) fn main_screen_installed(&self, connection: u64) {
+    pub(crate) fn enable_carwith_startup(&self, source: Arc<crate::carlife::DiagnosticPhase>) {
+        let trace = Arc::new(CarWithStartup { attempt: source.source_attempt, screen: Default::default() });
+        let mut slot = source.startup.lock();
+        if self.session_end.carwith_startup.set(trace.clone()).is_ok() {
+            *slot = Arc::downgrade(&trace);
+        }
+    }
+
+    pub(crate) fn carwith_startup(&self) -> Option<Arc<CarWithStartup>> {
+        self.session_end.carwith_startup.get().cloned()
+    }
+
+    pub(crate) fn main_screen_installed(&self, connection: u64, opened: tokio::time::Instant) {
         if let Some(trace) = self.session_end.ccnc_keep_alive.get() {
-            *trace.lock() = CcncKeepAlive { connection: Some(connection), ..Default::default() };
+            *trace.lock() = CcncKeepAlive { connection: Some(connection), opened: Some(opened), ..Default::default() };
         }
     }
 
@@ -921,14 +1152,19 @@ impl RtspChannel {
         (!*closed).then(run)
     }
 
+    pub(crate) fn without_pending_mode_change<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
+        let pending = self.session_end.pending_mode_changes.lock();
+        if pending.all == 0 { Some(run()) } else { None }
+    }
+
     pub(crate) fn without_pending_native_navigation<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
-        let pending = self.session_end.native_navigation_pending.lock();
-        if pending.updates == 0 { Some(run()) } else { None }
+        let pending = self.session_end.pending_mode_changes.lock();
+        if pending.navigation_updates == 0 { Some(run()) } else { None }
     }
 
     pub(crate) fn without_pending_native_navigation_take<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
-        let pending = self.session_end.native_navigation_pending.lock();
-        if pending.takes == 0 { Some(run()) } else { None }
+        let pending = self.session_end.pending_mode_changes.lock();
+        if pending.navigation_takes == 0 { Some(run()) } else { None }
     }
 
     pub(crate) fn end_detail(&self, fallback: RtspEndCause) -> &'static str {
@@ -987,6 +1223,9 @@ impl RtspChannel {
     pub(crate) fn spawn_event_with_cipher(&self, read: OwnedReadHalf, write: OwnedWriteHalf,
         cipher: Option<ControlCipher>, reply: Option<CommandReply>, observer: EventObserver,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<RtspMessage>) {
+        if let Some(reply) = &reply {
+            let _ = self.session_end.control_audio_reply.set(Arc::downgrade(reply));
+        }
         Self::spawn_with_reply(read, write, cipher, reply, self.view_areas.clone(),
             Some((observer, self.session_end.clone())))
     }
@@ -1059,6 +1298,7 @@ impl RtspChannel {
 
         let this = Arc::new(Self {
             nav_recovery_feedback: Default::default(),
+            call_mute: Default::default(),
             trace_id,
             event_trace,
             session_end,
@@ -1266,6 +1506,35 @@ impl RtspChannel {
             timeout, None, RequestPurpose::Ordinary, check).await
     }
 
+    pub(crate) async fn send_mode_feedback(&self, modes: &Mutex<crate::modes::Modes>, body: &[u8]) -> Result<RtspMessage, String> {
+        self.send_live_modes(modes, body, Duration::from_secs(3), None).await
+    }
+
+    pub(crate) async fn send_live_modes(&self, modes: &Mutex<crate::modes::Modes>, body: &[u8],
+        timeout: Duration, startup_claim: Option<&'static str>) -> Result<RtspMessage, String> {
+        let path = self.session_uri.get().map_or("/command", |uri| uri.resolve("POST", "/command"));
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let drained = self.session_end.mode_changes_drained.notified();
+            if !self.session_is_live() { return Err("modes feedback session ended".into()); }
+            if self.session_end.pending_mode_changes.lock().all != 0 {
+                tokio::select! {
+                    _ = drained => (),
+                    _ = self.wait_for_session_end() => return Err("modes feedback session ended".into()),
+                    _ = tokio::time::sleep_until(deadline) => return Err("modes feedback blocked by receiver ACK".into()),
+                }
+                continue;
+            }
+            let timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if timeout.is_zero() { return Err("modes feedback deadline expired".into()); }
+            match self.request_resolved("POST", path, body, "application/x-apple-binary-plist", &[],
+                timeout, None, RequestPurpose::ModeFeedback(modes, startup_claim), None).await {
+                Err(RequestError::Withdrawn) => continue, // raced an inbound request before the first byte
+                result => return result.map_err(|e| e.to_string()),
+            }
+        }
+    }
+
     /// Check ownership under the same mode lock that refreshes appStateID=3 on write.
     pub(crate) async fn request_call_modes(&self, body: &[u8],
         condition: ModeWriteCondition<'_>) -> Result<RtspMessage, RequestError> {
@@ -1451,11 +1720,31 @@ impl RtspChannel {
 
         // Snapshot after taking the writer so queued requests can use the latest SETUP reply.
         let optional_write = matches!(purpose, RequestPurpose::Metrics | RequestPurpose::RealtimeFlush | RequestPurpose::BoxHid(_));
-        let mut w = if optional_write {
-            self.write.try_lock().map_err(|_| RequestError::Withdrawn)?
-        } else {
-            tokio::time::timeout_at(deadline, self.write.lock()).await
-                .map_err(|_| format!("RTSP 等待写锁超时 CSeq={cseq} {method} {path}"))?
+        let snapshot = match purpose {
+            RequestPurpose::ModeFeedback(modes, startup_claim) => Some(ModeSnapshot {
+                startup_claim,
+                modes, native_pending: &self.session_end.pending_mode_changes, proposed: None, claim_epoch: None, native_reply: false,
+            }),
+            // The final MIB3 declaration ends projection even if the phone keeps navigating.
+            RequestPurpose::AudiMib3Release => None,
+            _ if kind == Some("RESOURCE") && check.is_none() => self.session_end.mode_snapshot(body, false),
+            _ => None,
+        };
+        let mut w = loop {
+            let writer = if optional_write {
+                self.write.try_lock().map_err(|_| RequestError::Withdrawn)?
+            } else {
+                tokio::time::timeout_at(deadline, self.write.lock()).await
+                    .map_err(|_| format!("RTSP 等待写锁超时 CSeq={cseq} {method} {path}"))?
+            };
+            let drained = self.session_end.mode_changes_drained.notified();
+            if snapshot.as_ref().is_none_or(|s| s.claim_epoch.is_none())
+                || self.session_end.pending_mode_changes.lock().audio == 0 { break writer; }
+            // The receiver's ACK may need this very writer. Recheck the epoch
+            // and pending count atomically with the first byte after waking.
+            drop(writer);
+            tokio::time::timeout_at(deadline, drained).await
+                .map_err(|_| RequestError::Withdrawn)?;
         };
         if self.is_closed() { return Err(RequestError::Other("控制通道已关闭".into())); }
         let session_header = if extra_headers.iter().any(|(key,_)| key.eq_ignore_ascii_case("session")) {
@@ -1490,11 +1779,6 @@ impl RtspChannel {
                 }
             }
         };
-        // The final MIB3 declaration ends projection even if the phone keeps navigating.
-        // Only live snapshots should refresh (or omit) appStateID 3 at first write.
-        let audi_release = matches!(purpose, RequestPurpose::AudiMib3Release);
-        let snapshot = (kind == Some("RESOURCE") && check.is_none() && !audi_release)
-            .then(|| self.session_end.mode_snapshot(body, false)).flatten();
         let mode_condition = match purpose {
             RequestPurpose::CheckedModes(condition) if snapshot.is_some() => Some(condition),
             RequestPurpose::CheckedModes(_) => return Err(RequestError::Withdrawn),
@@ -1585,7 +1869,7 @@ impl RtspChannel {
             let path = if mgu_handoff { "mgu" } else { "generic" };
             crate::emit_hid_log(&format!("HFP-NATIVE: disable_bluetooth_written mono_ms={mono_ms} rtsp={} cseq={cseq} path={path}", self.trace_id));
         }
-        if audi_release {
+        if matches!(purpose, RequestPurpose::AudiMib3Release) {
             let sent = written_snapshot.as_ref().map_or(body, |(bytes, _)| bytes.as_slice());
             log(format!("SESSION-CLOSE: audi_mib3 release written RTSP#{} CSeq={cseq} {}",
                 self.trace_id, crate::resource_trace::audi_release_summary(sent)));
@@ -1909,7 +2193,19 @@ impl Drop for RtspChannel {
     }
 }
 
-pub type CommandReply = Arc<dyn Fn(&mut RtspMessage) -> Option<Vec<u8>> + Send + Sync>;
+type CommandHandler = dyn Fn(&mut RtspMessage) -> Option<Vec<u8>> + Send + Sync;
+pub type CommandReply = Arc<CommandHandler>;
+
+// Only route a standalone main-audio transfer on the control connection.
+// A combined event must never be partially applied or trigger UI side effects here.
+pub(crate) fn control_audio_change(command: &crate::bplist::Value) -> bool {
+    use crate::bplist::Value;
+    if command.get("type").and_then(Value::as_str) != Some("changeModes") { return false; }
+    let Some(params) = command.get("params") else { return false; };
+    if params.get("appStates").is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty)) { return false; }
+    let Some(resources) = params.get("resources").and_then(Value::as_array) else { return false; };
+    resources.len() == 1 && resources[0].get("resourceID").and_then(Value::as_int) == Some(2)
+}
 pub type EventObserver = Arc<dyn Fn(u64, &str) + Send + Sync>;
 struct EventTrace {
     id: u64,
@@ -1921,6 +2217,11 @@ impl EventTrace {
         let first_close = !std::mem::replace(&mut *self.closed.lock(), true);
         if first_close { (self.observe)(self.id, cause); }
     }
+}
+
+fn control_read_end(id: u64, reason: &str) {
+    crate::emit_media_trace(crate::timing::monotonic_nanos() / 1_000_000,
+        "control_read_end", &format!("RTSP#{id} reason={reason}"));
 }
 
 fn io_close_reason(operation: &str, error: &std::io::Error) -> String {
@@ -1968,7 +2269,7 @@ impl InstrumentSelectionSequences {
 struct InboundRequest<'a> {
     message: RtspMessage,
     ui_type: Option<&'static str>,
-    native_navigation: Option<NativeNavigationUpdate<'a>>,
+    mode_change: Option<PendingModeChange<'a>>,
     audio_mode: Option<(u64, crate::resource_trace::AudioModeRequest)>,
     _budget: tokio::sync::OwnedSemaphorePermit,
 }
@@ -2042,7 +2343,7 @@ async fn read_messages<'a>(
             biased;
             _ = tokio::time::sleep_until(backlog_deadline.unwrap_or_else(tokio::time::Instant::now)),
                 if backlog_deadline.is_some() => {
-                if let Some(trace) = event_trace { trace.close("inbound_ack_backlog"); }
+                if let Some(trace) = event_trace { trace.close("inbound_ack_backlog"); } else { control_read_end(trace_id, "inbound_ack_backlog"); }
                 crate::emit_log(&format!("RTSP#{trace_id}: inbound ACK queue did not advance; closing reader"));
                 break;
             }
@@ -2054,8 +2355,17 @@ async fn read_messages<'a>(
             }
             result = read.read(&mut chunk) => result,
         };
+        let disconnect_snapshot = || session_end.carwith_startup.get().map(|trace|
+            (trace.attempt, trace.snapshot(), tokio::time::Instant::now()));
+        let log_disconnect = |stage: &str, snapshot: Option<(u64, CarWithScreen, tokio::time::Instant)>| {
+            if let Some((attempt, screen, at)) = snapshot {
+                let channel = if event_trace.is_some() { "event" } else { "control" };
+                crate::emit_log(&format!("CARWITH-START: stage={stage} RTSP#{trace_id} channel={channel} attempt={attempt} {}", screen.summary(at)));
+            }
+        };
         let n = match read_result {
             Ok(0) => {
+                let end = disconnect_snapshot();
                 let screen = session_end.ccnc_keep_alive.get().map(|trace| {
                     let state = trace.lock();
                     (*state, tokio::time::Instant::now())
@@ -2065,8 +2375,11 @@ async fn read_messages<'a>(
                     // Capture read order before diagnostics or queued event dispatch can yield.
                     session_end.record_end(RtspEndCause::EventClosed);
                     trace.close("peer_eof");
+                } else {
+                    control_read_end(trace_id, "peer_eof");
                 }
                 crate::emit_log(&format!("RTSP#{trace_id}: 对端 EOF，未完成事务={}，残留密文={}B 明文={}B", pending.lock().len(), raw.len(), plain.len()));
+                log_disconnect("peer_eof", end);
                 if let Some((trace, at)) = screen {
                     let channel = if event_trace.is_some() { "event" } else { "control" };
                     crate::emit_log(&format!("HYUNDAI-CCNC: RTSP#{trace_id} peer_eof channel={channel} type=110 {}", trace.eof_summary(at)));
@@ -2075,7 +2388,11 @@ async fn read_messages<'a>(
             }
             Ok(n) => n,
             Err(error) => {
-                if let Some(trace) = &event_trace { trace.close(&io_close_reason("read_error", &error)); }
+                let end = disconnect_snapshot();
+                let reason = io_close_reason("read_error", &error);
+                if let Some(trace) = &event_trace { trace.close(&reason); }
+                else { control_read_end(trace_id, &reason); }
+                log_disconnect("read_error", end);
                 crate::emit_log(&format!("RTSP#{trace_id}: 读取失败：{error}，未完成事务={}", pending.lock().len()));
                 break;
             }
@@ -2093,7 +2410,7 @@ async fn read_messages<'a>(
                         Some(p)
                     }
                     Err(e) => {
-                        if let Some(trace) = &event_trace { trace.close("decrypt_error"); }
+                        if let Some(trace) = &event_trace { trace.close("decrypt_error"); } else { control_read_end(trace_id, "decrypt_error"); }
                         log::error!("EVENT/CTRL: {e}——关闭通道");
                         crate::emit_log(&format!("RTSP#{trace_id}: 本地解密失败：{e}，关闭通道，未完成事务={}", pending.lock().len()));
                         break;
@@ -2125,13 +2442,13 @@ async fn read_messages<'a>(
                 .then(|| crate::bplist::parse_rtsp(&message.body).ok()).flatten();
             // Event changeModes applies in dispatch order. Fence cross-socket claims now,
             // including while a previous event response is waiting for the writer.
-            let native_navigation = event_trace.and(command.as_ref())
-                .and_then(|body| session_end.register_native_navigation(body));
-            (message, capture.then(|| head.to_vec()), head.len(), command, native_navigation)
+            let mode_change = command.as_ref()
+                .and_then(|body| session_end.register_mode_change(body, event_trace.is_some()));
+            (message, capture.then(|| head.to_vec()), head.len(), command, mode_change)
         }) {
             Ok(messages) => messages,
             Err(error) => {
-                if let Some(trace) = &event_trace { trace.close(&format!("invalid_framing: {error}")); }
+                if let Some(trace) = &event_trace { trace.close(&format!("invalid_framing: {error}")); } else { control_read_end(trace_id, "invalid_framing"); }
                 crate::emit_log(&format!("RTSP#{trace_id}: invalid framing: {error}; closing reader"));
                 break;
             }
@@ -2139,7 +2456,7 @@ async fn read_messages<'a>(
         // Learn the Session header in wire order. Wake transaction waiters after registering the
         // whole batch so a following TEARDOWN or selection can fence their next write.
         let mut responses = Vec::new();
-        for (mut msg, raw_head, head_len, command, native_navigation) in messages {
+        for (mut msg, raw_head, head_len, command, mode_change) in messages {
             if msg.is_response() {
                 response_order += 1;
                 msg.response_order = response_order;
@@ -2247,7 +2564,7 @@ async fn read_messages<'a>(
                     command.as_ref().and_then(crate::resource_trace::AudioModeRequest::from_change_modes)
                         .map(|mode| (received_ns, mode))
                 } else { None };
-                let request = InboundRequest { message: msg, ui_type, native_navigation, audio_mode, _budget: budget };
+                let request = InboundRequest { message: msg, ui_type, mode_change, audio_mode, _budget: budget };
                 if deferred.is_empty() {
                     match requests.try_send(request) {
                         Ok(()) => continue,
@@ -2287,7 +2604,7 @@ async fn dispatch_requests(
     let mut rejected_trace = 0u64;
     loop {
         let ordinary_live = !*retired.borrow();
-        let InboundRequest { message: mut msg, ui_type, native_navigation, audio_mode, _budget } = tokio::select! {
+        let InboundRequest { message: mut msg, ui_type, mode_change, audio_mode, _budget } = tokio::select! {
             biased;
             Some((msg, mut ack)) = teardowns.recv() => {
                 let cseq = msg.cseq();
@@ -2328,7 +2645,21 @@ async fn dispatch_requests(
             }
             continue;
         }
-        let body = reply.and_then(|f| f(&mut msg)).unwrap_or_default();
+        let handler = reply.or_else(|| mode_change.as_ref()?.control_reply.as_ref());
+        let audio = mode_change.as_ref().and_then(|update| update.audio.as_ref());
+        let (body, mirrored) = if let Some(change) = audio {
+            tokio::select! {
+                biased;
+                _ = retired.wait_for(|retired| *retired) => continue,
+                result = session_end.apply_audio_change(change, || {
+                    (handler.and_then(|f| f(&mut msg)).unwrap_or_default(), msg.main_audio_return)
+                }) => result,
+            }
+        } else {
+            (handler.and_then(|f| f(&mut msg)).unwrap_or_default(), false)
+        };
+        let audio_change = audio.is_some();
+        let native_navigation = mode_change.as_ref().is_some_and(|update| update.navigation);
         let log_audio_mode = |result: &io::Result<bool>| {
             if let (Some((received_ns, mode)), Some(diag)) = (&audio_mode, session_end.bmw_audio_diagnostics.get()) {
                 let control_id = diag.control_id;
@@ -2336,7 +2667,7 @@ async fn dispatch_requests(
                 let socket = if control_id == trace_id { "control" } else { "event" };
                 let ack_mono_ns = matches!(result, Ok(true)).then(crate::timing::monotonic_nanos);
                 diag.offer(format!(
-                    "BMW-AUDIO-ROUTE: control=RTSP#{control_id} socket=RTSP#{trace_id} ingress={socket} CSeq={cseq:?} rx_mono_ns={received_ns} ack_mono_ns={ack_mono_ns:?} changeModes ack={ack} {}",
+                    "BMW-AUDIO-ROUTE: control=RTSP#{control_id} socket=RTSP#{trace_id} ingress={socket} CSeq={cseq:?} rx_mono_ns={received_ns} ack_mono_ns={ack_mono_ns:?} changeModes ack={ack} mirrored={mirrored} {}",
                     mode.describe(&body)));
             }
         };
@@ -2351,9 +2682,9 @@ async fn dispatch_requests(
                 Ok(false) => (),
                 Err(error) => crate::emit_log(&format!("RTSP#{trace_id}: UI response failed type={ui_type} CSeq={cseq:?}: {error}")),
             }
-        } else if body.is_empty() && native_navigation.is_none() {
+        } else if body.is_empty() && !native_navigation {
             // Touch/iAP delivery remains immediate; it must not wait for a socket write.
-            let _ = inbound_tx.send(msg);
+            if !mirrored { let _ = inbound_tx.send(msg); }
             let result = respond_ordinary(write, cipher, &mut retired, protocol, cseq, 200, "OK", &body, None).await;
             log_audio_mode(&result);
             if let Err(error) = result {
@@ -2364,20 +2695,21 @@ async fn dispatch_requests(
             // modesChanged. CSeq/status are metadata; never dump private command bodies.
             // A native app3 ACK carries the state applied by this request. A queued native
             // update may still fence other traffic, including the next application claim.
-            let snapshot = if native_navigation.is_none() { session_end.mode_snapshot(&body, true) } else { None };
+            let mut snapshot = session_end.mode_snapshot(&body, true);
+            if let Some(snapshot) = &mut snapshot { snapshot.native_reply = native_navigation; }
             let result = respond_ordinary(write, cipher, &mut retired, protocol, cseq, 200, "OK", &body, snapshot).await;
             let written = matches!(&result, Ok(true));
-            if native_navigation.is_some() && !written {
-                session_end.record_end(RtspEndCause::EventClosed);
+            if (native_navigation || audio_change) && !written {
+                session_end.record_end(if reply.is_some() { RtspEndCause::EventClosed } else { RtspEndCause::ControlClosed });
             }
-            drop(native_navigation);
+            drop(mode_change);
             log_audio_mode(&result);
             match result {
                 Ok(true) => crate::emit_log(&format!("RTSP#{trace_id}: business response written CSeq={cseq:?} body={}B",body.len())),
                 Ok(false) => (),
                 Err(error) => crate::emit_log(&format!("RTSP#{trace_id}: business response failed CSeq={cseq:?}: {error}")),
             }
-            if !*retired.borrow() && (written || msg.main_audio_return.is_none()) {
+            if !mirrored && !*retired.borrow() && (written || msg.main_audio_return.is_none()) {
                 let _ = inbound_tx.send(msg);
             }
         }
@@ -2421,7 +2753,7 @@ mod ingress_metadata_tests {
 
     #[test]
     fn rejected_and_accepted_commands_have_metadata_without_private_bodies_or_urls() {
-        for (kind,expected) in [("futureCommand",501),("iAPSendMessage",200)] {
+        for (kind,expected) in [("futureCommand",501),("iAPSendMessage",200),("modesChanged",200),("audioZcdStatusChanged",200)] {
             let message=RtspMessage {
                 received_at: std::time::Instant::now(),
                 response_order: 0,
@@ -2467,6 +2799,10 @@ fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::
     let kind = command.get("type").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or(bad)?;
     let field = |name: &str| command.get(name).or_else(|| command.get("params").and_then(|p| p.get(name)));
     let valid = match kind {
+        "changeMapZoomLevel" => {
+            instrument.ok_or((501, "Not Implemented"))?.zoom(&command, message.received_at)?;
+            return Ok(None);
+        }
         "updateViewArea" => {
             if crate::receiver_ui::display_target(&command).is_err() { return Err(bad); }
             if let Some(valid) = command.get("params").and_then(|p| instrument?.update_area(p, message.received_at)) {
@@ -2489,6 +2825,11 @@ fn validate_inbound_command<'a>(message: &RtspMessage, areas: Option<&'a crate::
         "setNightMode" => crate::receiver_ui::night_command(&command).is_some(),
         "requestUI" | "changeUIContext" | "changeModes" | "forceKeyFrame" |
         "hidSetInputMode" | "ping" | "fps" => true,
+        // #497: receiver-pushed modesChanged snapshots and observation-only notifications.
+        "modesChanged" | "audioZcdStatusChanged" | "startAudioLatencyMeasurement" |
+        "stopAudioLatencyMeasurement" | "SetRouteChangeState" | "speakerIdentification" => {
+            command.get("params").is_none_or(|p| matches!(p, Value::Dict(_)))
+        }
         _ => return Err((501, "Not Implemented")),
     };
     if valid { Ok(None) } else { Err(bad) }
@@ -2637,6 +2978,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_native_audio_orders_distinct_borrows_and_skips_cancelled_requests() {
+        use crate::bplist::Value;
+        let session = SessionEnd::default();
+        let handler: CommandReply = Arc::new(|_| None);
+        assert!(session.control_audio_reply.set(Arc::downgrade(&handler)).is_ok());
+        let borrow = |id| Value::dict(vec![("type", Value::str("changeModes")), ("params", Value::dict(vec![
+            ("resources", Value::array(vec![Value::dict(vec![
+                ("resourceID", Value::int(2)), ("transferType", Value::int(3)), ("borrowID", Value::int(id)),
+                ("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(100)),
+            ])])),
+        ]))]);
+        let first = session.register_mode_change(&borrow(7), true).unwrap();
+        let second = session.register_mode_change(&borrow(8), false).unwrap();
+        let cancelled = session.register_mode_change(&borrow(9), true).unwrap();
+        let last = session.register_mode_change(&borrow(7), false).unwrap();
+        let waiting = session.apply_audio_change(second.audio.as_ref().unwrap(), || (vec![8], None));
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("control overtook an earlier event"),
+            _ = tokio::task::yield_now() => (),
+        }
+        assert_eq!(session.apply_audio_change(first.audio.as_ref().unwrap(), || (vec![7], None)).await, (vec![7], false));
+        assert_eq!(waiting.await, (vec![8], false));
+        drop(cancelled);
+        let result = session.apply_audio_change(last.audio.as_ref().unwrap(), || (vec![10], None));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), result).await.unwrap(), (vec![10], false));
+    }
+
+    #[tokio::test]
     async fn pending_native_take_fences_the_confirmed_navigation_write() {
         use crate::bplist::Value;
         let fixture = crate::screen_resource::tests::Fixture::new(crate::modes::Modes::initial()).await;
@@ -2657,13 +3028,27 @@ mod tests {
         let take = Value::dict(vec![("type", Value::str("changeModes")), ("params", Value::dict(vec![
             ("appStates", Value::array(vec![Value::dict(vec![("appStateID", Value::int(3)), ("state", Value::Bool(true))])])),
         ]))]);
-        let pending = control.session_end.register_native_navigation(&take).unwrap();
+        let pending = control.session_end.register_mode_change(&take, true).unwrap();
         assert!(control.with_confirmed_navigation(7, || panic!("replay passed a pending native take")).is_none());
         assert!(control.with_navigation_grant(7, Some(grant), |_| panic!("lane reference passed native take")).is_none());
         assert!(control.with_instrument_navigation(&modes.lock(), Some(7),
             |_| panic!("instrument suggestion passed a pending native take")).is_none());
         drop(pending);
         assert_eq!(control.with_confirmed_navigation(7, || 1), Some(1));
+        let audio = Value::dict(vec![("type", Value::str("changeModes")), ("params", Value::dict(vec![
+            ("resources", Value::array(vec![Value::dict(vec![
+                ("resourceID", Value::int(2)), ("transferType", Value::int(1)),
+            ])])),
+        ]))]);
+        let control_update = control.session_end.register_mode_change(&audio, false).unwrap();
+        let event_update = control.session_end.register_mode_change(&audio, true).unwrap();
+        assert!(control.without_pending_mode_change(|| panic!("sent stale audio owner")).is_none());
+        assert_eq!(control.with_confirmed_navigation(7, || 1), Some(1));
+        assert_eq!(control.with_instrument_navigation(&modes.lock(), Some(7), |ok| ok), Some(true));
+        drop(event_update);
+        assert!(control.without_pending_mode_change(|| 1).is_none());
+        drop(control_update);
+        assert_eq!(control.without_pending_mode_change(|| 1), Some(1));
         let _teardown = control.session_end.begin_teardown();
         assert!(control.with_confirmed_navigation(7, || panic!("replay passed TEARDOWN")).is_none());
     }
@@ -3646,7 +4031,8 @@ mod cancellation_tests {
             assert_eq!(ack.body.as_slice(), expected);
             let line = tokio::time::timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
             assert!(line.contains(&format!("ingress={ingress} CSeq=Some(19)")));
-            assert!(line.contains("ack=written main_audio=true transfer=Some(1) turn_by_turn=true requested_active=Some(true)"));
+            assert!(line.contains("ack=written mirrored=false"));
+            assert!(line.contains("main_audio=true transfer=Some(1) turn_by_turn=true requested_active=Some(true)"));
             assert!(!line.contains("PRIVATE_REASON"));
             if ingress == "control" { assert!(line.contains("business_status=None reply_main_entity=None")); }
             else { assert!(line.contains("business_status=Some(0) reply_main_entity=Some(2)")); }
@@ -3654,7 +4040,49 @@ mod cancellation_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn ccnc_empty_keep_alive_every_second_and_eof_timing_per_stream() {
+    async fn carwith_startup_trace_keeps_first_writes_and_rejects_retired_screen() {
+        use tokio::time::{advance, Instant, Duration};
+        let (control, _car) = pair().await;
+        let source = Arc::new(crate::carlife::DiagnosticPhase::default());
+        control.enable_carwith_startup(source.clone());
+        assert!(control.session_end.ccnc_keep_alive.get().is_none());
+        let trace = control.session_end.carwith_startup.get().unwrap();
+        trace.dial(1, Instant::now());
+        trace.installed(1, Instant::now());
+        advance(Duration::from_secs(1)).await;
+        trace.channels_ready(1, Instant::now());
+        advance(Duration::from_millis(89)).await;
+        let early = trace.snapshot().summary(Instant::now());
+        assert!(early.contains("channels_to_end_ms=89 "));
+        assert!(early.contains("screen_to_config_ms=none screen_to_idr_ms=none"));
+        trace.written(1, false, Instant::now());
+        advance(Duration::from_millis(10)).await;
+        trace.written(1, true, Instant::now());
+        advance(Duration::from_millis(40)).await;
+        trace.written(1, false, Instant::now());
+        let eof = trace.snapshot();
+        assert!(eof.summary(Instant::now()).contains("screen_to_config_ms=1089 screen_to_idr_ms=1099 idr_to_end_ms=40"));
+        trace.dial(2, Instant::now());
+        trace.channels_ready(1, Instant::now());
+        trace.written(1, true, Instant::now());
+        assert!(trace.snapshot().ready.is_none() && trace.snapshot().idr.is_none());
+        trace.channels_ready(2, Instant::now());
+        trace.installed(2, Instant::now());
+        trace.written(1, true, Instant::now());
+        assert!(trace.snapshot().summary(Instant::now()).contains("screen_to_config_ms=none screen_to_idr_ms=none"));
+        let (next, _peer) = pair().await;
+        next.enable_carwith_startup(source.clone());
+        let fresh = source.startup.lock().upgrade().unwrap();
+        assert!(Arc::ptr_eq(&fresh, &next.carwith_startup().unwrap()));
+        fresh.installed(2, Instant::now());
+        trace.written(2, true, Instant::now());
+        assert!(fresh.snapshot().dial.is_none() && fresh.snapshot().idr.is_none());
+        assert_eq!(eof.connection, Some(1));
+        assert_eq!(eof.round, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ccnc_empty_keep_alive_at_two_hundred_then_every_second_and_eof_timing_per_stream() {
         use crate::screen::{ScreenCipher, ScreenSender};
         use tokio::time::{advance, Instant};
         let (control, _car) = pair().await;
@@ -3668,8 +4096,17 @@ mod cancellation_tests {
             control: control.clone(), shutdown: Arc::new(crate::shutdown::EngineShutdown::new()),
             failures: watch::channel(None).0, connection_id: 17,
         });
+        sender.delay_ccnc_first_keep_alive();
         sender.activate_keyframe_trace();
-        for count in 0..2 {
+        advance(Duration::from_millis(199)).await;
+        sender.maybe_send_keep_alive().await.unwrap();
+        let early = trace.lock().eof_summary(Instant::now());
+        assert!(early.contains("writes=0 first_keepalive_to_eof_ms=none"), "{early}");
+        assert!(early.contains("screen_open_to_eof_ms=199"), "{early}");
+        advance(Duration::from_millis(1)).await;
+        sender.maybe_send_keep_alive().await.unwrap();
+        assert_eq!(trace.lock().writes, 1);
+        for count in 1..3 {
             advance(Duration::from_millis(999)).await;
             sender.maybe_send_keep_alive().await.unwrap();
             assert_eq!(trace.lock().writes, count);
@@ -3679,24 +4116,33 @@ mod cancellation_tests {
         }
         advance(Duration::from_millis(97)).await;
         let summary = trace.lock().eof_summary(Instant::now());
-        assert!(summary.contains("first_keepalive_to_eof_ms=1097 last_keepalive_to_eof_ms=97"), "{summary}");
+        assert!(summary.contains("first_keepalive_to_eof_ms=2097 last_keepalive_to_eof_ms=97"), "{summary}");
+        assert!(summary.contains("screen_open_to_eof_ms=2297"), "{summary}");
+        assert!(sender.diagnostics().contains("first_keepalive_ms=200 last_interval_ms=1000"));
         drop(sender);
         let mut wire = Vec::new();
         peer.read_to_end(&mut wire).await.unwrap();
-        let mut expected = [0u8; 256];
+        // #719: keepAlive 锁定 Standard opcode=2 空体格式，禁止 opcode=5 stats 包：
+        // 每帧 128B 头 + 0B 体，头偏移 0..4 的 u32LE body 长度必须为 0。
+        let mut expected = [0u8; 384];
         expected[4] = 2;
         expected[132] = 2;
+        expected[260] = 2;
         assert_eq!(wire, expected);
+        for frame in wire.chunks_exact(128) {
+            assert_eq!(u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]), 0);
+            assert_eq!(frame[4], 2);
+        }
 
-        control.main_screen_installed(18);
+        control.main_screen_installed(18, Instant::now());
         control.main_keep_alive_written(17, Instant::now());
         assert!(trace.lock().eof_summary(Instant::now()).contains(
             "writes=0 first_keepalive_to_eof_ms=none last_keepalive_to_eof_ms=none"));
         let (next, _next_car) = pair().await;
-        next.main_screen_installed(18);
+        next.main_screen_installed(18, Instant::now());
         assert!(next.session_end.ccnc_keep_alive.get().is_none());
         next.enable_ccnc_keep_alive_diagnostics();
-        next.main_screen_installed(18);
+        next.main_screen_installed(18, Instant::now());
         control.main_keep_alive_written(18, Instant::now());
         assert_eq!(next.session_end.ccnc_keep_alive.get().unwrap().lock().writes, 0);
     }
