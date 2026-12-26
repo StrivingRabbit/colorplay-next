@@ -103,11 +103,45 @@ mod android {
 }
 #[cfg(target_os="android")] pub use android::OpusDecoder;
 #[cfg(not(target_os="android"))]
-pub struct OpusDecoder {pub rate:u32}
+pub struct OpusDecoder {
+    pub rate: u32,
+    #[cfg(test)]
+    codec: *mut audiopus_sys::OpusDecoder,
+    #[cfg(test)]
+    pcm: Vec<i16>,
+}
 #[cfg(not(target_os="android"))]
 impl OpusDecoder {
+    #[cfg(not(test))]
     pub fn new(_:u32)->io::Result<Self>{Err(io::Error::other("Android Opus decoder required"))}
+    #[cfg(not(test))]
     pub fn decode(&mut self,_:&[u8])->io::Result<Vec<i16>>{Err(io::Error::other("Android Opus decoder required"))}
+    #[cfg(test)]
+    pub fn new(rate: u32) -> io::Result<Self> {
+        let mut error = 0;
+        let codec = unsafe { audiopus_sys::opus_decoder_create(rate as i32, 1, &mut error) };
+        if codec.is_null() || error != 0 {
+            return Err(io::Error::other(format!("host test Opus decoder status={error}")));
+        }
+        Ok(Self { rate, codec, pcm: vec![0; rate as usize * 120 / 1000] })
+    }
+    #[cfg(test)]
+    pub fn decode(&mut self, packet: &[u8]) -> io::Result<Vec<i16>> {
+        if packet.is_empty() || packet.len() > 4096 {
+            return Err(io::Error::other("invalid host test Opus packet"));
+        }
+        let frames = unsafe { audiopus_sys::opus_decode(self.codec, packet.as_ptr(),
+            packet.len() as i32, self.pcm.as_mut_ptr(), self.pcm.len() as i32, 0) };
+        let count = usize::try_from(frames).map_err(|_| io::Error::other("host test Opus decode failed"))?;
+        self.pcm.get(..count).filter(|samples| !samples.is_empty()).map(|samples| samples.to_vec())
+            .ok_or_else(|| io::Error::other("host test Opus decode produced no samples"))
+    }
+}
+#[cfg(all(test, not(target_os="android")))]
+unsafe impl Send for OpusDecoder {}
+#[cfg(all(test, not(target_os="android")))]
+impl Drop for OpusDecoder {
+    fn drop(&mut self) { unsafe { audiopus_sys::opus_decoder_destroy(self.codec); } }
 }
 #[cfg(all(test,target_os="android"))]
 mod tests {
