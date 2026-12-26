@@ -3357,6 +3357,7 @@ fn speech_stream(value: &Value) -> &Value {
 #[tokio::test]
 async fn speech106_pairs_with_107_and_retains_main_audio_until_reply_drains() {
     let probe = Arc::new(crate::mic_probe::ProbeControl::for_carwith());
+    probe.arm_test();
     let mut f = Fixture::with_config(|params, info| {
         params.microphone_probe = Some(probe.clone());
         add_speech106(info);

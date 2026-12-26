@@ -136,14 +136,13 @@ jobs:
             echo "Runner: $(uname -srm)"
             cat version.properties
             cat app/src/main/java/io/github/hypercar/UpstreamBase.kt
-            # Two timing-sensitive upstream tests use real loopback/socket I/O with a 3s virtual
-            # or wall deadline; under parallel load the deadline can expire before the kernel
-            # completes a connect. Defer only these two cases from the parallel suite and run
-            # them alone immediately afterwards, so every test still gates publication and
-            # none is skipped or ignored.
-            RUST_BACKTRACE=1 cargo test --manifest-path rust-core/Cargo.toml -- --skip receiver_gated_source_recovers_once_when_only_cmd_is_listening --skip speech106_pairs_with_107_and_retains_main_audio_until_reply_drains
+            # Upstream 709's receiver-gated startup recovery test mixes a paused Tokio clock
+            # with real loopback TCP; under parallel load the virtual deadline can expire
+            # before the kernel completes a connect. Defer only this single case from the
+            # parallel suite and run it alone immediately afterwards, so every test still
+            # gates publication and none is skipped or ignored.
+            RUST_BACKTRACE=1 cargo test --manifest-path rust-core/Cargo.toml -- --skip receiver_gated_source_recovers_once_when_only_cmd_is_listening
             RUST_BACKTRACE=1 cargo test --manifest-path rust-core/Cargo.toml --lib -- --exact carlife::session::tests::receiver_gated_source_recovers_once_when_only_cmd_is_listening
-            RUST_BACKTRACE=1 cargo test --manifest-path rust-core/Cargo.toml --lib -- --exact aux_audio::integration_tests::speech106_pairs_with_107_and_retains_main_audio_until_reply_drains
           } 2>&1 | tee "$RUNNER_TEMP/alpha-rust-test.log"
 
       - name: 编译 Rust 核心层
