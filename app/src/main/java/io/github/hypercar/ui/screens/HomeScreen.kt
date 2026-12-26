@@ -44,6 +44,9 @@ import androidx.compose.ui.unit.dp
 import io.github.hypercar.core.LinkState
 import io.github.hypercar.core.SessionSnapshot
 import io.github.hypercar.headunit.displayText
+import io.github.hypercar.headunit.HeadUnitProfiles
+import io.github.hypercar.headunit.ReceiverCompatibility
+import io.github.hypercar.iap2.Iap2Peer
 import io.github.hypercar.perm.PermGroup
 import io.github.hypercar.perm.PermissionSummary
 import io.github.hypercar.settings.SettingsStore

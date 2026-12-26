@@ -1201,8 +1201,13 @@ class Iap2Bluetooth internal constructor(
                     if (targetProvider() != null) return
                     @Suppress("DEPRECATION")
                     val services = intent.getParcelableArrayExtra(BluetoothDevice.EXTRA_UUID)
+                    val bonded = try {
+                        other.bondState == BluetoothDevice.BOND_BONDED
+                    } catch (_: SecurityException) {
+                        false
+                    }
                     if (services?.any { (it as? android.os.ParcelUuid)?.uuid == ACCESSORY_IAP2_UUID } == true &&
-                        runCatching { other.bondState }.getOrNull() == BluetoothDevice.BOND_BONDED &&
+                        bonded &&
                         autoPeer(other, SettingsStore.isCarPaired(other.address)).eligible) {
                         if (linkDial) signalLink(worker, other.address, LinkDialBudget.Event.SERVICE)
                         else if (scan != null && worker.autoScan === scan) scan.report(other.address)
@@ -1232,7 +1237,11 @@ class Iap2Bluetooth internal constructor(
                 @Suppress("DEPRECATION")
                 val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
                 val transport = intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_AUTO)
-                val type = runCatching { device.type }.getOrDefault(BluetoothDevice.DEVICE_TYPE_UNKNOWN)
+                val type = try {
+                    device.type
+                } catch (_: SecurityException) {
+                    BluetoothDevice.DEVICE_TYPE_UNKNOWN
+                }
                 if (!CarAclPolicy.isClassicCarLink(transport, type)) return
                 val peer = safeAddress(device) ?: return
                 when (intent.action) {

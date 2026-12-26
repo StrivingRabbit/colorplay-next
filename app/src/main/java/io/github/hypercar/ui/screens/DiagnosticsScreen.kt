@@ -44,6 +44,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.hypercar.R
+import io.github.hypercar.session.DiagnosticLogSeverity
 import io.github.hypercar.session.GitHubFeedback
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.ui.components.CapsuleButton
@@ -412,30 +413,25 @@ internal data class ParsedLogLine(val level: Char?, val text: String)
 internal fun parseLogLine(line: String): ParsedLogLine {
     val trimmed = line.trimStart()
     if (trimmed.isEmpty()) return ParsedLogLine(null, line)
-    val head = trimmed.first().uppercaseChar()
-    if (head in charArrayOf('E', 'W', 'I', 'D') &&
-        (trimmed.length == 1 || !trimmed[1].isLetterOrDigit())
-    ) {
-        return ParsedLogLine(head, stripMarker(trimmed))
+    DiagnosticLogSeverity.leadingLevel(trimmed)?.let { level ->
+        val prefix = when {
+            trimmed.first() == '[' -> 3
+            trimmed.length == 1 || trimmed[1].isWhitespace() -> 1
+            else -> 2
+        }
+        return ParsedLogLine(level, trimmed.drop(prefix).trimStart())
     }
     val match = LogLevelRegex.find(trimmed)
     if (match != null) {
         return ParsedLogLine(match.groupValues[1][0], trimmed.substring(match.range.last + 1).trimStart())
     }
-    return ParsedLogLine(null, trimmed)
+    // 大多数会话日志只有模块名和正文，显式日志级别优先。
+    val error = DiagnosticLogSeverity.isCritical(trimmed) || DiagnosticLogSeverity.isFailure(trimmed)
+    return ParsedLogLine(if (error) 'E' else null, trimmed)
 }
 
 // Require a token boundary: SPIKE:, CORE: and URLs must not be mistaken for E:/D:.
-private val LogLevelRegex = Regex("""(?:^|\s|\[)([EWID])(?:[/:]|\])\s?""")
-
-private fun stripMarker(text: String): String {
-    val rest = text.drop(1)
-    return when {
-        rest.startsWith("/") || rest.startsWith(":") || rest.startsWith("]") -> rest.drop(1).trimStart()
-        rest.startsWith(" ") -> rest.trimStart()
-        else -> rest
-    }
-}
+private val LogLevelRegex = Regex("""(?:^|\s|\[)([EWID])(?:/(?!/)|:(?![/\\])|\])\s?""")
 
 /** 级别 → 颜色：E 红 / W 琥珀 / I 青 / D 与未知用次级灰。 */
 @Composable

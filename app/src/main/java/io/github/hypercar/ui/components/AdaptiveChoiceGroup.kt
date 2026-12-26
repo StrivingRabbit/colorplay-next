@@ -16,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import io.github.hypercar.ui.theme.LocalAppPalette
@@ -31,10 +32,11 @@ internal fun <T> AdaptiveChoiceGroup(
     enabled: (T) -> Boolean = { true },
     title: String? = null,
     hint: String? = null,
+    labelStyle: TextStyle? = null,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (title != null) Text(title, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
-        ChoiceButtons(options, selected, onSelect, enabled)
+        ChoiceButtons(options, selected, onSelect, enabled, labelStyle)
         if (hint != null) Text(hint, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
     }
 }
@@ -45,11 +47,12 @@ private fun <T> ChoiceButtons(
     selected: T?,
     onSelect: (T) -> Unit,
     enabled: (T) -> Boolean,
+    labelStyle: TextStyle? = null,
 ) {
     // Size the row for the tallest label, including its padding and selection icon.
     val palette = LocalAppPalette.current
     val measurer = rememberTextMeasurer()
-    val style = MaterialTheme.typography.labelMedium
+    val style = labelStyle ?: MaterialTheme.typography.labelMedium
     val reservedPx = with(LocalDensity.current) { 40.dp.roundToPx() }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         // Reserve the check and rounded ends for every selection so labels stay put on tap.

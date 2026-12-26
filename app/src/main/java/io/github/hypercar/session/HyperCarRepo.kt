@@ -8306,8 +8306,15 @@ object HyperCarRepo {
             return prepareIdleDialer(
                 epoch = { io.github.hypercar.carui.CarCallPopup.epoch() },
                 idle = {
+                    val inCall = if (io.github.hypercar.iap2.Iap2InCallService.hasPhoneStatePermission(context)) {
+                        try {
+                            context.getSystemService(android.telecom.TelecomManager::class.java)?.isInCall
+                        } catch (_: SecurityException) {
+                            null
+                        }
+                    } else null
                     io.github.hypercar.carui.CarCellularCall.readPhoneState(context) == android.telephony.TelephonyManager.CALL_STATE_IDLE &&
-                        context.getSystemService(android.telecom.TelecomManager::class.java)?.isInCall == false &&
+                        inCall == false &&
                         io.github.hypercar.carui.CarCallPopup.current(context) == null
                 },
             )

@@ -3,6 +3,7 @@ package io.github.hypercar.settings
 import android.content.SharedPreferences
 import io.github.hypercar.headunit.HeadUnitProfile
 import io.github.hypercar.headunit.HeadUnitProfiles
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -112,4 +113,24 @@ class SettingsEngineConfigTest {
             prefs.set(SettingsStore, original)
         }
     }
+}
+
+// org.json:json:20240303 on the JVM test classpath has no JSONObject.similar (Android API 35+).
+private fun JSONObject.similar(other: JSONObject): Boolean {
+    if (length() != other.length()) return false
+    val keys = keys()
+    while (keys.hasNext()) {
+        val key = keys.next()
+        if (!other.has(key) || !jsonValueSimilar(get(key), other.get(key))) return false
+    }
+    return true
+}
+
+private fun jsonValueSimilar(left: Any, right: Any): Boolean = when {
+    left is JSONObject && right is JSONObject -> left.similar(right)
+    left is JSONArray && right is JSONArray -> {
+        if (left.length() != right.length()) false
+        else (0 until left.length()).all { jsonValueSimilar(left.get(it), right.get(it)) }
+    }
+    else -> left == right
 }

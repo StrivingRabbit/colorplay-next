@@ -1457,7 +1457,7 @@ private fun AudioSection() {
 }
 
 @Composable
-private fun SwitchRow(
+internal fun SwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,

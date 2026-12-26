@@ -551,4 +551,6 @@
     <string name="phone_instrument_standard">标准</string>
     <string name="phone_instrument_lyrics">歌词</string>
     <string name="phone_instrument_mixed">混合</string>
+    <string name="phone_voice_assistant">语音助手（自绘界面）</string>
+    <string name="phone_voice_assistant_summary">车机麦收音、云端语音识别与大模型</string>
 </resources>

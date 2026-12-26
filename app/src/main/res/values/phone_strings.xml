@@ -551,4 +551,6 @@
     <string name="phone_instrument_standard">Standard</string>
     <string name="phone_instrument_lyrics">Lyrics</string>
     <string name="phone_instrument_mixed">Mixed</string>
+    <string name="phone_voice_assistant">Voice assistant (ColorPlay Next UI)</string>
+    <string name="phone_voice_assistant_summary">Car mic, cloud speech recognition &amp; AI</string>
 </resources>

@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.annotation.SuppressLint
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -166,6 +167,7 @@ object CarProfileGuard {
     }
 
     // Called under start's monitor. No profile IPC or device enumeration on the caller thread.
+    @SuppressLint("MissingPermission") // bondState is read inside runCatching; denial simply skips the startup drop.
     private fun checkExistingAudio(app: Context) {
         val epoch = generation.get()
         // A sticky ACL hint from a previous listening period cannot authorize a startup drop.
