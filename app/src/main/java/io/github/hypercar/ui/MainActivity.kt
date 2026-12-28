@@ -543,7 +543,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
             onSelected = { tabIndex = it },
             backdrop = contentBackdrop,
             modifier = Modifier.align(Alignment.BottomCenter)
-                .navigationBarsPadding().padding(horizontal = 20.dp, vertical = 12.dp),
+                .navigationBarsPadding().padding(horizontal = 20.dp, vertical = 6.dp),
         )
         }
     }

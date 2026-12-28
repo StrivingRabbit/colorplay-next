@@ -34,7 +34,7 @@ class PrepareCandidateTest(unittest.TestCase):
         self.source = self.root / "app/src/main/java/io/github/hypercar/UpstreamBase.kt"
         self.source.parent.mkdir(parents=True)
         self.source.write_text(f'const val COMMIT = "{self.base}"\n')
-        (self.root / "version.properties").write_text("versionName=0.3.7-alpha.1\nversionCode=306\n")
+        (self.root / "version.properties").write_text("versionName=0.3.7-alpha.1\nversionCode=307\n")
         self.commit()
         self.ref = "refs/heads/alpha-candidate/0.3.7-alpha.1"
 
@@ -48,7 +48,7 @@ class PrepareCandidateTest(unittest.TestCase):
 
     def test_exact_source_and_normalized_alpha_code_are_accepted(self):
         result = prepare.validate_candidate(self.root, self.ref, self.head)
-        self.assertEqual({"changed": "true", "version": "0.3.7-alpha.1", "code": "306", "upstream": self.base}, result)
+        self.assertEqual({"changed": "true", "version": "0.3.7-alpha.1", "code": "307", "upstream": self.base}, result)
         self.assertEqual(self.head, self.git("rev-parse", "HEAD"))
 
     def test_main_and_alpha_are_never_candidate_targets(self):
@@ -56,8 +56,8 @@ class PrepareCandidateTest(unittest.TestCase):
             with self.subTest(ref=ref), self.assertRaises(ValueError):
                 prepare.validate_candidate(self.root, ref, self.head)
 
-    def test_code_must_allow_a_higher_formal_version(self):
-        (self.root / "version.properties").write_text("versionName=0.3.7-alpha.1\nversionCode=307\n")
+    def test_code_must_match_normalized_core_version(self):
+        (self.root / "version.properties").write_text("versionName=0.3.7-alpha.1\nversionCode=306\n")
         self.commit()
         with self.assertRaisesRegex(ValueError, "安装编号"):
             prepare.validate_candidate(self.root, self.ref, self.head)
@@ -86,13 +86,13 @@ class PrepareCandidateTest(unittest.TestCase):
 
 class PublishCandidateTest(unittest.TestCase):
     def test_package_version_and_code_must_all_match(self):
-        text = "package: name='com.emxxme.colorplaynext.alpha' versionCode='306' versionName='0.3.7-alpha.1'"
-        publish.validate_badging(text, "0.3.7-alpha.1", 306)
-        for bad in (text.replace("306", "305"), text.replace("0.3.7-alpha.1", "0.3.6-alpha.1"),
+        text = "package: name='com.emxxme.colorplaynext.alpha' versionCode='307' versionName='0.3.7-alpha.1'"
+        publish.validate_badging(text, "0.3.7-alpha.1", 307)
+        for bad in (text.replace("307", "306"), text.replace("0.3.7-alpha.1", "0.3.6-alpha.1"),
                     text.replace("com.emxxme.colorplaynext.alpha", "com.emxxme.colorplaynext"),
                     text.replace("com.emxxme.colorplaynext.alpha", "io.github.hypercar")):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                publish.validate_badging(bad, "0.3.7-alpha.1", 306)
+                publish.validate_badging(bad, "0.3.7-alpha.1", 307)
 
     def test_only_public_prerelease_at_exact_commit_is_accepted(self):
         release = dict(tag_name="v0.3.7-alpha.1", prerelease=True, draft=False,

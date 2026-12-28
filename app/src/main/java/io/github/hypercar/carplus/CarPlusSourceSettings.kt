@@ -31,6 +31,7 @@ import io.github.hypercar.core.LinkState
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.ui.components.CapsuleButton
 import io.github.hypercar.ui.theme.AmberWarning
+import io.github.hypercar.ui.theme.ElectricCyan
 import io.github.hypercar.ui.theme.MintGreen
 import io.github.hypercar.ui.theme.StrokeGlass
 import io.github.hypercar.ui.theme.TextPrimary
@@ -55,15 +56,15 @@ internal fun CarSourceSelector(
                 onClick = { onSelect(choice.key) },
                 shape = SegmentedButtonDefaults.itemShape(index, choices.size),
                 colors = SegmentedButtonDefaults.colors(
-                    activeContainerColor = MintGreen.copy(alpha = 0.16f),
-                    activeContentColor = MintGreen,
-                    activeBorderColor = MintGreen.copy(alpha = 0.55f),
+                    activeContainerColor = ElectricCyan.copy(alpha = 0.16f),
+                    activeContentColor = ElectricCyan,
+                    activeBorderColor = ElectricCyan.copy(alpha = 0.48f),
                     inactiveContainerColor = Color.Transparent,
                     inactiveContentColor = TextSecondary,
                     inactiveBorderColor = StrokeGlass,
-                    disabledActiveContainerColor = MintGreen.copy(alpha = 0.10f),
-                    disabledActiveContentColor = MintGreen,
-                    disabledActiveBorderColor = MintGreen.copy(alpha = 0.35f),
+                    disabledActiveContainerColor = ElectricCyan.copy(alpha = 0.10f),
+                    disabledActiveContentColor = ElectricCyan,
+                    disabledActiveBorderColor = ElectricCyan.copy(alpha = 0.35f),
                 ),
                 icon = {},
                 label = {

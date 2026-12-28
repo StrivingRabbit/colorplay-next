@@ -88,7 +88,7 @@ fun LiquidBottomTabs(
     val barBackdrop = rememberLayerBackdrop()
     val indicatorBackdrop = rememberCombinedBackdrop(backdrop, barBackdrop)
     BoxWithConstraints(
-        modifier.fillMaxWidth().height(72.dp)
+        modifier.fillMaxWidth().height(56.dp)
             .drawBackdrop(
                 backdrop = backdrop,
                 shape = { shape },
@@ -164,8 +164,8 @@ fun LiquidBottomTabs(
                     verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Icon(item.icon, contentDescription = null, tint = tint, modifier = Modifier.size(23.dp))
-                    Text(item.title, color = tint, style = MaterialTheme.typography.labelSmall, maxLines = 1, modifier = Modifier.padding(top = 4.dp))
+                    Icon(item.icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+                    Text(item.title, color = tint, style = MaterialTheme.typography.labelSmall, maxLines = 1, modifier = Modifier.padding(top = 2.dp))
                 }
             }
         }

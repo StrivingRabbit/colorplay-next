@@ -21,4 +21,5 @@ Alpha 与正式版共用 `com.emxxme.colorplaynext` 时无法在同一台手机�
 1. 首次安装 Alpha 需单独授予 Shizuku、通知使用权、后台省电豁免、无障碍/系统悬浮窗等权限；它与正式版是两株独立的应用记录，不共享配对数据与设置。
 2. 两版同时运行会竞争同一车机蓝牙/iAP2/Wi-Fi 连接，**同一时刻只应让其中一个处于连接状态**；共存的价值是保留稳定版作为回退，而不是双开同时投屏。
 3. 与 main 的后续合并点：`app/build.gradle.kts`、`.github/workflows/alpha-upstream.yml`、`tools/publish-alpha-candidate.py`、三个 `tools/test_*.py`。这是 Alpha 专属差异，合并时需人工保留，不得整文件选边覆盖。
-4. 回滚方式：Alpha 分支去掉 `-Phypercar.alphaPackage=true` 即可恢复原包名；已安装的 `.alpha` 版本需手动卸载。
+4. 版本编号：自 `0.3.10-alpha.2/310` 起，Alpha 与正式版统一采用 `versionCode = major×10000 + minor×100 + patch` 归一公式（显示版本与安装编号同步，不再使用旧 alpha 减值公式）；`tools/prepare-alpha-candidate.py` 同步校验。正式版后续发版需高于已发布 Alpha 编号。
+5. 回滚方式：Alpha 分支去掉 `-Phypercar.alphaPackage=true` 即可恢复原包名；已安装的 `.alpha` 版本需手动卸载。

@@ -14,10 +14,10 @@ def validate_candidate(root, ref, expected_commit):
     match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha\.([1-9][0-9]*)", version)
     if not match or ref != "refs/heads/alpha-candidate/" + version:
         raise ValueError("候选分支必须与 Alpha 版本严格对应，不能发布 main/alpha 或正式版")
-    major, minor, patch, serial = map(int, match.groups())
+    major, minor, patch, _ = map(int, match.groups())
     code = int(values["versionCode"])
-    if code != major * 10000 + minor * 100 + patch - serial or code < 1:
-        raise ValueError("Alpha 安装编号必须低于同核心版本正式版并符合版本号归一公式")
+    if code != major * 10000 + minor * 100 + patch or code < 1:
+        raise ValueError("Alpha 安装编号必须按版本号归一公式与核心版本一致")
     if not re.fullmatch(r"[0-9a-f]{40}", expected_commit):
         raise ValueError("必须固定精确的候选提交")
     def git(*args):
