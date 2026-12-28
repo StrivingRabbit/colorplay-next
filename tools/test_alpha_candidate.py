@@ -86,10 +86,11 @@ class PrepareCandidateTest(unittest.TestCase):
 
 class PublishCandidateTest(unittest.TestCase):
     def test_package_version_and_code_must_all_match(self):
-        text = "package: name='com.emxxme.colorplaynext' versionCode='306' versionName='0.3.7-alpha.1'"
+        text = "package: name='com.emxxme.colorplaynext.alpha' versionCode='306' versionName='0.3.7-alpha.1'"
         publish.validate_badging(text, "0.3.7-alpha.1", 306)
         for bad in (text.replace("306", "305"), text.replace("0.3.7-alpha.1", "0.3.6-alpha.1"),
-                    text.replace("com.emxxme.colorplaynext", "io.github.hypercar")):
+                    text.replace("com.emxxme.colorplaynext.alpha", "com.emxxme.colorplaynext"),
+                    text.replace("com.emxxme.colorplaynext.alpha", "io.github.hypercar")):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 publish.validate_badging(bad, "0.3.7-alpha.1", 306)
 

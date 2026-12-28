@@ -22,12 +22,16 @@ def verifier(workflow_name='alpha-upstream.yml'):
 
 class AlphaSigningTest(unittest.TestCase):
     workflow_name = 'alpha-upstream.yml'
+    badging_file = 'alpha-badging.txt'
+    package = 'com.emxxme.colorplaynext.alpha'
 
-    def check_certificate(self, text, core=True, badging="package: name='com.emxxme.colorplaynext' versionCode='214' versionName='0.2.13'"):
+    def check_certificate(self, text, core=True, badging=None):
+        if badging is None:
+            badging = f"package: name='{self.package}' versionCode='214' versionName='0.2.13'"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'alpha-certs.txt').write_text(text)
-            (root / 'official-badging.txt').write_text(badging)
+            (root / self.badging_file).write_text(badging)
             apk = root / 'app/build/outputs/apk/release/app-release.apk'
             apk.parent.mkdir(parents=True)
             with zipfile.ZipFile(apk, 'w') as archive:
@@ -76,11 +80,24 @@ class AlphaSigningTest(unittest.TestCase):
             self.check_certificate('V2 Signer: certificate SHA-256 digest: ' + EXPECTED, core=False)
 
 
+class AlphaPackageIdentityTest(AlphaSigningTest):
+    def test_wrong_alpha_package_version_or_code_is_rejected(self):
+        for text in ("package: name='com.emxxme.colorplaynext' versionCode='214' versionName='0.2.13'",
+                     "package: name='com.emxxme.colorplaynext.alpha' versionCode='213' versionName='0.2.13'",
+                     "package: name='com.emxxme.colorplaynext.alpha' versionCode='214' versionName='0.2.12'",
+                     'unrecognized badging'):
+            with self.subTest(badging=text), self.assertRaisesRegex(SystemExit, 'Alpha 包名'):
+                self.check_certificate('V2 Signer: certificate SHA-256 digest: ' + EXPECTED, badging=text)
+
+
 class OfficialSigningTest(AlphaSigningTest):
     workflow_name = 'official-upstream-release.yml'
+    badging_file = 'official-badging.txt'
+    package = 'com.emxxme.colorplaynext'
 
     def test_wrong_package_version_or_code_is_rejected(self):
         for text in ("package: name='io.github.hypercar' versionCode='214' versionName='0.2.13'",
+                     "package: name='com.emxxme.colorplaynext.alpha' versionCode='214' versionName='0.2.13'",
                      "package: name='com.emxxme.colorplaynext' versionCode='213' versionName='0.2.13'",
                      "package: name='com.emxxme.colorplaynext' versionCode='214' versionName='0.2.12'",
                      'unrecognized badging'):

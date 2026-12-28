@@ -20,13 +20,17 @@ if (providers.gradleProperty("hypercar.buildNumber").isPresent) {
     throw GradleException("不再接受 hypercar.buildNumber；请统一修改仓库 version.properties")
 }
 val officialBuild = providers.gradleProperty("hypercar.officialBuild").orNull == "true"
+// Alpha 实验线与正式版共存：仅 alpha 候选构建显式传入 -Phypercar.alphaPackage=true，
+// 安装身份变为 com.emxxme.colorplaynext.alpha；正式版仍固定 com.emxxme.colorplaynext。
+// namespace/JNI 保持 io.github.hypercar，运行时包名判断统一走 BuildConfig.APPLICATION_ID。
+val alphaPackage = providers.gradleProperty("hypercar.alphaPackage").orNull == "true"
 
 android {
     namespace = "io.github.hypercar"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.emxxme.colorplaynext"
+        applicationId = if (alphaPackage) "com.emxxme.colorplaynext.alpha" else "com.emxxme.colorplaynext"
         // minSdk 31：静默连车机热点（cmd wifi connect-network）与 FGS connectedDevice
         // 豁免链路在 Android 12+ 才完整；HyperOS4（Android 17/SDK 37）向下兼容。
         minSdk = 33

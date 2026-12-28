@@ -19,7 +19,7 @@ def require(ok, message):
 
 def validate_badging(text, version, code):
     match = re.search(r"^package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']+)'", text, re.M)
-    require(match is not None and match.groups() == ("com.emxxme.colorplaynext", str(code), version),
+    require(match is not None and match.groups() == ("com.emxxme.colorplaynext.alpha", str(code), version),
             "Alpha 包名、显示版本或安装编号不匹配")
 
 

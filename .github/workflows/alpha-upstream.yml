@@ -201,7 +201,7 @@ jobs:
         run: |
           set -euo pipefail
           bash ./gradlew :app:assembleRelease :app:testDebugUnitTest :app:lintRelease \
-            -Phypercar.officialBuild=true --stacktrace 2>&1 | tee "$RUNNER_TEMP/alpha-gradle.log"
+            -Phypercar.officialBuild=true -Phypercar.alphaPackage=true --stacktrace 2>&1 | tee "$RUNNER_TEMP/alpha-gradle.log"
 
       - name: 强制验证正式证书并准备发布附件
         if: steps.prepare.outputs.changed == 'true'
@@ -222,6 +222,9 @@ jobs:
           APKSIGNER=$(find "$SDK/build-tools" -name apksigner -type f | sort -V | tail -n1)
           test -n "$APKSIGNER"
           "$APKSIGNER" verify --print-certs "$APK" > "$RUNNER_TEMP/alpha-certs.txt"
+          AAPT2=$(find "$SDK/build-tools" -name aapt2 -type f | sort -V | tail -n1)
+          test -n "$AAPT2"
+          "$AAPT2" dump badging "$APK" > "$RUNNER_TEMP/alpha-badging.txt"
           python3 - <<'PY'
           import os, re, zipfile
           from pathlib import Path
@@ -237,6 +240,10 @@ jobs:
               raise SystemExit('无法解析 apksigner 的证书指纹，禁止推送与发布（不是已确认签名不同）')
           if 'CN=Android Debug' in certs or len(actual) != 1 or actual[0] != expected:
               raise SystemExit('APK 正式签名证书不匹配，禁止推送与发布。实际=' + repr(actual))
+          badging = Path(os.environ['RUNNER_TEMP'], 'alpha-badging.txt').read_text()
+          match = re.search(r"^package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']+)'", badging, re.M)
+          if not match or match.groups() != ('com.emxxme.colorplaynext.alpha', os.environ['CODE'], os.environ['VERSION']):
+              raise SystemExit('Alpha 包名/版本/安装编号不匹配，禁止推送与发布')
           with zipfile.ZipFile('app/build/outputs/apk/release/app-release.apk') as apk:
               if 'lib/arm64-v8a/libhypercar_core.so' not in apk.namelist():
                   raise SystemExit('APK 缺少 Rust 核心层')
@@ -250,6 +257,7 @@ jobs:
             echo
             echo 'Alpha 为源码合并的测试版本，不代表正式稳定版，待实车验收。'
             echo "- versionCode：${CODE}"
+            echo '- 包名：com.emxxme.colorplaynext.alpha（与正式版 com.emxxme.colorplaynext 可共存，需单独授权 Shizuku）'
             echo "- 上游：fw867/hypercar @ ${UPSTREAM}"
             echo "- 候选提交：$(git rev-parse HEAD)"
             echo "- APK SHA-256：${SHA}"
